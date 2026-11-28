@@ -66,6 +66,10 @@ mod l10n;
 mod themes;
 mod fonts;
 mod shortcuts;
+#[cfg(not(target_family = "wasm"))]
+mod sync;
+#[cfg(target_family = "wasm")]
+#[path = "sync_wasm.rs"]
 mod sync;
 #[allow(dead_code, unused_imports)]
 mod feishu_theme;
@@ -79,6 +83,7 @@ mod trash;
 mod tree;
 mod ui;
 mod update;
+mod vault;
 #[cfg(target_family = "wasm")]
 mod web;
 

@@ -1,6 +1,6 @@
 [package]
 name = "quiet_md"
-version = "0.1.37"
+version = "0.1.47"
 edition = "2024"
 autobins = false
 description = "A fast, local-first rich text notes app for macOS and Windows, drawn with GPUI and compatible with Feishu DocxXML"
@@ -45,7 +45,6 @@ image = { version = "0.25", default-features = false, features = ["png", "tiff"]
 raw-window-handle = "0.6"
 rustc-hash = "2.1"
 web-time = { version = "1", features = ["serde"] }
-ureq = "2.12"
 url = "2"
 hmac = "0.12"
 hex = "0.4"
@@ -60,6 +59,8 @@ resvg = { version = "0.45", default-features = false, features = ["text", "syste
 miniz_oxide = "0.9"
 minisign-verify = "0.3.0"
 sha2 = "0.10.9"
+aes-gcm = "0.10"
+argon2 = "0.5"
 log = "0.4"
 sys-locale = "0.3.2"
 jpeg-decoder = { version = "0.3", default-features = false }
@@ -75,8 +76,12 @@ vello_cpu = { version = "=0.3.0", default-features = false, features = ["std", "
 gpui_platform = { path = "vendor/zed/crates/gpui_platform", features = ["font-kit", "wayland", "x11"] }
 # 本机文件夹: deleting moves to the system's trash (src/system_trash.rs).
 trash = "5.2"
+# 同步 over WebDAV / S3 and the bookmark meta fetch (not available in a browser).
+ureq = "2.12"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
+# ring (through ureq's TLS) and uuid draw randomness from the browser.
+getrandom = { version = "0.2", features = ["js"] }
 gpui_platform = { path = "vendor/zed/crates/gpui_platform", default-features = false }
 gpui_web = { path = "vendor/zed/crates/gpui_web", default-features = false }
 futures = "0.3"

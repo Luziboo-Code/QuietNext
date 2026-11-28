@@ -101,6 +101,8 @@ pub struct TextField {
     pub max_len: Option<usize>,
     /// Only ASCII digits get in (number inputs).
     pub digits: bool,
+    /// Draw each character as `*` (passwords). Editing uses the real text.
+    pub masked: bool,
     /// Tab / Shift+Tab emit events instead of reaching the parent.
     pub tab_events: bool,
     /// Draw no caret even when focused (a field that takes keys before it
@@ -144,6 +146,7 @@ impl TextField {
             font_runs: None,
             max_len: None,
             digits: false,
+            masked: false,
             tab_events: false,
             hide_caret: false,
             selecting: false,
@@ -564,9 +567,14 @@ impl Render for TextField {
         spec.wrap = self.wrap;
         spec.mono = self.mono;
         spec.font_runs = self.font_runs.clone();
+        let shown = if self.masked {
+            self.text.chars().map(|c| "*".repeat(c.len_utf8())).collect()
+        } else {
+            self.text.clone()
+        };
         let el = RichTextElement {
             id: self.id,
-            text: RichText::plain(self.text.clone()),
+            text: RichText::plain(shown),
             spec,
             align: self.align,
             placeholder: Some(crate::settings::label(self.placeholder.clone()).into()),

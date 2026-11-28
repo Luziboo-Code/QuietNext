@@ -223,6 +223,8 @@ pub enum View {
     Settings,
     Calendar,
     Review,
+    #[allow(dead_code)]
+    Vault,
 }
 
 /// One step of 前进 / 后退: the page view and, for a document or folder, its id.
@@ -439,6 +441,12 @@ pub struct Workspace {
     /// Narrowing the window hid the sidebar (not the user): widening it until
     /// the sidebar fits shows it again.
     sidebar_auto_hidden: bool,
+    /// The web/APK window is narrower than [`NARROW_W`]: the sidebar overlays
+    /// the pane and picking something in it closes it.
+    pub narrow: bool,
+    /// The first frame has set `narrow` from the real viewport: until then a
+    /// phone cannot be told from a tablet (construction sees no size yet).
+    layout_ready: bool,
     pub folder_current: Option<String>,
     pub create_menu: Option<(Option<String>, Point<Pixels>)>,
     /// The header's 导入 menu: the folder it imports into, and where it hangs.
@@ -484,6 +492,8 @@ pub struct Workspace {
     /// The first-launch pages laid over the window again (⌘⌥⇧O, Settings › About).
     pub onboarding: Option<Entity<crate::onboarding::Onboarding>>,
     pub view: View,
+    /// 保险箱: its password fields and unlocked files.
+    pub vault: crate::vault::VaultUi,
     /// Browser-like page history for the header's 后退 / 前进.
     pub(crate) nav_back: Vec<Nav>,
     pub(crate) nav_forward: Vec<Nav>,
@@ -901,6 +911,9 @@ impl Workspace {
         .detach();
         let settings = store.settings();
         let sidebar_width = settings.sidebar_width.unwrap_or(theme::SIDEBAR_WIDTH);
+        // The real viewport arrives with the first frame (see `layout_ready`),
+        // so a phone and a tablet are told apart there.
+        let narrow = false;
         let history_limit = settings.history_limit();
         let mut ws = Workspace {
             quick_note: quick,
@@ -956,6 +969,8 @@ impl Workspace {
             sidebar_was_open: false,
             widen_from: None,
             sidebar_auto_hidden: false,
+            narrow,
+            layout_ready: false,
             sidebar_drag: false,
             folder_current: None,
             create_menu: None,
@@ -985,6 +1000,7 @@ impl Workspace {
             confirm: None,
             onboarding: None,
             view: View::Doc,
+            vault: Default::default(),
             nav_back: vec![],
             nav_forward: vec![],
             nav_restoring: false,
@@ -1089,7 +1105,9 @@ impl Workspace {
     }
 
     pub fn open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.try_open(id, window, cx);
+        let opened = self.try_open(id, window, cx);
+        // A phone's sidebar is a drawer: the note it picked takes the screen.
+        if opened && self.narrow { self.sidebar_open = false; cx.notify(); }
     }
 
     /// Show `id`; false when it could not be opened (or the open document
@@ -1435,6 +1453,8 @@ impl Workspace {
             self.trash = self.store.list_trash();
         }
         self.view = view;
+        // A phone's sidebar is a drawer: choosing a page puts it away.
+        if self.narrow { self.sidebar_open = false; }
         self.row_menu = None;
         self.trash_menu = None;
         self.theme_menu = None;
@@ -1562,8 +1582,9 @@ impl Workspace {
             cx.on_blur(&focus, window, |w, window, cx| w.finish_rename(true, window, cx)),
         ];
         self.rename = Some(Rename { id: id.to_string(), field, _subs: subs });
-        // From 主页 the row may be hidden: show it in the sidebar.
-        self.sidebar_open = true;
+        // From 主页 the row may be hidden: show it in the sidebar (not on a
+        // phone, where that would open the drawer over the rename field).
+        if !self.narrow { self.sidebar_open = true; }
         self.reveal_in_tree(id);
         self.row_menu = None;
         cx.notify();
@@ -2054,12 +2075,13 @@ impl Workspace {
     /// traffic lights and 展开侧栏) on the left, … 导入 + on the right. Below a
     /// usable width it is None and the caller shows a search icon instead.
     pub(crate) fn header_search(&self, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let main = f32::from(window.viewport_size().width) - if self.sidebar_open { self.sidebar_w(window) } else { 0. };
+        let side = self.sidebar_open && !self.narrow;
+        let main = f32::from(window.viewport_size().width) - if side { self.sidebar_w(window) } else { 0. };
         let title = crate::settings::label(crate::settings::text("主页"));
         let title_w = f32::from(window.text_system().shape_line(title.clone().into(), px(17.), &[window.text_style().highlight(HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() }).to_run(title.len())], None).width);
         // page_header's left inset (26 with the sidebar, else the traffic
         // lights plus the 4 + 28 + 12 of 展开侧栏), then 16 clear of the title.
-        let left = (if self.sidebar_open { 26. } else { theme::TRAFFIC_LIGHTS_W + 44. + if cfg!(target_os = "windows") { 32. } else { 0. } }) + 2. * 26. + 10. + title_w + 16.;
+        let left = (if side { 26. } else { theme::TRAFFIC_LIGHTS_W + 44. + if cfg!(target_os = "windows") { 32. } else { 0. } }) + 2. * 26. + 10. + title_w + 16.;
         // … 导入 + are 32 wide each, then the right inset; 16 clear of them.
         let right = 3. * HEADER_ACTIONS_H + crate::ui::header_right_inset() + 16.;
         let half = (main / 2. - left).min(main / 2. - right);
@@ -2190,7 +2212,10 @@ impl Workspace {
         // and the title keeps the room. Left: the sidebar's buttons when it is
         // closed; right: the three actions.
         let (can_back, can_forward) = (!self.nav_back.is_empty(), !self.nav_forward.is_empty());
-        let left = if self.sidebar_open { 18. + 2. * 26. + 10. } else { theme::TRAFFIC_LIGHTS_W + 4. + 28. + 4. + 28. + 2. * 26. + 25. };
+        // A narrow window's sidebar is a drawer: the pane keeps the closed
+        // header, which the drawer covers while it is open.
+        let side = self.sidebar_open && !self.narrow;
+        let left = if side { 18. + 2. * 26. + 10. } else { theme::TRAFFIC_LIGHTS_W + 4. + 28. + 4. + 28. + 2. * 26. + 25. };
         let room = pane_w - left - crate::ui::header_right_inset() - 3. * HEADER_ACTIONS_H - 8. - 16.;
         if room < 360. && !crumbs.is_empty() {
             let path: Vec<&str> = std::iter::once(start).chain(chain.iter().map(|c| c.1.as_str())).collect();
@@ -2220,13 +2245,13 @@ impl Workspace {
             .items_center()
             .pr(px(crate::ui::header_right_inset()))
             // Clear of the traffic lights, which sit over the note when the sidebar is closed.
-            .pl(if self.sidebar_open { px(18.) } else { px(theme::TRAFFIC_LIGHTS_W) })
+            .pl(if side { px(18.) } else { px(theme::TRAFFIC_LIGHTS_W) })
             .title_bar()
             // 分屏: the pane under the pointer is the one keys and menus act on.
             // Capture phase, so the buttons inside still see their own pane's
             // state after the swap (they stop propagation on the way out).
             .capture_any_mouse_down(cx.listener(move |w, _, _, cx| w.set_active_pane(second, cx)))
-            .when(!self.sidebar_open && !second, |d| {
+            .when(!side && !second, |d| {
                 d.child(
                     div()
                         .id("open-sidebar")
@@ -2450,6 +2475,9 @@ pub const HEADER_H: f32 = 48.;
 /// The narrowest the main pane (document, Home, settings) gets and the
 /// window's minimum width: a narrower window hides the sidebar.
 pub const DOC_MIN_W: f32 = 480.;
+/// On the web/APK build, below this width the sidebar is an overlay drawer
+/// over the full-width pane instead of a column beside it (phones in portrait).
+pub const NARROW_W: f32 = 760.;
 pub(crate) const HEADER_ACTIONS_H: f32 = 32.;
 
 impl Render for Workspace {
@@ -2469,6 +2497,16 @@ impl Render for Workspace {
         // sidebar instead of being refused. The window's own minimum is DOC_MIN_W.
         let vs = window.viewport_size();
         let vw = f32::from(vs.width);
+        let narrow = cfg!(target_family = "wasm") && vw < NARROW_W;
+        // The first frame may still report a zero/placeholder width: wait for
+        // the real viewport before deciding a phone from a tablet.
+        if cfg!(target_family = "wasm") && !self.layout_ready && vw >= 1.0 {
+            self.layout_ready = true;
+            // A phone starts with the note full width; a tablet keeps the column.
+            self.sidebar_open = !self.quick_note && !narrow;
+        }
+        self.narrow = narrow;
+        let side_room = self.sidebar_open && !narrow;
         if self.widen_from.is_some_and(|w| (w - vw).abs() > 0.5) { self.widen_from = None; }
         // The web build's window is the page: never resized from here.
         // Opened by hand: no longer waiting to come back by itself.
@@ -2484,9 +2522,25 @@ impl Render for Workspace {
             }
         }
         self.sidebar_was_open = self.sidebar_open;
-        let sidebar = if self.sidebar_open { Some(if matches!(self.view, View::Settings | View::Trash) { self.render_settings_sidebar(window, cx) } else { self.render_sidebar(window, cx) }) } else { None };
+        let mut sidebar = if self.sidebar_open { Some(if matches!(self.view, View::Settings | View::Trash) { self.render_settings_sidebar(window, cx) } else { self.render_sidebar(window, cx) }) } else { None };
+        // A narrow (phone) window shows the sidebar as a drawer over the pane,
+        // with a scrim to its right that closes it.
+        let mut drawer = None;
+        if narrow && let Some(s) = sidebar.take() {
+            drawer = Some(
+                div().id("sidebar-drawer").occlude().absolute().inset_0().flex()
+                    .child(div().occlude().h_full().flex_none().bg(Theme::window()).shadow(theme::shadow_note()).child(s))
+                    .child(div().flex_1().h_full().bg(hsla(0., 0., 0., 0.30))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|w, _, _, cx| {
+                            cx.stop_propagation();
+                            w.sidebar_open = false;
+                            cx.notify();
+                        })))
+                    .into_any_element(),
+            );
+        }
         let row_menu = self.render_row_menu(window, cx);
-        let resize = self.sidebar_open.then(|| self.render_resize_handle(window, cx));
+        let resize = side_room.then(|| self.render_resize_handle(window, cx));
         let resize_overlay = self.render_resize_overlay(cx);
         let folder_drag_overlay = self.render_folder_drag_overlay(cx);
         let home_drag_overlay = self.render_home_drag_overlay(window, cx);
@@ -2499,6 +2553,7 @@ impl Render for Workspace {
         let doc_info = self.render_doc_info(cx);
         let history = self.render_history(cx);
         let confirm = self.render_confirm(cx);
+        let vault_prompt = self.render_vault_prompt(window, cx);
         let trash_menu = self.render_trash_menu(cx);
         let home_menus = self.render_home_menus(cx);
         let theme_menu = self.render_theme_menu(cx);
@@ -2516,7 +2571,7 @@ impl Render for Workspace {
         };
         let main = match self.view {
             View::Doc if self.split.is_some() => {
-                let pane_w = f32::from(window.viewport_size().width) - if self.sidebar_open { self.sidebar_w(window) } else { 0. };
+                let pane_w = f32::from(window.viewport_size().width) - if side_room { self.sidebar_w(window) } else { 0. };
                 self.render_panes(pane_w, window, cx)
             }
             View::Doc => div()
@@ -2525,7 +2580,7 @@ impl Render for Workspace {
                 .h_full()
                 .flex()
                 .flex_col()
-                .child(self.top_bar(f32::from(window.viewport_size().width) - if self.sidebar_open { self.sidebar_w(window) } else { 0. }, false, cx))
+                .child(self.top_bar(f32::from(window.viewport_size().width) - if side_room { self.sidebar_w(window) } else { 0. }, false, cx))
                 .children(self.render_history_banner(cx))
                 .child(
                     div()
@@ -2550,6 +2605,7 @@ impl Render for Workspace {
             View::Settings => self.render_settings(cx),
             View::Calendar => self.render_calendar(window, cx),
             View::Review => self.render_review(window, cx),
+            View::Vault => self.render_vault_page(window, cx),
         };
         let move_dlg = self.render_move_dialog(cx);
         let export_md = self.render_export_md(cx);
@@ -2706,6 +2762,7 @@ impl Render for Workspace {
             }))
             .children(sidebar)
             .child(note)
+            .children(drawer)
             .children(resize)
             .children(crate::ui::window_controls(window))
             .children(row_menu)
@@ -2720,6 +2777,7 @@ impl Render for Workspace {
             .children(pref_menu)
             .children(font_menu)
             .children(confirm)
+            .children(vault_prompt)
             .children(move_dlg)
             .children(export_md)
             .children(search)

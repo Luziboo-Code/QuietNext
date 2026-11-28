@@ -211,7 +211,18 @@ fn faded(shadows: Vec<BoxShadow>, a: f32) -> Vec<BoxShadow> {
 
 impl Workspace {
     fn drag_rows(&self) -> Vec<Row> {
-        crate::tree::Tree::new(&self.entries).rows(|id| self.expanded.contains(id)).into_iter()
+        let locked = crate::vault::Vault::new(&crate::store::Store::root_dir()).locked();
+        let mut entries = self.entries.clone();
+        for l in locked {
+            if entries.iter().any(|e| e.id == format!("vault:{}", l.key)) { continue }
+            let meta = crate::store::Meta {
+                folder: l.folder.then(|| l.name.clone()), parent: l.parent_id.clone(),
+                order: l.order, root_order: l.root_order, modified: l.modified, created: l.modified,
+                ..Default::default()
+            };
+            entries.push(Entry { id: format!("vault:{}", l.key), meta, title: l.name, icon: None, body: Default::default(), reminders: vec![], links: vec![] });
+        }
+        crate::tree::Tree::new(&entries).rows(|id| self.expanded.contains(id)).into_iter()
             .filter(|(e, _)| self.folder_drag.active.as_ref().is_none_or(|d| !d.started || !d.excluded.contains(&e.id)))
             .map(|(e, depth)| Row { entry: e.clone(), depth }).collect()
     }
@@ -791,6 +802,17 @@ impl Workspace {
             if !on_screen(y) { continue; }
             let a = reveal[i];
             let hid = id.clone();
+            let locked_key = r.entry.id.strip_prefix("vault:").map(str::to_string);
+            let child: AnyElement = if let Some(key) = locked_key {
+                div().id(SharedString::from(format!("locked-{key}"))).h_full().pl(px(6.)).pr(px(4.)).flex().items_center().gap(px(9.))
+                    .text_size(px(theme::ui_font())).text_color(Theme::sidebar_text())
+                    .cursor_pointer().on_click(cx.listener(move |w, _, window, cx| w.begin_unlock(key.clone(), window, cx)))
+                    .child(div().size(px(20.)).flex_none().flex().items_center().justify_center().child(icon("ft-lock", 18., Theme::icon())))
+                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.entry.title.clone()))
+                    .into_any_element()
+            } else {
+                self.doc_row(&r.entry, "doc", 0, r.entry.meta.folder.is_some(), cx).into_any_element()
+            };
             let el = div().id(SharedString::from(format!("frow-{id}"))).h(row_h)
                 .opacity(fx.show.unit() * a)
                 .on_hover(cx.listener(move |w, on: &bool, _, cx| {
@@ -802,7 +824,7 @@ impl Workspace {
                     .bg(theme::raised(Theme::bg_body()).opacity(lift)).shadow(faded(theme::shadow_panel(), lift))))
                 .when(fx.glow.unit() > 0.005, |d| d.child(div().absolute().inset_0().rounded(radius).bg(Theme::sidebar_landed().opacity(fx.glow.unit()))))
                 .when(hover > 0.005, |d| d.child(div().absolute().inset_0().rounded(radius).bg(Theme::sidebar_hover().opacity(hover))))
-                .child(self.doc_row(&r.entry, "doc", 0, r.entry.meta.folder.is_some(), cx));
+                .child(child);
             // Revealed rows settle the last few pixels as they fade in.
             container = container.child(clipped(el, x, y - 4. * (1. - a), w, band));
         }

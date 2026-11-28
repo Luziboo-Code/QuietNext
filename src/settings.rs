@@ -147,6 +147,8 @@ pub struct Preferences {
     pub ui_family: String,
     /// 外观 › 文档字体: the family the note's body text and headings are drawn
     /// in (a system family name); empty follows the document theme.
+    #[serde(default)]
+    pub unified_password_on: bool,
     pub doc_family: String,
     /// When 稍后 put off moving the library to real folders (Unix seconds; 0 never).
     pub migrate_later: u64,
@@ -211,7 +213,7 @@ fn keep_blank_lines_default() -> bool { true }
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ui_family: String::new(), doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), templates: default_templates() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), templates: default_templates() }
     }
 }
 
@@ -403,7 +405,7 @@ impl Page {
             Page::Review => "review",
             Page::Sync => "restore",
             Page::Shortcuts => "keyboard",
-            Page::Random => "restore",
+            Page::Random => "shuffle",
             Page::Library => "storage",
             Page::About => "info",
         }
@@ -433,8 +435,10 @@ pub(crate) fn caption(t: &'static str) -> Div {
 
 /// One setting: title and an optional description on the left, the control on the right.
 fn row(title: impl Into<SharedString>, desc: Option<SharedString>, control: impl IntoElement) -> Div {
-    div().w_full().min_h(px(48.)).px(px(16.)).py(px(10.)).flex().items_center().justify_between().gap(px(24.))
-        .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
+    // Wrapping: on a phone (or with longer labels) the control drops below the
+    // text instead of squeezing it to a one-letter-wide column.
+    div().w_full().min_h(px(48.)).px(px(16.)).py(px(10.)).flex().flex_wrap().items_center().justify_between().gap(px(24.))
+        .child(div().flex_1().min_w(px(200.)).flex().flex_col().gap(px(2.))
             .child(div().text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).text_color(Theme::text()).child(title.into()))
             .children(desc.map(|d| div().text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption()).child(d))))
         .child(div().flex_none().flex().items_center().gap(px(8.)).child(control))
@@ -1028,6 +1032,9 @@ impl Workspace {
     pub(crate) fn open_settings(&mut self, page: Page, cx: &mut Context<Self>) {
         self.cancel_shortcut_recording(cx);
         self.settings_page = page;
+        // A phone's settings navigation is the sidebar drawer: picking a page
+        // puts it away, as with the main sidebar.
+        if self.narrow { self.sidebar_open = false; }
         self.theme_menu = None;
         self.lang_menu = None;
         self.pref_menu = None;
@@ -1113,9 +1120,17 @@ impl Workspace {
             .child(div().id("settings-content").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.settings_scroll)
                 .child(div().w_full().flex().flex_col().items_center().px(px(32.)).pb(px(64.))
                     .child(div().w_full().max_w(px(if page == Page::Shortcuts { 760. } else { COLUMN_W })).flex().flex_col().gap(px(28.))
-                        .child(div().flex().items_center().gap(px(16.))
-                            .child(div().flex_1().min_w_0().px(px(4.)).text_size(px(22.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child(page.title()))
-                            .when(page == Page::Shortcuts, |d| d.child(self.shortcut_actions(cx))))
+                        .child(if page == Page::Shortcuts && self.narrow {
+                            // The search field leaves no room beside the title on
+                            // a phone: title above, search below at full width.
+                            div().w_full().flex().flex_col().gap(px(10.))
+                                .child(div().w_full().min_w_0().px(px(4.)).text_size(px(22.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child(page.title()))
+                                .child(self.shortcut_actions(cx))
+                        } else {
+                            div().flex().items_center().gap(px(16.))
+                                .child(div().flex_1().min_w_0().px(px(4.)).text_size(px(22.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child(page.title()))
+                                .when(page == Page::Shortcuts, |d| d.child(self.shortcut_actions(cx)))
+                        })
                         .child(body))))
             .into_any_element()
     }
@@ -1160,6 +1175,11 @@ impl Workspace {
                     switch("pref-backspace-title", p.backspace_to_title).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.backspace_to_title = !p.backspace_to_title, cx)))).into_any_element(),
                 row(tr("保留空行", "Keep blank lines"), desc(tr("Markdown 文档中的空行不再自动合并；关闭后空行会被压缩。", "Blank lines in Markdown documents are kept; when off they are collapsed.")),
                     switch("pref-blank-lines", p.keep_blank_lines).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.keep_blank_lines = !p.keep_blank_lines, cx)))).into_any_element(),
+                row(tr("统一加密密码", "Unified encryption password"), desc(tr("开启后加密时默认使用这个密码，也可以为单个项目单独设置。密码只保存在这台电脑。", "When on, encryption uses this password by default; individual items can still use their own. Stored on this computer only.")),
+                    div().flex().items_center().gap(px(8.))
+                        .child(switch("pref-unified-password", p.unified_password_on).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.unified_password_on = !p.unified_password_on, cx))))
+                        .child(button("set-unified-password", tr("设置密码", "Set password")).on_click(cx.listener(|w, _, window, cx| w.begin_set_unified(window, cx)))))
+                    .into_any_element(),
                 // The key as bound (Ctrl+N off macOS, or the user's own), in every language's text.
                 row(tr("快捷新建默认类型", "Quick new (⌘N)").replace("⌘N", new_key), Some(tr("⌘N 新建时创建的类型；「记住上次」沿用你上次从新建菜单选的类型。", "What ⌘N creates; “Last used” repeats the type you last picked from the New menu.").replace("⌘N", new_key).into()), {
                     let sel = match p.new_default.as_str() { "doc" => 1, "markdown" => 2, _ => 0 };
@@ -2599,6 +2619,48 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "定位当前文档" => "Locate current document",
         "后退" => "Back",
         "前进" => "Forward",
+        "保险箱" => "Vault",
+        "确认密码" => "Confirm password",
+        "密码至少需要 6 位" => "Password must be at least 6 characters",
+        "两次输入的密码不一致" => "Passwords do not match",
+        "密码错误" => "Wrong password",
+        "保险箱已创建" => "Vault created",
+        "添加文件" => "Add files",
+        "锁定" => "Lock",
+        "解锁" => "Unlock",
+        "创建保险箱" => "Create vault",
+        "还没有文件。添加的文件会加密保存在保险箱中。" => "No files yet. Added files are encrypted in the vault.",
+        "输入保险箱密码以解锁。" => "Enter the vault password to unlock.",
+        "为保险箱设置密码。文件会使用 AES-256-GCM 加密保存，密码无法找回。" => "Set a vault password. Files are encrypted with AES-256-GCM; the password cannot be recovered.",
+        "从文档库添加" => "Add from library",
+        "选择要加入保险箱的文档" => "Choose a library document",
+        "还没有可以添加的文档" => "No documents to add",
+        "已加入保险箱" => "Added to vault",
+        "无法读取文档文件" => "Could not read the document file",
+        "还没有文档。从文档库添加的文档会连同图片和附件一起加密保存。" => "No documents yet. Documents added from the library are encrypted together with their images and attachments.",
+        "该文档类型暂不支持在保险箱中打开" => "This document type cannot be opened from the vault yet",
+        "已从保险箱恢复到我的文档并打开" => "Restored from the vault to My Documents and opened",
+        "选择要加入保险箱的文件夹或文档" => "Choose a library folder or document",
+        "已移入保险箱" => "Moved to vault",
+        "文件夹已移入保险箱" => "Folder moved to vault",
+        "文件夹为空，未移动" => "The folder is empty, so nothing was moved",
+        "还原到我的文档" => "Restore to My Documents",
+        "已还原到我的文档原位置" => "Restored to its original place in My Documents",
+        "加密" => "Encrypt",
+        "输入密码以加密所选内容。" => "Enter the password to encrypt the selected items.",
+        "设置密码后将加密所选内容。" => "Set a password to encrypt the selected items.",
+        "输入密码以解锁。" => "Enter the password to unlock.",
+        "已加密，输入密码后可展开或打开" => "Encrypted. Enter the password to expand or open.",
+        "已解锁并恢复到我的文档" => "Unlocked and restored to My Documents",
+        "统一加密密码" => "Unified encryption password",
+        "开启后加密时默认使用这个密码，也可以为单个项目单独设置。密码只保存在这台电脑。" => "When on, encryption uses this password by default; individual items can still use their own. Stored on this computer only.",
+        "设置密码" => "Set password",
+        "设置统一密码" => "Set unified password",
+        "设置统一的加密密码。加密时默认使用它，也可以为单个项目单独设置。" => "Set a unified encryption password. Encryption uses it by default; individual items can still use their own.",
+        "选择本次加密使用的密码。" => "Choose the password for this encryption.",
+        "使用统一密码" => "Use unified password",
+        "单独设置密码" => "Set a separate password",
+        "统一密码已保存" => "Unified password saved",
         "港元" => "Hong Kong dollar",
         "澳大利亚元" => "Australian dollar",
         "瑞士法郎" => "Swiss franc",

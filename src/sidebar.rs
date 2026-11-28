@@ -14,7 +14,7 @@ use gpui::{prelude::FluentBuilder, *};
 const ROW_MENU_W: f32 = 180.;
 const ROW_ITEM: f32 = crate::ui::MENU_ROW_H;
 const ROW_DIVIDER: f32 = 11.;
-const ROW_ITEMS: usize = 10;
+const ROW_ITEMS: usize = 11;
 const ROW_DIVIDERS: usize = 2;
 const DOWNLOAD_INDEX: usize = 6;
 const DIVIDERS_BEFORE_DOWNLOAD: usize = 1;
@@ -27,7 +27,7 @@ const fn row_sub_top(menu_top: f32) -> f32 {
     menu_top + DOWNLOAD_INDEX as f32 * ROW_ITEM + DIVIDERS_BEFORE_DOWNLOAD as f32 * ROW_DIVIDER
 }
 
-const _: () = assert!(row_menu_height(ROW_ITEMS, ROW_DIVIDERS) == 356.);
+const _: () = assert!(row_menu_height(ROW_ITEMS, ROW_DIVIDERS) == 388.);
 const _: () = assert!(row_sub_top(0.) == 203.);
 
 /// Sidebar geometry (measured from the window edge), shared by the
@@ -191,6 +191,7 @@ impl Workspace {
             }
             list = list.child(div().h(px(GROUP_GAP - SECTION_TOP)));
         }
+        // 保险箱: a top-level entry below 置顶 / 临时记录, outside 我的文档.
         // Dropped from outside with no tree shown to open a slot in: the heading lights.
         list = list.child(self.section(1, crate::settings::text("我的文档"), cx).rounded(px(ROW_R)).when(self.sidebar_drop_top(), |d| d.bg(Theme::sidebar_selected())));
         if !self.folded[1] {
@@ -838,6 +839,7 @@ impl Workspace {
         let pdf = m.id.clone();
         let new_window = m.id.clone();
         let split = m.id.clone();
+        let encrypt = m.id.clone();
         let sub_bounds = self.row_sub_bounds.clone();
         // The menu follows its longest translation too (#225); its rendered
         // width (from the previous frame — a submenu only opens after one)
@@ -918,6 +920,11 @@ impl Workspace {
                 item("rm-rename", "square-pen", crate::settings::text("重命名"))
                     .on_hover(set_sub(false))
                     .on_click(cx.listener(move |w, _, window, cx| w.start_rename(&ren, window, cx))),
+            )
+            .child(
+                item("rm-encrypt", "ft-lock", crate::settings::text("加密"))
+                    .on_hover(set_sub(false))
+                    .on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.begin_encrypt(vec![encrypt.clone()], window, cx); })),
             )
             .child(divider())
             .child(
