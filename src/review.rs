@@ -148,12 +148,12 @@ fn ai_key_path() -> PathBuf {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     crate::store::Store::root_dir().to_string_lossy().hash(&mut h);
-    dirs::data_local_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir)
-        .join("quiet-md").join("libraries").join(format!("{:016x}-ai-key.json", h.finish()))
+    dirs::data_local_dir().or_else(dirs::home_dir).unwrap_or_else(fdl_core::vfs::temp_dir)
+        .join("quietnext").join("libraries").join(format!("{:016x}-ai-key.json", h.finish()))
 }
 
 fn load_ai_key() -> String {
-    std::fs::read(ai_key_path()).ok()
+    fdl_core::vfs::read(ai_key_path()).ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| v.get("api_key").and_then(|k| k.as_str()).map(str::to_string))
         .unwrap_or_default()
@@ -162,9 +162,9 @@ fn load_ai_key() -> String {
 fn save_ai_key(key: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let p = ai_key_path();
-    if let Some(dir) = p.parent() { std::fs::create_dir_all(dir)?; }
+    if let Some(dir) = p.parent() { fdl_core::vfs::create_dir_all(dir)?; }
     let tmp = p.with_extension("json.tmp");
-    let mut opts = std::fs::OpenOptions::new();
+    let mut opts = fdl_core::vfs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)] {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -173,7 +173,7 @@ fn save_ai_key(key: &str) -> std::io::Result<()> {
     let mut f = opts.open(&tmp)?;
     f.write_all(serde_json::json!({ "api_key": key }).to_string().as_bytes())?;
     f.sync_all()?;
-    std::fs::rename(tmp, p)
+    fdl_core::vfs::rename(tmp, p)
 }
 
 pub(crate) fn ai_key() -> String { load_ai_key() }
@@ -346,20 +346,37 @@ impl Workspace {
                 .bg(Theme::primary()).text_color(gpui::white()).text_size(px(12.)).hover(|s| s.opacity(0.9)).child(tr("开始复习", "Start review"))
                 .on_click(cx.listener(|w, _, _, cx| w.start_review(cx)))
         };
-        let header_inner = div().w_full().flex().items_center().child(title).child(summary).child(div().flex_1())
-            .child(div().mr(px(8.)).child(ai)).child(div().mr(px(8.)).child(new_card)).child(session);
+        // A phone header keeps the title and the start/stop button only: the
+        // summary and the AI / new-card buttons do not fit beside them.
+        let header_inner = div().w_full().flex().items_center().child(title)
+            .when(!self.narrow, |d| d.child(summary))
+            .child(div().flex_1())
+            .when(!self.narrow, |d| d.child(div().mr(px(8.)).child(ai)))
+            .when(!self.narrow, |d| d.child(div().mr(px(8.)).child(new_card)))
+            .child(session);
         let header = crate::trash::page_header_with(self, header_inner, 26., cx);
 
-        let body = div().flex().flex_1().min_h_0()
-            .child(self.review_sidebar(cx))
-            .child(self.review_main(window, cx))
-            .child(self.review_stats(cx));
+        let main = self.review_main(window, cx);
+        let side = self.review_sidebar(window, cx);
+        let body = if self.narrow {
+            // Phone: deck and filters on top, the card / session below; the
+            // stats column is desktop-only.
+            let h = (f32::from(window.viewport_size().height) * 0.38).clamp(200., 360.);
+            div().flex().flex_1().min_h_0().flex_col()
+                .child(div().flex_none().w_full().h(px(h)).child(side))
+                .child(div().flex_1().min_h_0().flex().child(main))
+        } else {
+            div().flex().flex_1().min_h_0()
+                .child(side)
+                .child(main)
+                .child(self.review_stats(cx))
+        };
         div().flex_1().min_w_0().h_full().flex().flex_col().bg(Theme::bg_body())
             .font_family(theme::ui_family()).text_color(Theme::text())
             .child(header).child(body).into_any_element()
     }
 
-    fn review_sidebar(&self, cx: &mut Context<Self>) -> Div {
+    fn review_sidebar(&self, _window: &Window, cx: &mut Context<Self>) -> Div {
         let at = now();
         let cards = self.review.sorted(at);
         let filters = [(Filter::All, tr("全部", "All")), (Filter::Due, tr("待复习", "Due")), (Filter::New, tr("新卡片", "New"))];
@@ -388,8 +405,9 @@ impl Workspace {
                     .child(div().text_size(px(9.)).text_color(Theme::text_placeholder()).child(sub)))
                 .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.open_card(Some(id.clone()), window, cx); })));
         }
-        div().flex_none().w(px(PANEL_W)).h_full().border_r_1().border_color(Theme::line_divider())
-            .flex().flex_col().px(px(14.)).py(px(10.)).overflow_hidden()
+        let root = div().flex_none().h_full().flex().flex_col().px(px(14.)).py(px(10.)).overflow_hidden();
+        let root = if self.narrow { root.w_full().border_b_1() } else { root.w(px(PANEL_W)).border_r_1() };
+        root.border_color(Theme::line_divider())
             .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_caption()).child(tr("牌组", "Deck")))
             .child(div().id("rev-deck").mt(px(6.)).h(px(30.)).px(px(6.)).flex().items_center().gap(px(8.)).rounded(px(7.)).bg(Theme::fill_hover())
                 .child(icon("review", 14., Theme::primary()))
@@ -1047,8 +1065,8 @@ fn generate_ai(base: &str, key: &str, model: &str, source: &str, count: u32) -> 
         "temperature": 0.4,
         "max_tokens": 1200 + count as i64 * 250
     }).to_string();
-    let header = std::env::temp_dir().join(format!("quiet-next-ai-{}.hdr", uuid::Uuid::new_v4()));
-    std::fs::write(&header, format!("Authorization: Bearer {key}\n")).map_err(|e| format!("写入请求头失败：{e}"))?;
+    let header = fdl_core::vfs::temp_dir().join(format!("quiet-next-ai-{}.hdr", uuid::Uuid::new_v4()));
+    fdl_core::vfs::write(&header, format!("Authorization: Bearer {key}\n")).map_err(|e| format!("写入请求头失败：{e}"))?;
     let header_arg = format!("@{}", header.display());
     let mut cmd = std::process::Command::new("curl");
     cmd.arg("-sS").arg("--max-time").arg("120").arg("-X").arg("POST").arg(&url)
@@ -1060,14 +1078,14 @@ fn generate_ai(base: &str, key: &str, model: &str, source: &str, count: u32) -> 
     { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => { let _ = std::fs::remove_file(&header); return Err(format!("无法启动 curl：{e}")) }
+        Err(e) => { let _ = fdl_core::vfs::remove_file(&header); return Err(format!("无法启动 curl：{e}")) }
     };
     if let Some(mut stdin) = child.stdin.take() && let Err(e) = stdin.write_all(body.as_bytes()) {
-        let _ = std::fs::remove_file(&header);
+        let _ = fdl_core::vfs::remove_file(&header);
         return Err(format!("发送请求失败：{e}"));
     }
     let output = child.wait_with_output().map_err(|e| format!("请求失败：{e}"))?;
-    let _ = std::fs::remove_file(&header);
+    let _ = fdl_core::vfs::remove_file(&header);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr.is_empty() { "AI 请求失败".into() } else { stderr });

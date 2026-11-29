@@ -4395,8 +4395,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "quiet_md"
-version = "0.1.47"
+name = "quietnext"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "anyhow",

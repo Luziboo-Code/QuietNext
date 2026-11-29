@@ -372,7 +372,7 @@ fn parsed_cache_version() -> String { format!("{}-{PARSED_CACHE}", env!("CARGO_P
 /// Beside the other things this computer keeps about `root`, in the cache folder.
 fn parsed_cache_path(root: &Path) -> PathBuf {
     let tmp = crate::vfs::temp_dir();
-    let base = if cfg!(test) || root.starts_with(&tmp) { tmp.join("quiet-md-local") } else { dirs::cache_dir().unwrap_or(tmp).join("quiet-md") };
+    let base = if cfg!(test) || root.starts_with(&tmp) { tmp.join("quietnext-local") } else { dirs::cache_dir().unwrap_or(tmp).join("quietnext") };
     base.join("list").join(format!("{}.json", library_key(root)))
 }
 
@@ -672,8 +672,8 @@ fn library_key(root: &Path) -> String {
 /// temporary folder (scripted runs), which never touch the real one.
 fn local_file_for(root: &Path) -> PathBuf {
     let tmp = crate::vfs::temp_dir();
-    let base = if cfg!(test) || root.starts_with(&tmp) || tmp.fs_canonicalize().is_ok_and(|t| root.starts_with(t)) { tmp.join("quiet-md-local") }
-        else { dirs::data_local_dir().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md") };
+    let base = if cfg!(test) || root.starts_with(&tmp) || tmp.fs_canonicalize().is_ok_and(|t| root.starts_with(t)) { tmp.join("quietnext-local") }
+        else { dirs::data_local_dir().unwrap_or_else(crate::vfs::temp_dir).join("quietnext") };
     base.join("libraries").join(format!("{}.json", library_key(root)))
 }
 
@@ -700,12 +700,12 @@ fn ext_of(m: &Meta) -> &str {
 }
 
 impl Store {
-    /// `QUIET_MD_HOME`, else the folder picked at first launch (`library.json`
+    /// `QUIETNEXT_HOME`, else the folder picked at first launch (`library.json`
     /// outside the library, since everything else lives inside it), else a
     /// folder of its own in the user's Documents, where they can see and back it up.
     pub fn root_dir() -> PathBuf {
         if let Some(p) = ROOT.read().unwrap().clone() { return p }
-        std::env::var_os("QUIET_MD_HOME").map(PathBuf::from)
+        std::env::var_os("QUIETNEXT_HOME").map(PathBuf::from)
             .or_else(|| crate::vfs::read(Self::location_file()).ok().and_then(|b| serde_json::from_slice::<Location>(&b).ok()).map(|l| l.path).filter(|p| p.fs_is_absolute()))
             .unwrap_or_else(Self::default_root)
     }
@@ -714,11 +714,7 @@ impl Store {
         // The web build's library lives in memory (vfs).
         if cfg!(target_family = "wasm") { return PathBuf::from("/QuietNext") }
         let docs = dirs::document_dir().or_else(|| dirs::home_dir().map(|h| h.join("Documents"))).unwrap_or_else(|| PathBuf::from("."));
-        let next = docs.join("QuietNext");
-        // A library from before either rename keeps opening where it is.
-        let old_next = docs.join("Quiet.Next");
-        let old = docs.join("Quiet.md");
-        if next.fs_exists() { next } else if old_next.fs_exists() { old_next } else if old.fs_exists() { old } else { next }
+        docs.join("QuietNext")
     }
 
     /// The library's own data (`.quiet/`): preferences, shortcuts, themes,
@@ -919,15 +915,15 @@ impl Store {
 
     /// The pointer to a library outside Documents; per user, never synced.
     pub fn location_file() -> PathBuf {
-        dirs::data_local_dir().unwrap_or_else(crate::vfs::temp_dir).join("quiet-md").join("library.json")
+        dirs::data_local_dir().unwrap_or_else(crate::vfs::temp_dir).join("quietnext").join("library.json")
     }
 
     /// Use `root` for the rest of this run, and from now on unless
-    /// `QUIET_MD_HOME` says otherwise. The default location needs no pointer.
+    /// `QUIETNEXT_HOME` says otherwise. The default location needs no pointer.
     pub fn set_root_dir(root: PathBuf) -> Result<()> {
         let file = Self::location_file();
-        // Test runs (`QUIET_MD_HOME`) never move the real library.
-        if std::env::var_os("QUIET_MD_HOME").is_some() {}
+        // Test runs (`QUIETNEXT_HOME`) never move the real library.
+        if std::env::var_os("QUIETNEXT_HOME").is_some() {}
         else if root == Self::default_root() { let _ = crate::vfs::remove_file(&file); }
         else {
             crate::vfs::create_dir_all(file.parent().unwrap())?;
@@ -1127,7 +1123,7 @@ impl Store {
 
     fn recovery_dir(&self) -> PathBuf {
         dirs::data_local_dir().unwrap_or_else(crate::vfs::temp_dir)
-            .join("quiet-md/recovery").join(library_key(&self.root))
+            .join("quietnext/recovery").join(library_key(&self.root))
     }
 
     pub fn recover_later(&self, doc: &Document) -> Result<()> {
@@ -2462,6 +2458,27 @@ impl Store {
         let before = self.versions(id).first().map(|v| v.name.clone());
         crate::versions::snapshot_bytes(&self.history_base(), id, "sqlite", &bytes, crate::time::now_ms(), self.settings().history_limit(), force)?;
         Ok(self.versions(id).first().map(|v| v.name.clone()) != before)
+    }
+
+    /// A 数据表's file kept as a version. The web/APK build keeps tables
+    /// off the SQLite path, so there is nothing to snapshot.
+    #[cfg(target_family = "wasm")]
+    pub fn snapshot_table(&self, _id: &str, _force: bool) -> Result<bool> { Ok(false) }
+
+    /// The SQLite-backed table file cannot be made here yet.
+    #[cfg(target_family = "wasm")]
+    pub fn create_table_in(&mut self, _title: &str, _base: &crate::table::Base, _parent: Option<&str>) -> Result<String> {
+        anyhow::bail!("此版本暂不支持数据表 / Data tables are not available in this build")
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub fn copy_table(&mut self, _src: &str, _title: &str) -> Result<String> {
+        anyhow::bail!("此版本暂不支持数据表 / Data tables are not available in this build")
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub fn copy_table_version(&mut self, _src: &str, _name: &str, _title: &str) -> Result<String> {
+        anyhow::bail!("此版本暂不支持数据表 / Data tables are not available in this build")
     }
 
     /// The text a version's changes are counted on: a 数据表's rows as lines.

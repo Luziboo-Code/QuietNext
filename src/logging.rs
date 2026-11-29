@@ -12,21 +12,21 @@ static OPENED: OnceLock<PathBuf> = OnceLock::new();
 /// `~/Library/Logs/quiet.md` on macOS, `%LOCALAPPDATA%\quiet.md\logs` on
 /// Windows; independent of where the program itself lives.
 pub fn dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("QUIET_MD_LOG_DIR") { return PathBuf::from(d) }
+    if let Some(d) = std::env::var_os("QUIETNEXT_LOG_DIR") { return PathBuf::from(d) }
     #[cfg(target_os = "macos")]
-    let base = dirs::home_dir().map(|h| h.join("Library").join("Logs").join("quiet.md"));
+    let base = dirs::home_dir().map(|h| h.join("Library").join("Logs").join("quietnext"));
     #[cfg(not(target_os = "macos"))]
-    let base = dirs::data_local_dir().map(|d| d.join("quiet.md").join("logs"));
-    base.unwrap_or_else(|| fdl_core::vfs::temp_dir().join("quiet.md-logs"))
+    let base = dirs::data_local_dir().map(|d| d.join("quietnext").join("logs"));
+    base.unwrap_or_else(|| fdl_core::vfs::temp_dir().join("quietnext-logs"))
 }
 
 /// The file actually written (the temp fallback included).
-pub fn path() -> PathBuf { OPENED.get().cloned().unwrap_or_else(|| dir().join("quiet-md.log")) }
+pub fn path() -> PathBuf { OPENED.get().cloned().unwrap_or_else(|| dir().join("quietnext.log")) }
 
 struct Logger;
 
 impl log::Log for Logger {
-    fn enabled(&self, m: &log::Metadata) -> bool { m.level() <= log::Level::Warn || m.target().starts_with("quiet_md") }
+    fn enabled(&self, m: &log::Metadata) -> bool { m.level() <= log::Level::Warn || m.target().starts_with("quietnext") }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) { write(&format!("{} {}: {}", r.level(), r.target(), r.args())); }
     }
@@ -39,14 +39,14 @@ impl log::Log for Logger {
 pub fn init() {
     let open = |dir: PathBuf| -> std::io::Result<File> {
         std::fs::create_dir_all(&dir)?;
-        let p = dir.join("quiet-md.log");
+        let p = dir.join("quietnext.log");
         let big = std::fs::metadata(&p).is_ok_and(|m| m.len() > 1 << 20);
-        if big { let _ = std::fs::rename(&p, dir.join("quiet-md.old.log")); }
+        if big { let _ = std::fs::rename(&p, dir.join("quietnext.old.log")); }
         let f = OpenOptions::new().create(true).append(true).open(&p)?;
         let _ = OPENED.set(p);
         Ok(f)
     };
-    if let Ok(f) = open(dir()).or_else(|_| open(fdl_core::vfs::temp_dir().join("quiet.md-logs"))) { let _ = FILE.set(Mutex::new(f)); }
+    if let Ok(f) = open(dir()).or_else(|_| open(fdl_core::vfs::temp_dir().join("quietnext-logs"))) { let _ = FILE.set(Mutex::new(f)); }
     let _ = log::set_logger(&Logger).map(|()| log::set_max_level(log::LevelFilter::Info));
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

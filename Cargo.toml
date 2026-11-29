@@ -1,12 +1,12 @@
 [package]
-name = "quiet_md"
-version = "0.1.47"
+name = "quietnext"
+version = "0.2.0"
 edition = "2024"
 autobins = false
 description = "A fast, local-first rich text notes app for macOS and Windows, drawn with GPUI and compatible with Feishu DocxXML"
 license = "MIT"
 readme = "README.md"
-authors = ["s1dashu"]
+authors = ["QuietNext"]
 keywords = ["notes", "markdown", "editor", "gpui", "local-first"]
 categories = ["text-editors"]
 
