@@ -24,7 +24,7 @@ fn unified_path() -> Option<PathBuf> {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     Store::root_dir().to_string_lossy().hash(&mut h);
-    Some(dirs::data_local_dir().or_else(dirs::home_dir)?.join("quiet-md").join("unified").join(format!("{:016x}.txt", h.finish())))
+    Some(dirs::data_local_dir().or_else(dirs::home_dir)?.join("quietnext").join("unified").join(format!("{:016x}.txt", h.finish())))
 }
 
 pub fn unified_password() -> Option<String> {

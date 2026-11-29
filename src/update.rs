@@ -24,22 +24,26 @@
 //! asks for no newer version, or names a version the manifest does not offer
 //! yet forces nothing. Copies before this one never read the file.
 //!
-//! `QUIET_MD_UPDATE_URL` points the check at another folder (testing; it also
+//! `QUIETNEXT_UPDATE_URL` points the check at another folder (testing; it also
 //! enables the check in unsigned builds, and allows http and any host). The public key can be replaced at
-//! build time with `QUIET_MD_UPDATE_PUBKEY`.
+//! build time with `QUIETNEXT_UPDATE_PUBKEY`.
 
 use gpui::{prelude::FluentBuilder, *};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-const BASE: &str = "https://download.quiet.md/latest";
+const BASE: &str = "https://github.com/Luziboo-Code/QuietNext/releases/latest/download";
+/// QuietNext is distributed only through GitHub Releases; the fork's update
+/// service is deliberately not contacted.
+const UPDATE_ENABLED: bool = true;
 /// Where every package lives (`v<version>/<name>`); a manifest naming any
 /// other host is refused.
-const PACKAGES: &str = "https://download.quiet.md/";
-const KEY: &str = match option_env!("QUIET_MD_UPDATE_PUBKEY") { Some(k) => k, None => include_str!("../packaging/update-key.pub") };
+const PACKAGES: &str = "https://github.com/Luziboo-Code/QuietNext/releases/download/";
+const KEY: &str = match option_env!("QUIETNEXT_UPDATE_PUBKEY") { Some(k) => k, None => include_str!("../packaging/update-key.pub") };
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Manifest {
@@ -80,20 +84,13 @@ fn set(state: State, cx: &mut App) {
 
 /// Starts the periodic check.
 pub fn init(cx: &mut App) {
+    if !UPDATE_ENABLED { return }
     cx.set_global(Updater { state: State::Idle, told: None, last: None, forced: None, policy_last: None, policy_busy: false });
     cx.spawn(async |cx| {
         cx.background_executor().timer(Duration::from_secs(10)).await;
         loop {
             cx.update(|cx| if crate::settings::prefs().auto_update { check(false, cx) });
             cx.background_executor().timer(Duration::from_secs(12 * 3600)).await;
-        }
-    }).detach();
-    // The policy, regardless of 自动检查更新: soon after launch, then whenever it is due.
-    cx.spawn(async |cx| {
-        cx.background_executor().timer(Duration::from_secs(3)).await;
-        loop {
-            cx.update(|cx| if policy_due(cx) { check_policy(cx) });
-            cx.background_executor().timer(Duration::from_secs(60)).await;
         }
     }).detach();
 }
@@ -111,6 +108,7 @@ pub fn check_if_stale(cx: &mut App) {
 /// failures and an up-to-date copy; the automatic check stays silent except
 /// for a toast, once per version, when there is something new.
 pub fn check(manual: bool, cx: &mut App) {
+    if !UPDATE_ENABLED { let _ = (manual, cx); return }
     match state(cx) {
         // A finished download waits for 重启以更新.
         State::Checking | State::Downloading(_) | State::Ready(..) | State::Installing(_) => return,
@@ -149,7 +147,8 @@ fn announce(version: &str, cx: &mut App) {
 /// How much of `m` has arrived, 0–1, read off the partial file.
 pub fn progress(m: &Manifest) -> f32 {
     let Some(platform) = platform() else { return 0. };
-    let part = updates_dir().join(format!("{}.part", package_name(&m.version, platform)));
+    let name = m.url.rsplit('/').next().filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| package_name(&m.version, platform));
+    let part = updates_dir().join(format!("{}.part", name));
     let got = std::fs::metadata(part).map_or(0, |d| d.len());
     if m.size == 0 { 0. } else { (got as f32 / m.size as f32).clamp(0., 1.) }
 }
@@ -236,17 +235,6 @@ pub fn forced(cx: &App) -> Option<Forced> { cx.try_global::<Updater>().and_then(
 pub fn blocking(cx: &App) -> bool {
     let Some(u) = cx.try_global::<Updater>() else { return false };
     u.forced.as_ref().is_some_and(|f| f.error.is_none() && matches!(&u.state, State::Ready(m, _) if !newer(&f.min, &m.version)))
-}
-
-/// How often the policy is read: hourly, or every few minutes while a
-/// required update could not be fetched yet (offline, a failed download).
-const POLICY_EVERY: Duration = Duration::from_secs(3600);
-const POLICY_RETRY: Duration = Duration::from_secs(600);
-
-fn policy_due(cx: &App) -> bool {
-    let Some(u) = cx.try_global::<Updater>() else { return false };
-    let waiting = u.forced.is_some() && !matches!(u.state, State::Downloading(_) | State::Ready(..) | State::Installing(_));
-    !u.policy_busy && u.policy_last.is_none_or(|t| t.elapsed() >= if waiting { POLICY_RETRY } else { POLICY_EVERY })
 }
 
 /// 重试 in the banner: read the policy again now.
@@ -414,7 +402,7 @@ fn package_name(version: &str, platform: &str) -> String {
     else { format!("quiet-md-{version}-{platform}.zip") }
 }
 
-fn override_url() -> Option<String> { std::env::var("QUIET_MD_UPDATE_URL").ok().filter(|u| !u.is_empty()) }
+fn override_url() -> Option<String> { std::env::var("QUIETNEXT_UPDATE_URL").ok().filter(|u| !u.is_empty()) }
 
 fn public_key() -> Option<minisign_verify::PublicKey> {
     minisign_verify::PublicKey::decode(KEY.trim()).ok().or_else(|| minisign_verify::PublicKey::from_base64(KEY.trim()).ok())
@@ -432,13 +420,13 @@ pub(crate) fn newer(a: &str, b: &str) -> bool {
 
 /// This copy can replace itself: an installed, release-signed build.
 fn supported() -> bool {
-    if platform().is_none() || public_key().is_none() { return false }
+    if platform().is_none() { return false }
     if override_url().is_some() { return true }
     if crate::devtools::scripted() { return false }
     #[cfg(target_os = "macos")]
     { app_bundle().is_some_and(|app| team(&app).is_some()) }
     #[cfg(target_os = "windows")]
-    { std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("unins000.exe").is_file())).unwrap_or(false) }
+    { std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("uninstall.exe").is_file())).unwrap_or(false) }
     #[cfg(target_os = "linux")]
     { appimage().is_some() }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -452,13 +440,36 @@ fn fetch_manifest() -> Result<Option<Manifest>, Error> {
     Ok(newer(&m.version, env!("CARGO_PKG_VERSION")).then_some(m))
 }
 
+#[derive(Deserialize)]
+struct GhRelease { tag_name: String, assets: Vec<GhAsset> }
+#[derive(Deserialize)]
+struct GhAsset { name: String, browser_download_url: String, size: u64 }
+
+fn github_package_name(version: &str, platform: &str) -> String {
+    if platform.starts_with("windows") { format!("QuietNext-{version}-windows-x64-setup.exe") }
+    else if platform == "linux-x86_64" { format!("QuietNext-{version}-x86_64.AppImage") }
+    else if platform == "macos-arm64" { format!("QuietNext-{version}-macos-arm64.zip") }
+    else { format!("QuietNext-{version}-macos-x86_64.zip") }
+}
+
 /// The newest version on offer, validated, whichever it is.
 fn read_manifest(platform: &str) -> Result<Manifest, String> {
-    let url = format!("{}/update-{platform}.json", override_url().as_deref().unwrap_or(BASE).trim_end_matches('/'));
-    let body = curl(&["--max-time", "20", &url])?;
-    let m: Manifest = serde_json::from_slice(&body).map_err(|e| format!("{}: {e}", crate::settings::tr("更新信息无法识别", "Unrecognised update information")))?;
-    validate(&m, platform, override_url().is_some())?;
-    Ok(m)
+    if override_url().is_some() {
+        let url = format!("{}/update-{platform}.json", override_url().unwrap().trim_end_matches('/'));
+        let body = curl(&["--max-time", "20", &url])?;
+        let m: Manifest = serde_json::from_slice(&body).map_err(|e| format!("{}: {e}", crate::settings::tr("更新信息无法识别", "Unrecognised update information")))?;
+        validate(&m, platform, true)?;
+        return Ok(m)
+    }
+    let body = curl(&["--noproxy", "*", "--max-time", "20", "-H", "User-Agent: QuietNext", "-H", "Accept: application/vnd.github+json", "https://api.github.com/repos/Luziboo-Code/QuietNext/releases/latest"])?;
+    let release: GhRelease = serde_json::from_slice(&body).map_err(|e| format!("{}: {e}", crate::settings::tr("更新信息无法识别", "Unrecognised update information")))?;
+    let version = release.tag_name.trim_start_matches('v').to_string();
+    let name = github_package_name(&version, platform);
+    let asset = release.assets.iter().find(|a| a.name == name)
+        .ok_or_else(|| crate::settings::tr("当前平台没有可下载的更新包", "No update package for this platform").to_string())?;
+    let checksum = release.assets.iter().find(|a| a.name == format!("{name}.sha256"))
+        .ok_or_else(|| crate::settings::tr("更新包缺少校验文件", "The update package has no checksum").to_string())?;
+    Ok(Manifest { version, url: asset.browser_download_url.clone(), size: asset.size, signature: format!("sha256:{}", checksum.browser_download_url) })
 }
 
 /// The manifest names this platform's package for its version, over HTTPS,
@@ -479,15 +490,15 @@ fn signed(bytes: &[u8], signature: &str, name: &str, key: &minisign_verify::Publ
 
 fn updates_dir() -> PathBuf {
     let base = dirs::cache_dir().unwrap_or_else(fdl_core::vfs::temp_dir);
-    if cfg!(target_os = "macos") { base.join("com.s1dashu.quietmd").join("updates") }
-    else if cfg!(target_os = "linux") { base.join("quiet.md").join("updates").join(fdl_core::vfs::process_id().to_string()) }
-    else { base.join("quiet.md").join("updates") }
+    if cfg!(target_os = "macos") { base.join("com.quietnext.app").join("updates") }
+    else if cfg!(target_os = "linux") { base.join("quietnext").join("updates").join(fdl_core::vfs::process_id().to_string()) }
+    else { base.join("quietnext").join("updates") }
 }
 
 /// Downloads, checks the signature and (macOS) unpacks; the path to install.
 fn fetch_package(m: &Manifest) -> Result<PathBuf, String> {
     let platform = platform().ok_or("platform")?;
-    let name = package_name(&m.version, platform);
+    let name = m.url.rsplit('/').next().filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| package_name(&m.version, platform));
     let dir = updates_dir();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -499,19 +510,26 @@ fn fetch_package(m: &Manifest) -> Result<PathBuf, String> {
     // curl gets no path: a Windows curl.exe reads its arguments in the ANSI
     // code page, which cannot spell every user folder name (中文 included).
     let out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
-    curl_to(&["--max-time", "900", &m.url], Stdio::from(out))?;
+    curl_to(&["--noproxy", "*", "--max-time", "900", &m.url], Stdio::from(out))?;
     let bytes = std::fs::read(&part).map_err(|e| e.to_string())?;
     let failed = |what: &str| format!("{}: {what}", crate::settings::tr("更新包校验失败", "The update package failed verification"));
     if bytes.len() as u64 != m.size { return Err(failed("size")) }
-    let key = public_key().ok_or_else(|| failed("key"))?;
-    if !signed(&bytes, &m.signature, &name, &key) { return Err(failed("signature")) }
+    if let Some(url) = m.signature.strip_prefix("sha256:") {
+        let expected = String::from_utf8(curl(&["--noproxy", "*", "--max-time", "20", url])?).map_err(|_| failed("checksum"))?;
+        let expected = expected.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+        let got = hex::encode(Sha256::digest(&bytes));
+        if expected.len() != 64 || got != expected { return Err(failed("checksum")) }
+    } else {
+        let key = public_key().ok_or_else(|| failed("key"))?;
+        if !signed(&bytes, &m.signature, &package_name(&m.version, platform), &key) { return Err(failed("signature")) }
+    }
     drop(bytes);
     std::fs::rename(&part, &file).map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
     {
         let unpacked = dir.join("app");
         run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&file).arg(&unpacked))?;
-        let app = unpacked.join("quiet.md.app");
+        let app = unpacked.join("quietnext.app");
         run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&app)).map_err(|_| failed("codesign"))?;
         // Signed by the same team as this copy (unsigned only against unsigned, when testing).
         let mine = app_bundle().and_then(|a| team(&a));
@@ -574,7 +592,7 @@ fn team(app: &Path) -> Option<String> {
 /// Waits for `pid` to exit, swaps the bundles (putting the old one back if the
 /// new one cannot move in) and opens whichever is in place. `open` starts apps
 /// without the caller's environment, so a copy run with its own library
-/// (`QUIET_MD_HOME`) or update folder gets them back through `--env`.
+/// (`QUIETNEXT_HOME`) or update folder gets them back through `--env`.
 #[cfg(target_os = "macos")]
 const SWAP: &str = r#"pid=$1 app=$2 new=$3 old=$4
 shift 4
@@ -593,13 +611,13 @@ fn start_installer(new: &Path) -> Result<(), String> {
         return Err(crate::settings::tr("请先把 QuietNext 移到「应用程序」文件夹，再更新", "Move QuietNext to the Applications folder first, then update").into());
     }
     // The folder must take the new bundle (a standard user cannot write to /Applications).
-    let probe = parent.join(format!(".quiet.md-update-{}", fdl_core::vfs::process_id()));
+    let probe = parent.join(format!(".quietnext-update-{}", fdl_core::vfs::process_id()));
     if std::fs::create_dir(&probe).is_err() {
         return Err(crate::localized_format!("没有写入 {} 的权限，请从网站下载新版本", "No permission to write to {}. Download the new version from the website instead.", parent.display()));
     }
     let _ = std::fs::remove_dir(&probe);
-    let old = parent.join(format!(".quiet.md-old-{}.app", fdl_core::vfs::process_id()));
-    let env = ["QUIET_MD_HOME", "QUIET_MD_UPDATE_URL"].into_iter()
+    let old = parent.join(format!(".quietnext-old-{}.app", fdl_core::vfs::process_id()));
+    let env = ["QUIETNEXT_HOME", "QUIETNEXT_UPDATE_URL"].into_iter()
         .filter_map(|k| std::env::var(k).ok().map(|v| ["--env".to_string(), format!("{k}={v}")])).flatten();
     Command::new("/bin/sh").arg("-c").arg(SWAP).arg("sh")
         .arg(fdl_core::vfs::process_id().to_string()).arg(&app).arg(new).arg(&old).args(env)
@@ -663,7 +681,7 @@ fn start_installer(new: &Path) -> Result<(), String> {
     let parent = app.parent().ok_or("parent")?;
     let metadata = std::fs::metadata(&app).map_err(|e| e.to_string())?;
     let identity = format!("{}:{}", metadata.dev(), metadata.ino());
-    let stage = parent.join(format!(".quiet-md-update-{}", uuid::Uuid::new_v4()));
+    let stage = parent.join(format!(".quietnext-update-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&stage).map_err(|e| crate::localized_format!("无法在 {} 准备更新，请确认目录可写：{}", "Could not prepare the update in {}. Check directory permissions: {}", parent.display(), e))?;
     let result = (|| -> Result<(), String> {
         std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
@@ -730,31 +748,31 @@ FuE4L1zQnqL1nA/5xffpEtZyK2ca882Q1joA5X11poZ1xezdAlEMfn/36MJc5C60clQFec4vQf66MoxP
 
     #[test]
     fn manifests_must_name_the_signed_package() {
-        let ok = manifest("0.2.0", "https://download.quiet.md/v0.2.0/quiet-md-0.2.0-macos-arm64.zip", "quiet-md-0.2.0-macos-arm64.zip");
+        let ok = manifest("0.2.0", "https://github.com/Luziboo-Code/QuietNext/releases/download/v0.2.0/quiet-md-0.2.0-macos-arm64.zip", "quiet-md-0.2.0-macos-arm64.zip");
         assert_eq!(validate(&ok, "macos-arm64", false), Ok(()));
         assert!(validate(&ok, "macos-x86_64", false).is_err());
-        let intel = manifest("0.2.0", "https://download.quiet.md/v0.2.0/quiet-md-0.2.0-macos-x86_64.zip", "quiet-md-0.2.0-macos-x86_64.zip");
+        let intel = manifest("0.2.0", "https://github.com/Luziboo-Code/QuietNext/releases/download/v0.2.0/quiet-md-0.2.0-macos-x86_64.zip", "quiet-md-0.2.0-macos-x86_64.zip");
         assert_eq!(validate(&intel, "macos-x86_64", false), Ok(()));
         assert!(validate(&intel, "macos-arm64", false).is_err());
         // An older package's signature under a newer version number.
-        let replay = manifest("0.9.0", "https://download.quiet.md/v0.2.0/quiet-md-0.2.0-macos-arm64.zip", "quiet-md-0.2.0-macos-arm64.zip");
+        let replay = manifest("0.9.0", "https://github.com/Luziboo-Code/QuietNext/releases/download/v0.2.0/quiet-md-0.2.0-macos-arm64.zip", "quiet-md-0.2.0-macos-arm64.zip");
         assert!(validate(&replay, "macos-arm64", false).is_err());
-        let renamed = manifest("0.9.0", "https://download.quiet.md/v0.9.0/quiet-md-0.9.0-macos-arm64.zip", "quiet-md-0.2.0-macos-arm64.zip");
+        let renamed = manifest("0.9.0", "https://github.com/Luziboo-Code/QuietNext/releases/download/v0.9.0/quiet-md-0.9.0-macos-arm64.zip", "quiet-md-0.2.0-macos-arm64.zip");
         assert!(validate(&renamed, "macos-arm64", false).is_err());
-        let http = manifest("0.2.0", "http://download.quiet.md/v0.2.0/quiet-md-0.2.0-macos-arm64.zip", "quiet-md-0.2.0-macos-arm64.zip");
+        let http = manifest("0.2.0", "http://github.com/Luziboo-Code/QuietNext/releases/download/v0.2.0/quiet-md-0.2.0-macos-arm64.zip", "quiet-md-0.2.0-macos-arm64.zip");
         assert!(validate(&http, "macos-arm64", false).is_err());
         assert_eq!(validate(&http, "macos-arm64", true), Ok(()));
         // A genuine signature does not make another host acceptable.
         for url in ["https://evil.example/v0.2.0/quiet-md-0.2.0-macos-arm64.zip", "https://download.quiet.md.evil.example/quiet-md-0.2.0-macos-arm64.zip", "https://evil.example/download.quiet.md/quiet-md-0.2.0-macos-arm64.zip"] {
             assert!(validate(&manifest("0.2.0", url, "quiet-md-0.2.0-macos-arm64.zip"), "macos-arm64", false).is_err(), "{url}");
         }
-        let windows = manifest("0.2.0", "https://download.quiet.md/v0.2.0/quiet-md-0.2.0-windows-x64-setup.exe", "quiet-md-0.2.0-windows-x64-setup.exe");
+        let windows = manifest("0.2.0", "https://github.com/Luziboo-Code/QuietNext/releases/download/v0.2.0/quiet-md-0.2.0-windows-x64-setup.exe", "quiet-md-0.2.0-windows-x64-setup.exe");
         assert_eq!(validate(&windows, "windows-x64", false), Ok(()));
         assert!(validate(&windows, "macos-arm64", false).is_err());
-        let linux = manifest("0.2.0", "https://download.quiet.md/v0.2.0/quiet-md-0.2.0-x86_64.AppImage", "quiet-md-0.2.0-x86_64.AppImage");
+        let linux = manifest("0.2.0", "https://github.com/Luziboo-Code/QuietNext/releases/download/v0.2.0/quiet-md-0.2.0-x86_64.AppImage", "quiet-md-0.2.0-x86_64.AppImage");
         assert_eq!(validate(&linux, "linux-x86_64", false), Ok(()));
         assert!(validate(&linux, "windows-x64", false).is_err());
-        let wrong_linux = manifest("0.2.0", "https://download.quiet.md/v0.2.0/quiet-md-0.2.0-linux-x86_64.zip", "quiet-md-0.2.0-linux-x86_64.zip");
+        let wrong_linux = manifest("0.2.0", "https://github.com/Luziboo-Code/QuietNext/releases/download/v0.2.0/quiet-md-0.2.0-linux-x86_64.zip", "quiet-md-0.2.0-linux-x86_64.zip");
         assert!(validate(&wrong_linux, "linux-x86_64", false).is_err());
     }
 

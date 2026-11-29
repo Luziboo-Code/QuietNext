@@ -91,12 +91,12 @@ pub fn begin() -> Option<BusyGuard> {
     BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| BusyGuard)
 }
 
-/// `quiet-md/sync/<library>` under the local application data folder.
+/// `quietnext/sync/<library>` under the local application data folder.
 fn data_dir(root: &Path) -> PathBuf {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     root.to_string_lossy().hash(&mut h);
     dirs::data_local_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir)
-        .join("quiet-md").join("sync").join(format!("{:016x}", h.finish()))
+        .join("quietnext").join("sync").join(format!("{:016x}", h.finish()))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {

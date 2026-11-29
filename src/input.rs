@@ -371,18 +371,18 @@ impl TextField {
         }
     }
 
-    fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
+    fn tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
         match (self.tab_events, self.multiline) {
             (true, _) => cx.emit(TextFieldEvent::Tab),
-            (false, false) => cx.propagate(),
+            (false, false) => window.focus_next(cx),
             _ => {}
         }
     }
 
-    fn shift_tab(&mut self, _: &ShiftTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn shift_tab(&mut self, _: &ShiftTab, window: &mut Window, cx: &mut Context<Self>) {
         match (self.tab_events, self.multiline) {
             (true, _) => cx.emit(TextFieldEvent::ShiftTab),
-            (false, false) => cx.propagate(),
+            (false, false) => window.focus_prev(cx),
             _ => {}
         }
     }
@@ -599,6 +599,7 @@ impl Render for TextField {
         div()
             .id(("text-field", self.id.0))
             .track_focus(&self.focus)
+            .tab_stop(true)
             .key_context("TextField")
             .cursor(CursorStyle::IBeam)
             .relative()

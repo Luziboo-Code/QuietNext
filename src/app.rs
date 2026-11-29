@@ -682,6 +682,20 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Tab order for the visible 同步 fields (WebDAV or S3).
+    fn sync_tab(&mut self, index: usize, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let active: Vec<usize> = if self.sync_config.is_s3() { vec![3, 4, 5, 6, 7, 8] } else { vec![0, 1, 2] };
+        let Some(pos) = active.iter().position(|i| *i == index) else { return };
+        let next = if back { (pos + active.len() - 1) % active.len() } else { (pos + 1) % active.len() };
+        let target = match active[next] {
+            0 => &self.sync_dav_url_field, 1 => &self.sync_dav_user_field, 2 => &self.sync_dav_password_field,
+            3 => &self.sync_s3_endpoint_field, 4 => &self.sync_s3_region_field, 5 => &self.sync_s3_bucket_field,
+            6 => &self.sync_s3_prefix_field, 7 => &self.sync_s3_access_field, _ => &self.sync_s3_secret_field,
+        };
+        let focus = target.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
     /// Other active windows take the lists a background write left; `trash`
     /// only when that write touched it.
     pub(crate) fn sync_peers(&self, cx: &mut Context<Self>, entries: &[Entry], trash: Option<&[crate::store::TrashEntry]>) {
@@ -758,6 +772,7 @@ impl Workspace {
                 let mut f = TextField::new(placeholder, cx);
                 f.size = 12.;
                 f.line_height = 18.;
+                f.tab_events = true;
                 f.set_text(&value, cx);
                 f
             })
@@ -795,7 +810,7 @@ impl Workspace {
             f.max_len = Some(20_000);
             f
         });
-        let subs = vec![
+        let mut subs = vec![
             cx.subscribe(&settings_filter, |_, _, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { cx.notify(); }),
             cx.subscribe(&random_filter, |_, _, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { cx.notify(); }),
             cx.subscribe_in(&comment_field, window, |this, _, ev: &TextFieldEvent, _, cx| {
@@ -813,8 +828,7 @@ impl Workspace {
                 }
                 else if !this.store.file_task_busy() { this.cancel_home_drag(cx); this.end_folder_drag(true, cx); this.cancel_shortcut_recording(cx); this.flush(cx); }
             }),
-            cx.subscribe_in(&search, window, |this, _, ev: &TextFieldEvent, window, cx| {
-                match ev {
+            cx.subscribe_in(&search, window, |this, _, ev: &TextFieldEvent, window, cx| {                match ev {
                     TextFieldEvent::Changed => {
                         this.search_sel = this.default_search_sel(cx);
                         this.search_scroll.set_offset(point(px(0.), px(0.)));
@@ -851,6 +865,14 @@ impl Workspace {
                 async {}
             }),
         ];
+        let sync_fields = [&sync_dav_url_field, &sync_dav_user_field, &sync_dav_password_field, &sync_s3_endpoint_field, &sync_s3_region_field, &sync_s3_bucket_field, &sync_s3_prefix_field, &sync_s3_access_field, &sync_s3_secret_field];
+        for (i, field) in sync_fields.into_iter().enumerate() {
+            subs.push(cx.subscribe_in(field, window, move |w, _, ev: &TextFieldEvent, window, cx| match ev {
+                TextFieldEvent::Tab => w.sync_tab(i, false, window, cx),
+                TextFieldEvent::ShiftTab => w.sync_tab(i, true, window, cx),
+                _ => {}
+            }));
+        }
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             crate::quick_note::persist(cx);

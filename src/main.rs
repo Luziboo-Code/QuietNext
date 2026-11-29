@@ -1,7 +1,7 @@
 #![recursion_limit = "512"]
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-pub(crate) const APP_ID: &str = "com.s1dashu.quietmd";
+pub(crate) const APP_ID: &str = "com.quietnext.app";
 /// 数据表 can be made and edited, with 表格 / 看板 / 画廊 / 甘特 views.
 pub(crate) const DATATABLE: bool = true;
 
