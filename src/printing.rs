@@ -38,6 +38,69 @@ pub async fn run(html: String, title: String, job: Job, parent: usize, cx: &mut 
     }
 }
 
+/// Whether a file can be rendered into a picture here: Windows has a PDF
+/// engine of its own (`PdfDocument`).
+pub const FILE_PREVIEW: bool = cfg!(target_os = "windows");
+
+/// A PNG of the first page of `file`. `width` is the bitmap's width in pixels;
+/// the height follows the page's own proportion, and the whole page is drawn —
+/// nothing is cropped or left blank.
+pub async fn render_file_png(file: &std::path::Path, width: u32, out: &std::path::Path, cx: &mut AsyncApp) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        // Windows' own PDF renderer draws the page at the size asked for, so a
+        // landscape sheet is rasterized whole. (A capture of the browser's
+        // reader was cut off whenever the page was wider than its window.)
+        let _ = cx;
+        let (src, dest) = (file.to_path_buf(), out.to_path_buf());
+        let (job_src, job_dest) = (src.clone(), dest.clone());
+        match cx.background_executor().spawn(async move { pdf_page_png(&job_src, width, &job_dest) }).await {
+            Ok(()) => Ok(()),
+            Err(pdf) => {
+                // An unusual file the engine refuses: fall back to the reader.
+                webview2::render_png(src.as_path(), width, dest.as_path(), cx).await.map_err(|_| pdf)
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (file, width, out, cx);
+        Err(crate::settings::text("当前系统不支持").into())
+    }
+}
+
+/// `file`'s first page as a PNG of `width` pixels, through Windows' own PDF
+/// engine (`PdfDocument`), which needs nothing installed.
+#[cfg(target_os = "windows")]
+fn pdf_page_png(file: &std::path::Path, width: u32, out: &std::path::Path) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
+    use windows::Storage::StorageFile;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+
+    let fail = |e: windows::core::Error| format!("无法渲染 PDF：{e}");
+    unsafe {
+        // This runs on a background thread of its own.
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        let storage = StorageFile::GetFileFromPathAsync(&HSTRING::from(file.to_string_lossy().as_ref())).map_err(fail)?
+            .get().map_err(fail)?;
+        let doc = PdfDocument::LoadFromFileAsync(&storage).map_err(fail)?.get().map_err(fail)?;
+        if doc.PageCount().map_err(fail)? == 0 { return Err("PDF 没有页面".into()) }
+        let page = doc.GetPage(0).map_err(fail)?;
+        let opts = PdfPageRenderOptions::new().map_err(fail)?;
+        opts.SetDestinationWidth(width).map_err(fail)?;
+        let stream = windows::Storage::Streams::InMemoryRandomAccessStream::new().map_err(fail)?;
+        page.RenderToStreamAsync(&stream).map_err(fail)?.get().map_err(fail)?;
+        let size = stream.Size().map_err(fail)? as u32;
+        let reader = windows::Storage::Streams::DataReader::CreateDataReader(&stream).map_err(fail)?;
+        reader.LoadAsync(size).map_err(fail)?.get().map_err(fail)?;
+        let mut bytes = vec![0u8; size as usize];
+        reader.ReadBytes(&mut bytes).map_err(fail)?;
+        std::fs::write(out, &bytes).map_err(|e| format!("无法写入预览：{e}"))?;
+    }
+    Ok(())
+}
+
 /// The GPUI window's native handle: its NSView on macOS (the print panel
 /// opens as its sheet), its HWND on Windows (owner of the print dialog).
 pub fn parent_of(window: &Window) -> usize {
@@ -546,5 +609,157 @@ mod webview2 {
                 if wait(&done, None, cx).await.unwrap_or(false) { Ok(true) } else { Err(None) }
             }
         }
+    }
+
+    /// A PNG of `file`'s first page from the browser's PDF reader: a hidden
+    /// WebView2 on the file's `file://` URL, then a DevTools capture trimmed to
+    /// the page. The fallback for a file `PdfDocument` will not open.
+    pub async fn render_png(file: &std::path::Path, width: u32, out: &std::path::Path, cx: &mut AsyncApp) -> Result<(), String> {
+        let fail = || crate::settings::text("无法预览此文件").to_string();
+        if !file.is_file() { return Err(fail()) }
+        // Tall enough for a whole A4 page at `width`, so nothing is cut off.
+        let height = (width as f32 * 1.45) as i32;
+        let host = unsafe {
+            CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), PCWSTR::null(), WS_POPUP, -20000, -20000, width as i32, height, None, None, None, None)
+        }
+        .map_err(|_| fail())?;
+        let res = render_in(host, file, width, height as u32, out, cx).await;
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+        res.map_err(|_| fail())
+    }
+
+    async fn render_in(host: HWND, file: &std::path::Path, width: u32, height: u32, out: &std::path::Path, cx: &mut AsyncApp) -> Result<(), Option<String>> {
+        let data = dirs::data_local_dir().unwrap_or_else(fdl_core::vfs::temp_dir).join("quietnext").join("WebView2");
+        let env_slot: Slot<windows::core::Result<ICoreWebView2Environment>> = Rc::default();
+        let s = env_slot.clone();
+        unsafe {
+            CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                &HSTRING::from(data.as_os_str()),
+                None::<&ICoreWebView2EnvironmentOptions>,
+                &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env| {
+                    *s.borrow_mut() = Some(hr.and_then(|_| env.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))));
+                    Ok(())
+                })),
+            )
+            .map_err(|_| None)?;
+        }
+        let env = wait(&env_slot, Some(LOAD_TIMEOUT), cx).await.ok_or(None)?.map_err(|_| None)?;
+        let ctl_slot: Slot<windows::core::Result<ICoreWebView2Controller>> = Rc::default();
+        let s = ctl_slot.clone();
+        unsafe {
+            env.CreateCoreWebView2Controller(
+                host,
+                &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, c| {
+                    *s.borrow_mut() = Some(hr.and_then(|_| c.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))));
+                    Ok(())
+                })),
+            )
+            .map_err(|_| None)?;
+        }
+        let controller = wait(&ctl_slot, Some(LOAD_TIMEOUT), cx).await.ok_or(None)?.map_err(|_| None)?;
+        let res = capture_in(&controller, file, width, height, out, cx).await;
+        unsafe {
+            let _ = controller.Close();
+        }
+        res
+    }
+
+    async fn capture_in(controller: &ICoreWebView2Controller, file: &std::path::Path, width: u32, height: u32, out: &std::path::Path, cx: &mut AsyncApp) -> Result<(), Option<String>> {
+        let web = unsafe {
+            let _ = controller.SetBounds(RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 });
+            let _ = controller.SetIsVisible(true);
+            controller.CoreWebView2().map_err(|_| None)?
+        };
+        let nav_slot: Slot<bool> = Rc::default();
+        let s = nav_slot.clone();
+        unsafe {
+            let mut token = 0i64;
+            web.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                    let mut ok = windows::core::BOOL(0);
+                    if let Some(a) = args {
+                        let _ = a.IsSuccess(&mut ok);
+                    }
+                    *s.borrow_mut() = Some(ok.as_bool());
+                    Ok(())
+                })),
+                &mut token,
+            )
+            .map_err(|_| None)?;
+            // The reader takes viewer options in the fragment: no toolbar or
+            // side panel, page fitted to the width.
+            web.Navigate(&HSTRING::from(format!("{}#toolbar=0&navpanes=0&view=FitH", file_url(file)))).map_err(|_| None)?;
+        }
+        match wait(&nav_slot, Some(LOAD_TIMEOUT), cx).await {
+            Some(true) => {}
+            Some(false) | None => return Err(None),
+        }
+        cx.background_executor().timer(Duration::from_millis(1500)).await;
+        let clip = serde_json::json!({
+            "format": "png",
+            "fromSurface": true,
+            "captureBeyondViewport": true,
+            "clip": { "x": 0, "y": 0, "width": width, "height": height, "scale": 1. },
+        });
+        let shot: Slot<Option<String>> = Rc::default();
+        let s = shot.clone();
+        unsafe {
+            web.CallDevToolsProtocolMethod(
+                &HSTRING::from("Page.captureScreenshot"),
+                &HSTRING::from(clip.to_string()),
+                &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| {
+                    *s.borrow_mut() = hr.is_ok().then_some(Some(json));
+                    Ok(())
+                })),
+            )
+            .map_err(|_| None)?;
+        }
+        let json = wait(&shot, Some(LOAD_TIMEOUT), cx).await.flatten().ok_or(None)?;
+        let value: serde_json::Value = serde_json::from_str(&json).map_err(|_| None)?;
+        let data = value.get("data").and_then(|v| v.as_str()).ok_or(None)?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| None)?;
+        // The reader paints the sheet on a flat grey backdrop: keep the sheet.
+        let cropped = crop_to_page(&bytes).unwrap_or(bytes);
+        std::fs::write(out, &cropped).map_err(|_| None)?;
+        Ok(())
+    }
+
+    /// `png` cut down to the page itself: the reader paints the sheet on a flat
+    /// grey backdrop, and the capture covers the whole window, so the picture
+    /// is trimmed to the sheet's bounds.
+    fn crop_to_page(png: &[u8]) -> Option<Vec<u8>> {
+        let img = image::load_from_memory(png).ok()?.to_rgba8();
+        let (w, h) = img.dimensions();
+        let is_page = |x: u32, y: u32| { let p = img.get_pixel(x, y); p[0] > 240 && p[1] > 240 && p[2] > 240 };
+        let (mut left, mut right, mut top, mut bottom) = (w, 0u32, h, 0u32);
+        let mut found = false;
+        for y in 0..h {
+            let mut run = 0;
+            for x in 0..w {
+                if is_page(x, y) { run += 1; if run >= 8 { found = true; left = left.min(x + 1 - run); right = right.max(x); top = top.min(y); bottom = y; } }
+                else { run = 0; }
+            }
+        }
+        if !found { return None }
+        for x in 0..w {
+            let mut run = 0;
+            for y in top..=bottom {
+                if is_page(x, y) { run += 1; if run >= 8 { left = left.min(x); right = right.max(x); } }
+                else { run = 0; }
+            }
+        }
+        if right <= left || bottom <= top { return None }
+        let (cw, ch) = (right - left + 1, bottom - top + 1);
+        if cw == w && ch == h { return None }
+        let mut cropped = image::RgbaImage::new(cw, ch);
+        for y in 0..ch {
+            for x in 0..cw { cropped.put_pixel(x, y, *img.get_pixel(left + x, top + y)); }
+        }
+        let mut out = std::io::Cursor::new(Vec::new());
+        cropped.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        Some(out.into_inner())
     }
 }

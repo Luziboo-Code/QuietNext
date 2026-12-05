@@ -19,6 +19,16 @@ use gpui::{
 use gpui_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
 
+/// Android WebViews at 3x rasterize ~2.5x the pixels a 2x surface needs for
+/// little visible gain. Rendering at 2x keeps text crisp and scrolling smooth;
+/// other browsers keep their device ratio.
+fn android_scale_cap() -> f32 {
+    let android = web_sys::window()
+        .and_then(|w| w.navigator().user_agent().ok())
+        .is_some_and(|ua| ua.contains("Android"));
+    if android { 2. } else { f32::MAX }
+}
+
 #[derive(Default)]
 pub(crate) struct WebWindowCallbacks {
     pub(crate) request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
@@ -59,6 +69,10 @@ pub(crate) struct WebWindowInner {
     pub(crate) has_device_pixel_support: bool,
     pub(crate) is_mac: bool,
     pub(crate) touch_input: bool,
+    /// Highest device-pixel ratio the canvas is rendered at. Android WebViews
+    /// at 3x pay for ~2.5x the pixels a 2x surface needs, which showed up as
+    /// janky scrolling; text stays crisp at 2x.
+    pub(crate) max_scale: f32,
     pub(crate) state: RefCell<WebWindowMutableState>,
     pub(crate) callbacks: RefCell<WebWindowCallbacks>,
     pub(crate) click_state: RefCell<ClickState>,
@@ -159,6 +173,7 @@ impl WebWindow {
             .body()
             .ok_or_else(|| anyhow::anyhow!("No `body` found on document"))?;
         let dpr = browser_window.device_pixel_ratio() as f32;
+        let max_scale = android_scale_cap();
         let max_texture_dimension = context.device.limits().max_texture_dimension_2d;
         let has_device_pixel_support = check_device_pixel_support();
         let renderer_config = WgpuSurfaceConfig {
@@ -190,7 +205,7 @@ impl WebWindow {
         let mutable_state = WebWindowMutableState {
             renderer,
             bounds: initial_bounds,
-            scale_factor: dpr,
+            scale_factor: dpr.min(max_scale),
             max_texture_dimension,
             title: String::new(),
             input_handler: None,
@@ -213,6 +228,7 @@ impl WebWindow {
             has_device_pixel_support,
             is_mac,
             touch_input,
+            max_scale,
             state: RefCell::new(mutable_state),
             callbacks: RefCell::new(WebWindowCallbacks::default()),
             click_state: RefCell::new(ClickState::default()),
@@ -287,29 +303,18 @@ impl WebWindow {
                 None => return,
             };
 
-            let dpr = inner.browser_window.device_pixel_ratio();
-            let dpr_f32 = dpr as f32;
+            let browser_dpr = inner.browser_window.device_pixel_ratio();
+            let scale = (browser_dpr as f32).min(inner.max_scale);
 
-            let (physical_width, physical_height, logical_width, logical_height) =
-                if inner.has_device_pixel_support {
-                    let size: web_sys::ResizeObserverSize = entry
-                        .device_pixel_content_box_size()
-                        .get(0)
-                        .unchecked_into();
-                    let pw = size.inline_size() as u32;
-                    let ph = size.block_size() as u32;
-                    let lw = pw as f64 / dpr;
-                    let lh = ph as f64 / dpr;
-                    (pw, ph, lw as f32, lh as f32)
-                } else {
-                    // Safari fallback: use contentRect (always CSS px).
-                    let rect = entry.content_rect();
-                    let lw = rect.width() as f32;
-                    let lh = rect.height() as f32;
-                    let pw = (lw as f64 * dpr).round() as u32;
-                    let ph = (lh as f64 * dpr).round() as u32;
-                    (pw, ph, lw, lh)
-                };
+            // The CSS content box is always in CSS pixels; multiply by the
+            // (capped) render scale for the backing store. (Some WebViews and
+            // automation report the device-pixel box in CSS pixels, which made
+            // the old division unreliable once the ratio was capped.)
+            let rect = entry.content_rect();
+            let logical_width = rect.width() as f32;
+            let logical_height = rect.height() as f32;
+            let physical_width = (f64::from(logical_width) * scale as f64).round() as u32;
+            let physical_height = (f64::from(logical_height) * scale as f64).round() as u32;
 
             let scale_changed = inner.notify_scale.replace(false);
             let prev = inner.last_physical_size.get();
@@ -327,12 +332,12 @@ impl WebWindow {
                 {
                     let mut s = inner.state.borrow_mut();
                     s.bounds.size = Size::default();
-                    s.scale_factor = dpr_f32;
+                    s.scale_factor = scale;
                 }
                 // Still fire the callback so GPUI knows the window is gone.
                 inner.with_callback(
                     |callbacks| &mut callbacks.resize,
-                    |callback| callback(Size::default(), dpr_f32),
+                    |callback| callback(Size::default(), scale),
                 );
                 return;
             }
@@ -348,8 +353,8 @@ impl WebWindow {
             let (logical_width, logical_height) =
                 if (clamped_width, clamped_height) != (physical_width, physical_height) {
                     (
-                        (clamped_width as f64 / dpr) as f32,
-                        (clamped_height as f64 / dpr) as f32,
+                        (clamped_width as f64 / scale as f64) as f32,
+                        (clamped_height as f64 / scale as f64) as f32,
                     )
                 } else {
                     (logical_width, logical_height)
@@ -365,7 +370,7 @@ impl WebWindow {
                     width: px(logical_width),
                     height: px(logical_height),
                 };
-                s.scale_factor = dpr_f32;
+                s.scale_factor = scale;
             }
 
             let new_size = Size {
@@ -375,7 +380,7 @@ impl WebWindow {
 
             inner.with_callback(
                 |callbacks| &mut callbacks.resize,
-                |callback| callback(new_size, dpr_f32),
+                |callback| callback(new_size, scale),
             );
 
             // ResizeObserver runs after layout but before the browser paints.
@@ -874,6 +879,7 @@ impl PlatformWindow for WebWindow {
             }
             TextInputStateChange::FocusLost => {
                 self.inner.ime_mirror.set_read_only(true);
+                crate::events::notify_host_keyboard("quietHideKeyboard");
             }
             TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {}
         }

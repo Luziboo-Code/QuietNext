@@ -334,10 +334,25 @@ fn thumb_block_in(b: &crate::model::Block, depth: usize, inherited: Hsla, quote:
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum HomeSort { Manual, Visited, Modified, Created, Title }
+enum HomeSort { Manual, Visited, Modified, Created, Title, Starred }
 impl HomeSort {
-    fn key(self) -> &'static str { match self { Self::Manual => "manual", Self::Visited => "visited", Self::Modified => "modified", Self::Created => "created", Self::Title => "title" } }
-    fn of(key: &str) -> Self { match key { "manual" => Self::Manual, "modified" => Self::Modified, "created" => Self::Created, "title" => Self::Title, _ => Self::Visited } }
+    fn key(self) -> &'static str {
+        match self { Self::Manual => "manual", Self::Visited => "visited", Self::Modified => "modified", Self::Created => "created", Self::Title => "title", Self::Starred => "starred" }
+    }
+    /// Time columns read newest-first the first time; titles read A→Z.
+    fn default_desc(self) -> bool { matches!(self, Self::Visited | Self::Modified | Self::Created | Self::Starred) }
+    /// `key` plus "-desc" when descending.
+    fn stored(self, desc: bool) -> String {
+        if desc && self != Self::Manual { format!("{}-desc", self.key()) } else { self.key().to_string() }
+    }
+    fn parse(value: &str) -> (Self, bool) {
+        let (base, desc) = match value.strip_suffix("-desc") {
+            Some(base) => (base, true),
+            None => (value, false),
+        };
+        let sort = match base { "manual" => Self::Manual, "modified" => Self::Modified, "created" => Self::Created, "title" => Self::Title, "starred" => Self::Starred, _ => Self::Visited };
+        (sort, desc || sort.default_desc())
+    }
 }
 impl HomeSort {
     fn label(self) -> &'static str {
@@ -347,6 +362,7 @@ impl HomeSort {
             Self::Modified => "最近修改时间",
             Self::Created => "创建时间（最新优先）",
             Self::Title => "标题（升序）",
+            Self::Starred => "收藏时间（最新优先）",
         }
     }
 }
@@ -364,6 +380,9 @@ pub struct Home {
     /// The 搜索 dialog's results (`search.rs`).
     pub(crate) search_scrollbar: Rc<scrollbar::Scrollbar>,
     sort: HomeSort,
+    /// Descending for the current sort (time columns default to newest first,
+    /// titles to A→Z). Clicking the active column flips it.
+    sort_desc: bool,
     folders_first: bool,
     pub sort_menu: bool,
     thumbs: RefCell<HashMap<String, (u64, Thumb, web_time::Instant)>>,
@@ -387,6 +406,7 @@ impl Default for Home {
             search_scrollbar: Default::default(),
             // Manual: the sidebar's order (`Meta::place`), so both lists read the same.
             sort: HomeSort::Manual,
+            sort_desc: false,
             folders_first: false,
             sort_menu: false,
             thumbs: Default::default(),
@@ -423,6 +443,7 @@ impl Home {
             HomeSort::Visited => Col::Visited,
             HomeSort::Modified => Col::Modified,
             HomeSort::Created => Col::Created,
+            HomeSort::Starred => Col::Starred,
             HomeSort::Title | HomeSort::Manual => Col::Visited,
         }
     }
@@ -502,15 +523,20 @@ impl Workspace {
 
     /// Mix folders and documents unless the user explicitly groups folders first.
     fn sorted_entries(&self, mut v: Vec<Entry>) -> Vec<Entry> {
+        let desc = self.home.sort_desc && self.home.sort != HomeSort::Manual;
         v.sort_by(|a, b| {
+            // Ascending comparison, reversed below when the column reads
+            // newest/largest first (the default for time columns).
             let order = match self.home.sort {
                 // The sidebar's order: new pages at the top in both.
                 HomeSort::Manual => (a.meta.place(), &a.id).cmp(&(b.meta.place(), &b.id)),
-                HomeSort::Visited => visited(b).cmp(&visited(a)),
-                HomeSort::Modified => b.meta.modified.cmp(&a.meta.modified),
-                HomeSort::Created => b.meta.created.cmp(&a.meta.created),
+                HomeSort::Visited => visited(a).cmp(&visited(b)),
+                HomeSort::Modified => a.meta.modified.cmp(&b.meta.modified),
+                HomeSort::Created => a.meta.created.cmp(&b.meta.created),
                 HomeSort::Title => a.title.cmp(&b.title),
+                HomeSort::Starred => a.meta.starred.cmp(&b.meta.starred),
             };
+            let order = if desc { order.reverse() } else { order };
             (if self.home.folders_first && self.home.sort != HomeSort::Manual { b.meta.folder.is_some().cmp(&a.meta.folder.is_some()) } else { std::cmp::Ordering::Equal }).then(order).then_with(|| a.id.cmp(&b.id))
         });
         v
@@ -666,14 +692,34 @@ impl Workspace {
         let s = self.store.settings();
         self.home.grid = !s.home_list;
         self.home.folders_first = s.home_folders_first;
-        self.home.sort = s.home_sort.as_deref().map(HomeSort::of).unwrap_or(HomeSort::Manual);
+        let (sort, desc) = s.home_sort.as_deref().map(HomeSort::parse).unwrap_or((HomeSort::Manual, false));
+        self.home.sort = sort;
+        self.home.sort_desc = desc;
     }
 
     fn save_home(&mut self) {
         let mut s = self.store.settings();
         s.home_folders_first = self.home.folders_first;
-        (s.home_list, s.home_sort) = (!self.home.grid, Some(self.home.sort.key().to_string()));
+        (s.home_list, s.home_sort) = (!self.home.grid, Some(self.home.sort.stored(self.home.sort_desc)));
         if let Err(e) = self.store.save_settings(&s) { eprintln!("无法保存主页视图：{e}"); }
+    }
+
+    /// A column header click: sort by it, or flip the direction when it is
+    /// already the active column. The choice is remembered with the view.
+    fn sort_home_by(&mut self, sort: HomeSort, cx: &mut Context<Self>) {
+        if self.home.sort == sort && sort != HomeSort::Manual {
+            self.home.sort_desc = !self.home.sort_desc;
+        } else {
+            self.home.sort = sort;
+            self.home.sort_desc = sort.default_desc();
+        }
+        self.home.sort_menu = false;
+        self.save_home();
+        self.home.grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.home.list_scroll.set_offset(point(px(0.), px(0.)));
+        self.home.folder_grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.home.folder_list_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
     }
 
     pub(crate) fn render_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -763,6 +809,9 @@ impl Workspace {
             .child(tab("home-tab-recent", crate::settings::text("我的文档"), HomeTab::Recent))
             .child(tab("home-tab-star", crate::settings::text("收藏"), HomeTab::Starred))
             .child(div().flex_1())
+            .child(text_btn("home-daily", "calendar", crate::settings::text("每日"), true).text_color(Theme::text_caption()).mr(px(8.))
+                .tip(crate::settings::text("每日一句 / 每日一篇"), None)
+                .on_click(cx.listener(|w, _, _, cx| { w.row_menu = None; w.home.sort_menu = false; w.open_daily(cx); })))
             .child(text_btn("home-batch", "batch", crate::settings::text("批量管理"), true).text_color(Theme::text_caption()).mr(px(8.))
                 .on_click(cx.listener(|w, _, _, cx| { w.batch = Some(vec![]); w.row_menu = None; w.home.sort_menu = false; cx.notify(); })))
             .child(
@@ -803,8 +852,11 @@ impl Workspace {
         // The title is sized at about three times a column.
         let title_cell = || div().flex_grow_1().flex_shrink_1().flex_basis(relative(0.)).min_w(px(200.));
         let col_cell = || div().flex_grow_1().flex_shrink_1().flex_basis(relative(0.)).max_w(px(240.)).min_w(px(120.));
-        // The list: 13pt tertiary headers over a hairline; the
-        // sorted column in the text colour, semibold, with its arrow.
+        // The list: 13pt tertiary headers over a hairline. Every column sorts
+        // when clicked; the active one is in the text colour with an arrow,
+        // and clicking it again flips the direction.
+        let descending = self.home.sort_desc;
+        let title_sorted = self.home.sort == HomeSort::Title;
         let mut header = div()
             .h(px(33.))
             .mt(px(10.))
@@ -815,17 +867,39 @@ impl Workspace {
             .border_color(list_line())
             .child(
                 weight3(title_cell()).pl(px(20.)).child(
-                    div().id("home-col-title").px(px(4.)).text_size(px(13.)).line_height(px(24.)).text_color(list_header_text()).child(crate::settings::text("标题")),
+                    div()
+                        .id("home-col-title")
+                        .flex_1()
+                        .px(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .rounded(px(ROW_RADIUS))
+                        .text_size(px(13.))
+                        .line_height(px(24.))
+                        .text_color(if title_sorted { Theme::text() } else { list_header_text() })
+                        .when(title_sorted, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Theme::fill_hover()))
+                        .child(crate::settings::text("标题"))
+                        .when(title_sorted, |d| d.child(icon(if descending { "sort-down" } else { "sort-up" }, 12., Theme::icon())))
+                        .on_click(cx.listener(|w, _, _, cx| w.sort_home_by(HomeSort::Title, cx))),
                 ),
             );
         for c in &cols {
             let sorted = !matches!(self.home.sort, HomeSort::Title | HomeSort::Manual) && *c == sort;
-            let sort_open = self.home.sort_menu;
+            let target = match c {
+                Col::Modified => HomeSort::Modified,
+                Col::Created => HomeSort::Created,
+                Col::Visited => HomeSort::Visited,
+                Col::Starred => HomeSort::Starred,
+            };
             header = header.child(
                 col_cell().pl(px(20.)).child(
                     div()
                         .id(SharedString::from(format!("home-col-{}", c.label())))
                         .relative()
+                        .flex_1()
                         .px(px(4.))
                         .flex()
                         .items_center()
@@ -835,18 +909,11 @@ impl Workspace {
                         .line_height(px(24.))
                         .text_color(if sorted { Theme::text() } else { list_header_text() })
                         .when(sorted, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .cursor_pointer()
                         .hover(|s| s.bg(Theme::fill_hover()))
-                        .when(sorted && self.home.sort_menu, |d| d.bg(Theme::fill_hover_strong()))
                         .child(crate::settings::label(c.label()))
-                        .when(sorted, |d| {
-                            d.child(icon("sort-down", 12., Theme::icon()))
-                                .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, cx.listener(move |w, _, _, cx| {
-                                    cx.stop_propagation();
-                                    w.home.sort_menu = !sort_open;
-                                    cx.notify();
-                                }))
-                        }),
+                        .when(sorted, |d| d.child(icon(if descending { "sort-down" } else { "sort-up" }, 12., Theme::icon())))
+                        .on_click(cx.listener(move |w, _, _, cx| w.sort_home_by(target, cx))),
                 ),
             );
         }
@@ -1046,7 +1113,7 @@ impl Workspace {
             && let Some(b) = self.home.anchor("home-sort") {
                 let mut menu = popover().id("sort-menu").occlude().min_w(px(200.)).py(px(crate::ui::MENU_PAD_Y))
                     .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.home.sort_menu = false; cx.notify(); }));
-                for (index, order) in [HomeSort::Manual, HomeSort::Visited, HomeSort::Modified, HomeSort::Created, HomeSort::Title].into_iter().enumerate() {
+                for (index, order) in [HomeSort::Manual, HomeSort::Visited, HomeSort::Modified, HomeSort::Created, HomeSort::Starred, HomeSort::Title].into_iter().enumerate() {
                     let g = SharedString::from(format!("home-order-{index}"));
                     menu = menu.child(menu_row(g.clone(), g.clone()).when(self.home.sort == HomeSort::Manual, |d| d.opacity(0.4))
                         .child(menu_label(order.label(), g.clone(), gpui::white()).flex_1())
@@ -1054,6 +1121,7 @@ impl Workspace {
                         .on_click(cx.listener(move |w, _, _, cx| {
                             if order == HomeSort::Manual && !w.prepare_manual_order(cx) { return; }
                             w.home.sort = order;
+                            w.home.sort_desc = order.default_desc();
                             w.save_home();
                             w.home.sort_menu = false;
                             w.home.grid_scroll.scroll_to_item(0, ScrollStrategy::Top);

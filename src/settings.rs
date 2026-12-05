@@ -163,6 +163,12 @@ pub struct Preferences {
     /// 随机打开: documents and folders to pick from (empty: every document).
     #[serde(default)]
     pub random_ids: Vec<String>,
+    /// 每日: "sentence" (每日一句) or "note" (每日一篇); empty is 每日一句.
+    #[serde(default)]
+    pub daily_kind: String,
+    /// 每日 › 金句: the sentences 每日一句 draws from, one per line.
+    #[serde(default)]
+    pub daily_sentences: Vec<String>,
     /// 模板: user-defined document templates, inserted at the caret.
     #[serde(default = "default_templates")]
     pub templates: Vec<crate::templates::Template>,
@@ -213,7 +219,7 @@ fn keep_blank_lines_default() -> bool { true }
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), templates: default_templates() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
     }
 }
 
@@ -381,7 +387,7 @@ pub(crate) fn watch_themes(cx: &mut Context<Workspace>) {
 // ---- the view
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Page { #[default] General, Appearance, Templates, Review, Sync, Shortcuts, Random, Library, About }
+pub enum Page { #[default] General, Appearance, Templates, Review, Ai, Sync, Shortcuts, Random, Daily, Library, About }
 
 impl Page {
     fn title(self) -> &'static str {
@@ -390,30 +396,36 @@ impl Page {
             Page::Appearance => tr("外观", "Appearance"),
             Page::Templates => tr("模板", "Templates"),
             Page::Review => tr("复习", "Review"),
+            Page::Ai => tr("AI 配置", "AI configuration"),
             Page::Sync => tr("同步", "Sync"),
             Page::Shortcuts => tr("快捷键", "Shortcuts"),
             Page::Random => tr("随机打开", "Random"),
+            Page::Daily => tr("每日", "Daily"),
             Page::Library => tr("文档库", "Documents"),
             Page::About => tr("关于", "About"),
         }
     }
     fn icon(self) -> &'static str {
         match self {
-            Page::General => "view-settings",
+            // The page's own meaning: sliders for 通用, a palette for 外观, a
+            // cloud-like sync mark for 同步, and so on.
+            Page::General => "settings-gear",
             Page::Appearance => "palette",
             Page::Templates => "copy",
             Page::Review => "review",
-            Page::Sync => "restore",
+            Page::Ai => "ai",
+            Page::Sync => "cloud-sync",
             Page::Shortcuts => "keyboard",
             Page::Random => "shuffle",
-            Page::Library => "storage",
+            Page::Daily => "calendar",
+            Page::Library => "library-stack",
             Page::About => "info",
         }
     }
 }
 
 /// The sidebar list, one evenly spaced run; `None` is 回收站 (its own view).
-const NAV: [Option<Page>; 10] = [Some(Page::General), Some(Page::Appearance), Some(Page::Templates), Some(Page::Review), Some(Page::Sync), Some(Page::Shortcuts), Some(Page::Random), Some(Page::Library), None, Some(Page::About)];
+const NAV: [Option<Page>; 12] = [Some(Page::General), Some(Page::Appearance), Some(Page::Templates), Some(Page::Review), Some(Page::Ai), Some(Page::Sync), Some(Page::Shortcuts), Some(Page::Random), Some(Page::Daily), Some(Page::Library), None, Some(Page::About)];
 
 // ---- controls (switch on the accent, 30pt buttons, grouped rows)
 
@@ -1107,9 +1119,11 @@ impl Workspace {
             Page::Appearance => self.appearance_page(cx),
             Page::Templates => self.templates_page(cx),
             Page::Review => self.review_page(cx),
+            Page::Ai => self.ai_page(cx),
             Page::Sync => self.sync_page(cx),
             Page::Shortcuts => self.shortcut_settings(cx),
             Page::Random => self.random_page(cx),
+            Page::Daily => self.daily_page(cx),
             Page::Library => self.library_page(cx),
             Page::About => self.about_page(cx),
         };
@@ -1303,6 +1317,68 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// 设置 › 每日: 每日一句 or 每日一篇, and the 金句 the sentence comes from.
+    fn daily_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = prefs();
+        let kind = crate::daily::Kind::from_str(&p.daily_kind);
+        let mut quotes = vec![];
+        for (i, q) in p.daily_sentences.iter().enumerate() {
+            let text = q.clone();
+            quotes.push(div().id(("daily-quote", i)).min_h(px(38.)).px(px(14.)).py(px(8.)).flex().items_center().gap(px(8.))
+                .border_b_1().border_color(ui::list_line())
+                .child(div().flex_1().min_w_0().text_size(px(theme::ui_font())).line_height(px(20.)).text_color(Theme::text()).child(text.clone()))
+                .child(div().id(("daily-quote-del", i)).size(px(22.)).flex_none().flex().items_center().justify_center().rounded(px(5.))
+                    .cursor_pointer().hover(|s| s.bg(Theme::fill_hover())).tip(tr("删除", "Delete"), None)
+                    .child(ui::icon("x", 13., Theme::icon()))
+                    .on_click(cx.listener(move |w, _, _, cx| w.remove_daily_quote(i, cx)))).into_any_element());
+        }
+        let quote_list = if quotes.is_empty() {
+            div().px(px(14.)).py(px(12.)).text_size(px(theme::ui_font_small())).text_color(Theme::text_caption())
+                .child(tr("还没有金句。每日一句会从这里的金句里取；为空时改用「随机打开」勾选文档中的句子。", "No sentences yet. Daily sentence draws from these; when empty it uses sentences from the documents checked under Random.")).into_any_element()
+        } else {
+            div().w_full().flex().flex_col().children(quotes).into_any_element()
+        };
+        div().w_full().flex().flex_col().gap(px(28.))
+            .child(group(None, vec![
+                row(tr("展示内容", "Kind"), desc(tr("每日一句取一句金句；每日一篇取一篇文章（或其中最长的段落）。", "Daily sentence shows one sentence; Daily note shows one article (or its longest paragraph).")),
+                    segmented("daily-kind", &[tr("每日一句", "Sentence"), tr("每日一篇", "Note")], if kind == crate::daily::Kind::Note { 1 } else { 0 },
+                        |w, i, cx| w.set_daily_kind(i, cx), cx)).into_any_element(),
+                row(tr("打开每日", "Show 每日"), desc(tr("主页工具栏的「每日」按钮会全屏展示这里的内容。", "The 每日 button on the home toolbar shows this full screen.")),
+                    button("daily-open", tr("打开", "Open")).on_click(cx.listener(|w, _, _, cx| w.open_daily(cx)))).into_any_element(),
+            ]))
+            .child(div().flex().flex_col().gap(px(10.)).w_full()
+                .child(div().px(px(4.)).text_size(px(theme::ui_font_small())).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_caption()).child(tr("金句", "Sentences")))
+                .child(div().flex().items_start().gap(px(8.))
+                    .child(div().flex_1().min_w_0().h(px(96.)).px(px(8.)).py(px(6.)).rounded(px(8.)).border_1().border_color(Theme::line_border()).bg(Theme::bg_body())
+                        .flex().child(self.daily_quote_field.clone()))
+                    .child(button("daily-quote-add", tr("添加", "Add")).on_click(cx.listener(|w, _, _, cx| w.add_daily_quote(cx)))))
+                .child(div().px(px(4.)).text_size(px(11.)).text_color(Theme::text_placeholder())
+                    .child(if crate::shortcuts::mac() { tr("回车换行，⌘↩ 添加", "Enter for a new line, ⌘↩ to add") } else { tr("回车换行，Ctrl + Enter 添加", "Enter for a new line, Ctrl + Enter to add") }))
+                .child(group(None, vec![quote_list])))
+            .child(div().px(px(4.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption())
+                .child(tr("每日一篇从「随机打开」勾选的文档中挑选；未勾选时从整个文档库挑选。", "Daily note picks from the documents checked under Random, or the whole library when nothing is checked.")))
+            .into_any_element()
+    }
+
+    /// 设置 › 每日 › 展示内容: 0 每日一句, 1 每日一篇.
+    pub(crate) fn set_daily_kind(&mut self, i: usize, cx: &mut Context<Self>) {
+        let kind = if i == 1 { crate::daily::Kind::Note } else { crate::daily::Kind::Sentence };
+        self.daily_kind = kind;
+        let key = kind.key().to_string();
+        self.set_pref(move |p| p.daily_kind = key, cx);
+    }
+
+    pub(crate) fn add_daily_quote(&mut self, cx: &mut Context<Self>) {
+        let text = self.daily_quote_field.read(cx).text.trim().to_string();
+        if text.is_empty() { return }
+        self.daily_quote_field.update(cx, |f, cx| f.set_text("", cx));
+        self.set_pref(move |p| p.daily_sentences.push(text), cx);
+    }
+
+    pub(crate) fn remove_daily_quote(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.set_pref(move |p| { if i < p.daily_sentences.len() { p.daily_sentences.remove(i); } }, cx);
+    }
+
     fn appearance_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let current = prefs().theme_id();
         let list = themes::themes();
@@ -1399,7 +1475,6 @@ impl Workspace {
                 .child(button(id.1, "+").on_click(cx.listener(move |w, _, _, cx| if minus { w.change_review_new(1, cx) } else { w.change_review_max(1, cx) })))
         };
         let sel = match p.review_retention { 85 => 0, 95 => 2, _ => 1 };
-        let field = |e: Entity<TextField>| div().w(px(260.)).h(px(30.)).px(px(8.)).flex().items_center().rounded(px(8.)).bg(Theme::fill_hover()).child(e);
         div().w_full().flex().flex_col().gap(px(28.))
             .child(group(None, vec![
                 row(tr("每日新卡片", "New cards per day"), desc(tr("每天最多引入多少张新卡片；0 表示不引入新卡片。", "How many new cards to introduce each day; 0 turns new cards off.")),
@@ -1411,19 +1486,43 @@ impl Workspace {
                         |w, i, cx| w.set_pref(|p| p.review_retention = [85, 90, 95][i], cx), cx)).into_any_element(),
                 row(tr("打开复习", "Open review"), desc(tr("查看卡片和今天的复习进度。", "See your cards and today's progress.")),
                     button("open-review", tr("打开", "Open")).on_click(cx.listener(|w, _, _, cx| w.show_view(View::Review, cx)))).into_any_element(),
+                row(tr("AI 生成卡片设置", "AI card settings"), desc(tr("接口、模型和密钥的配置已移到「AI 配置」页；AI 助手也使用这里。", "The endpoint, model and key moved to the AI configuration page; the AI assistant uses them too.")),
+                    button("open-ai-settings", tr("打开", "Open")).on_click(cx.listener(|w, _, _, cx| w.open_settings(Page::Ai, cx)))).into_any_element(),
             ]))
-            .child(group(Some(tr("AI 生成卡片", "AI card generation")), vec![
+            .child(div().px(px(4.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption())
+                .child(tr("卡片保存在文档库的 .quiet/review.json 中，只在本机使用。", "Cards live in the library's .quiet/review.json and stay on this computer.")))
+            .into_any_element()
+    }
+
+    /// 设置 › AI 配置: the OpenAI-compatible endpoint, model and key, shared by
+    /// 复习's card generation and the AI assistant.
+    fn ai_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let field = |e: Entity<TextField>| div().w(px(260.)).h(px(30.)).px(px(8.)).flex().items_center().rounded(px(8.)).bg(Theme::fill_hover()).child(e);
+        div().w_full().flex().flex_col().gap(px(28.))
+            .child(group(None, vec![
                 row(tr("接口地址", "Endpoint"), desc(tr("OpenAI 兼容接口，例如 https://api.openai.com/v1 或 https://api.deepseek.com。", "An OpenAI-compatible endpoint, such as https://api.openai.com/v1 or https://api.deepseek.com.")),
                     field(self.ai_base_field.clone())).into_any_element(),
-                row(tr("模型", "Model"), desc(tr("例如 gpt-4o-mini、deepseek-chat。", "For example gpt-4o-mini or deepseek-chat.")),
+                row(tr("模型", "Model"), desc(tr("例如 gpt-4o-mini、deepseek-chat。", "For example gpt-4o-mini, deepseek-chat.")),
                     field(self.ai_model_field.clone())).into_any_element(),
                 row(tr("API 密钥", "API key"), desc(tr("只保存在这台电脑上，不随文档库同步；仅发送给你填写的接口。", "Stored on this computer only, never synced with the library; sent only to the endpoint you enter.")),
                     field(self.ai_key_field.clone())).into_any_element(),
                 row(tr("保存 AI 设置", "Save AI settings"), None,
                     button("save-ai-settings", tr("保存", "Save")).on_click(cx.listener(|w, _, _, cx| w.save_ai_settings(cx)))).into_any_element(),
+                // 测试连接: one small request with what is typed above, so a
+                // wrong endpoint, model or key shows before saving.
+                row(tr("测试连接", "Test connection"),
+                    Some(match &self.ai_test_result {
+                        Some((_, message)) => message.clone(),
+                        None => tr("用上面填写的接口、模型和密钥发送一次请求，检查是否可用。", "Send one request with the endpoint, model and key above to see if they work.").into(),
+                    }),
+                    button("test-ai", tr("测试连接", "Test"))
+                        .when(self.ai_testing, |d| d.opacity(0.6))
+                        .when(self.ai_test_result.as_ref().is_some_and(|(ok, _)| *ok), |d| d.text_color(theme::c(craft::old::G500)))
+                        .when(self.ai_test_result.as_ref().is_some_and(|(ok, _)| !*ok), |d| d.text_color(Theme::danger()))
+                        .on_click(cx.listener(|w, _, window, cx| w.test_ai_connection(window, cx)))).into_any_element(),
             ]))
             .child(div().px(px(4.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption())
-                .child(tr("卡片保存在文档库的 .quiet/review.json 中，只在本机使用。", "Cards live in the library's .quiet/review.json and stay on this computer.")))
+                .child(tr("这里的接口、模型和密钥供右侧 AI 助手与「复习」的 AI 生成卡片共用；密钥只保存在本机。", "This endpoint, model and key are shared by the AI assistant and 复习's AI card generation; the key stays on this computer.")))
             .into_any_element()
     }
 
@@ -1463,20 +1562,38 @@ impl Workspace {
         let actions = div().flex().items_center().gap(px(8.))
             .child(button("sync-upload", tr("同步到云端", "Upload")).on_click(cx.listener(|w, _, window, cx| w.sync_now(crate::sync::Direction::Upload, window, cx))))
             .child(button("sync-download", tr("从云端同步到本地", "Download")).on_click(cx.listener(|w, _, window, cx| w.sync_now(crate::sync::Direction::Download, window, cx))))
-            .child(button("sync-both", tr("立即双向同步", "Sync now")).on_click(cx.listener(|w, _, window, cx| w.sync_now(crate::sync::Direction::Both, window, cx))));
+            .child(button("sync-both", tr("立即双向同步", "Sync now")).on_click(cx.listener(|w, _, window, cx| w.sync_now(crate::sync::Direction::Both, window, cx))))
+            // 覆盖云端: asks first — it replaces whatever the cloud holds.
+            .child(button("sync-overwrite", tr("覆盖云端", "Overwrite cloud")).on_click(cx.listener(|w, _, _, cx| { w.confirm = Some(crate::app::Confirm::SyncOverwrite); cx.notify(); })))
+            // 覆盖本地: asks first — it replaces this computer's copy.
+            .child(button("sync-overwrite-local", tr("覆盖本地", "Overwrite this computer")).on_click(cx.listener(|w, _, window, cx| {
+                if !w.flush_all(cx) { w.confirm = Some(crate::app::Confirm::SaveFailed); cx.notify(); return }
+                w.sync_now(crate::sync::Direction::OverwriteLocal, window, cx);
+            })));
         div().w_full().flex().flex_col().gap(px(28.))
             .child(group(Some(tr("云端存储", "Cloud storage")), storage))
             .child(group(Some(tr("同步", "Sync")), vec![
                 row(tr("自动同步", "Automatic sync"), desc(tr("每五分钟在后台双向同步一次。", "Two-way sync in the background every five minutes.")),
                     switch("sync-auto", cfg.auto).on_click(cx.listener(|w, _, _, cx| w.set_sync_auto(!w.sync_config.auto, cx)))).into_any_element(),
-                row(tr("手动同步", "Manual sync"), desc(tr("手动上传或下载整个文档库。", "Upload or download the whole library now.")),
+                row(tr("手动同步", "Manual sync"), desc(tr("手动上传或下载整个文档库；「覆盖云端」用本机内容替换云端。", "Upload or download the whole library; 覆盖云端 replaces the cloud with this computer's copy.")),
                     actions).into_any_element(),
+                // 冲突处理: what a two-way sync does when both sides changed.
+                row(tr("冲突处理", "Conflicts"),
+                    desc(tr("双向同步时文件在本机和云端都改动过，按这里的方式处理。", "When a file changed both here and in the cloud, resolve it this way.")),
+                    segmented("sync-conflict", &[
+                        tr("保留双方", "Keep both"),
+                        tr("以本机为准", "Local wins"),
+                        tr("以云端为准", "Cloud wins"),
+                        tr("较新者优先", "Newer wins"),
+                    ], cfg.conflict.index(), |w, i, cx| w.set_sync_conflict(i, cx), cx)).into_any_element(),
                 row(tr("同步状态", "Status"), None,
                     div().w(px(280.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption()).child(status)).into_any_element(),
             ]))
             .child(div().px(px(4.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption())
                 .child(tr("同步会复制整个文档库，包括 .quiet 中的偏好、快捷键、主题、复习和日历数据。账号和密钥只保存在这台电脑。同步不会自动删除文件，冲突时云端版本会另存为副本。",
                     "Sync copies the whole library, including preferences, shortcuts, themes, review and calendar data in .quiet. Account details and keys stay on this computer. Sync never deletes files; a conflicting cloud copy is saved beside the local one.")))
+            .child(div().px(px(4.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption())
+                .child(tr("双向同步遇到两端都改动的文件时，按上面「冲突处理」的方式解决。", "For a file changed on both sides, two-way sync resolves it with the Conflicts setting above.")))
             .into_any_element()
     }
 
@@ -1629,10 +1746,56 @@ impl Workspace {
         self.show_toast_kind(ui::ToastKind::Error, &format!("{}{e}", tr("设置保存失败：", "Could not save settings: ")), cx);
     }
 
-    pub(crate) fn save_ai_settings(&mut self, cx: &mut Context<Self>) {
+    /// 设置 › 复习 › AI 配置 › 测试连接: send one small chat request with the
+    /// endpoint, model and key as typed, and report what came back.
+    pub(crate) fn test_ai_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_testing { return }
         let base = self.ai_base_field.read(cx).text.trim().to_string();
         let model = self.ai_model_field.read(cx).text.trim().to_string();
         let key = self.ai_key_field.read(cx).text.trim().to_string();
+        // Storage drops the whitespace around a key; typing one with a stray
+        // newline would otherwise still be sent and fail as a bad key.
+        let key = key.split_whitespace().collect::<String>();
+        if base.is_empty() || model.is_empty() || key.is_empty() {
+            let missing = if base.is_empty() { tr("接口地址", "endpoint") }
+                else if model.is_empty() { tr("模型", "model") }
+                else { tr("API 密钥", "API key") };
+            self.ai_test_result = Some((false, format!("{}：{missing}", tr("请先填写", "Fill in first")).into()));
+            return cx.notify();
+        }
+        self.ai_testing = true;
+        self.ai_test_result = None;
+        cx.notify();
+        let messages = vec![("user".to_string(), "ping".to_string())];
+        // A whole reply's worth of tokens: a reasoning model spends them on its
+        // reasoning first, and a tiny budget would leave the answer empty.
+        let work = cx.background_executor().spawn(async move { crate::ai::chat(&base, &key, &model, &messages, 0.0, 256) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |w, _, cx| {
+                w.ai_testing = false;
+                w.ai_test_result = Some(match result {
+                    // The request went through: the endpoint and key are good.
+                    // A reasoning model may still be thinking at this budget
+                    // (an empty answer, thinking in the reply), which counts.
+                    Ok(reply) if reply.error.is_none() => match reply.text {
+                        Some(text) if !text.trim().is_empty() => (true, tr("连接成功，API 可用", "Connected: the API works").into()),
+                        _ if reply.reasoning.is_some() => (true, tr("连接成功（模型正在思考，接口可用）", "Connected (the model is thinking; the endpoint works)").into()),
+                        _ => (true, tr("连接成功（模型没有返回文字，但接口可用）", "Connected (the model answered nothing, but the endpoint works)").into()),
+                    },
+                    Ok(reply) => (false, format!("{}：{}", tr("连接失败", "Connection failed"), reply.error.unwrap_or_default()).into()),
+                    Err(e) => (false, format!("{}：{e}", tr("连接失败", "Connection failed")).into()),
+                });
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(crate) fn save_ai_settings(&mut self, cx: &mut Context<Self>) {
+        let base = self.ai_base_field.read(cx).text.trim().to_string();
+        let model = self.ai_model_field.read(cx).text.trim().to_string();
+        // A pasted key can carry a newline; storage drops it, so save the same text.
+        let key: String = self.ai_key_field.read(cx).text.split_whitespace().collect();
         if base.is_empty() || model.is_empty() {
             self.show_toast_kind(ui::ToastKind::Error, tr("请填写接口地址和模型", "Enter the endpoint and model"), cx);
             return;
@@ -1659,6 +1822,13 @@ impl Workspace {
 
     pub(crate) fn set_sync_auto(&mut self, on: bool, cx: &mut Context<Self>) {
         self.sync_config.auto = on;
+        let _ = crate::sync::save_config(&crate::store::Store::root_dir(), &self.sync_config);
+        cx.notify();
+    }
+
+    /// 设置 › 同步 › 冲突处理: 0 keep both, 1 local, 2 cloud, 3 newer.
+    pub(crate) fn set_sync_conflict(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.sync_config.conflict = crate::sync::ConflictPolicy::from_index(i);
         let _ = crate::sync::save_config(&crate::store::Store::root_dir(), &self.sync_config);
         cx.notify();
     }
@@ -1710,7 +1880,10 @@ impl Workspace {
         let root = crate::store::Store::root_dir();
         let current = self.current.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { crate::sync::run(&root, &cfg, direction) }).await;
+            #[cfg(target_family = "wasm")]
+            let result = crate::sync::run_async(&root, &cfg, direction).await;
+            #[cfg(not(target_family = "wasm"))]
+            let result = cx.background_executor().spawn(async move { crate::sync::run_async(&root, &cfg, direction).await }).await;
             drop(guard);
             let _ = this.update_in(cx, |w, window, cx| {
                 w.sync_running = false;
@@ -1763,7 +1936,10 @@ impl Workspace {
         let root = crate::store::Store::root_dir();
         let current = self.current.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { crate::sync::run(&root, &cfg, crate::sync::Direction::Both) }).await;
+            #[cfg(target_family = "wasm")]
+            let result = crate::sync::run_async(&root, &cfg, crate::sync::Direction::Both).await;
+            #[cfg(not(target_family = "wasm"))]
+            let result = cx.background_executor().spawn(async move { crate::sync::run_async(&root, &cfg, crate::sync::Direction::Both).await }).await;
             drop(guard);
             let _ = this.update_in(cx, |w, window, cx| {
                 w.sync_running = false;
@@ -1858,6 +2034,15 @@ impl Workspace {
                                 Err(e) => w.sweep_failed(&e, cx),
                             });
                         }).detach();
+                    }))).into_any_element(),
+                // 清理重复文档: same title and text; the oldest stays.
+                row(tr("重复文档", "Duplicate documents"), Some(tr("标题和正文都相同的文档。每组保留最早创建的一篇，其余移到回收站。", "Documents with the same title and text. The oldest of each group stays; the rest move to the Trash.").into()),
+                    button("dedupe-docs", tr("检查", "Check")).on_click(cx.listener(|w, _, _, cx| {
+                        let groups = crate::store::duplicate_groups(&w.entries);
+                        if groups.is_empty() { return w.show_toast(crate::settings::text("没有重复文档"), cx) }
+                        let ids: Vec<String> = groups.iter().flat_map(|g| g.iter().skip(1).cloned()).collect();
+                        w.confirm = Some(crate::app::Confirm::Dedupe { ids, groups: groups.len() });
+                        cx.notify();
                     }))).into_any_element(),
                 row(tr("版本历史", "Version history"),
                     desc(tr("每篇文档保留的历史版本数（1–30 份）", "Snapshots kept for each document (1–30)")),
@@ -2275,6 +2460,12 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "最近" => "Recent",
         "随机" => "Random",
         "随机打开" => "Random",
+        "每日" => "Daily",
+        "每日一句 / 每日一篇" => "Daily sentence / Daily note",
+        "每日一句" => "Daily sentence",
+        "每日一篇" => "Daily note",
+        "每日设置" => "Daily settings",
+        "金句" => "Sentences",
         "随机打开文档" => "Random document",
         "选择范围" => "Choose scope",
         "已选择" => "Selected",
@@ -2333,6 +2524,12 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "适应页面" => "Fit to page",
         "原始尺寸" => "Actual size",
         "旋转" => "Rotate",
+        "复制图片" => "Copy image",
+        "已复制图片" => "Image copied",
+        "无法复制图片" => "Could not copy the image",
+        "替换整篇文档" => "Replace the whole note",
+        "已替换整篇文档" => "Document replaced",
+        "AI 只返回了思考过程，没有给出结果。请重试，或在 设置 › AI 配置 中换用非推理模型（如 deepseek-chat）。" => "The model only returned its reasoning, with no answer. Retry, or use a non-reasoning model (such as deepseek-chat) in Settings › AI configuration.",
         "红色" => "Red",
         "橙色" => "Orange",
         "黄色" => "Yellow",
@@ -2776,6 +2973,8 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "刚刚" => "just now",
         "文档不存在" => "Document not found",
         "文档文件已不在原处，可能已被移动或删除" => "The document's file is no longer where it was. It may have been moved or deleted.",
+        "无法预览此文件" => "This file cannot be previewed",
+        "没有重复文档" => "No duplicate documents",
         "文档已被另一个实例修改，未覆盖磁盘内容。请另存副本或重新载入磁盘版本" => "Another instance modified this document. The file was not overwritten. Save a copy or reload the version on disk.",
         "这个文档库由更新版本的 QuietNext 创建，部分内容可能无法正确显示，请升级后再编辑" => "These documents were created by a newer version of QuietNext. Update the app before editing them.",
         _ => text,

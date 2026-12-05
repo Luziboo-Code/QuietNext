@@ -20,7 +20,7 @@ pub(super) fn plain(path: PathBuf) -> PathBuf {
     match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")).filter(|p| !p.starts_with("UNC\\")) { Some(p) => PathBuf::from(p), None => path }
 }
 
-fn secs(t: std::io::Result<std::time::SystemTime>) -> Option<u64> { t.ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()) }
+fn secs(t: std::io::Result<web_time::SystemTime>) -> Option<u64> { t.ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()) }
 
 impl Meta {
     /// In a folder opened from this computer, or such a folder itself.

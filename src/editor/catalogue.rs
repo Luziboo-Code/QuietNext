@@ -56,8 +56,19 @@ pub struct PageLayout {
 
 pub fn page_layout(o: f32, max: Option<f32>, has_cat: bool, pinned: bool) -> PageLayout {
     let centered = |cat| {
-        let m = max.map_or(PAD, |w| ((o - w) / 2.).max(PAD));
-        PageLayout { ml: m, mr: m, content: o - 2. * m, cat }
+        // On a phone the 66pt page margin left room for only a dozen CJK
+        // characters a line. Use a narrow margin there (the desktop and wider
+        // windows keep the designed margin).
+        let pad = if cfg!(target_family = "wasm") && o < crate::app::NARROW_W {
+            (o * 0.045).clamp(14., 36.)
+        } else {
+            PAD
+        };
+        let m = max.map_or(pad, |w| ((o - w) / 2.).max(pad));
+        // The floating catalogue button sits in the page's left margin; keep
+        // enough of it clear of the title even with the narrow phone margin.
+        let ml = if has_cat { m.max(40.) } else { m };
+        PageLayout { ml, mr: m, content: o - ml - m, cat }
     };
     if !has_cat {
         return centered(CatMode::None);

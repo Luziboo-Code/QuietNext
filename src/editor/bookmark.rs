@@ -7,7 +7,9 @@ use crate::feishu_theme::craft;
 use crate::model::*;
 use gpui::*;
 use regex::Regex;
+#[cfg(not(target_family = "wasm"))]
 use std::io::Read;
+#[cfg(not(target_family = "wasm"))]
 use std::time::Duration;
 
 impl R<'_> {
@@ -71,6 +73,11 @@ impl Editor {
 }
 
 /// Fetch the page's title and description (best effort; the card already shows its URL).
+#[cfg(target_family = "wasm")]
+fn fetch_meta(_url: &str) -> Option<(String, String)> { None }
+
+/// Fetch the page's title and description (best effort; the card already shows its URL).
+#[cfg(not(target_family = "wasm"))]
 fn fetch_meta(url: &str) -> Option<(String, String)> {
     let html = fetch_html(url, true).or_else(|| fetch_html(url, false))?;
     let title = meta_content(&html, &["og:title", "twitter:title"]).or_else(|| title_tag(&html)).unwrap_or_default();
@@ -79,6 +86,7 @@ fn fetch_meta(url: &str) -> Option<(String, String)> {
 }
 
 /// The page as text: through the environment's proxy first, then directly.
+#[cfg(not(target_family = "wasm"))]
 fn fetch_html(url: &str, from_env: bool) -> Option<String> {
     let mut agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))

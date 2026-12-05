@@ -745,6 +745,21 @@ impl Editor {
         self.changed(window, cx);
     }
 
+    /// AI 助手 › 替换整篇文档: `markdown` replaces every body block, the title
+    /// kept. One undo step; the caret goes to the top of the new text.
+    pub fn replace_body_with_markdown(&mut self, markdown: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.hover = None;
+        self.core.clear_block_sel();
+        let blocks = crate::paste::markdown_to_blocks(markdown, crate::paste::Off::default());
+        if blocks.is_empty() {
+            self.core.replace_body(vec![crate::model::Block::text(markdown)]);
+        } else {
+            self.core.replace_body(blocks);
+        }
+        self.changed(window, cx);
+    }
+
     /// ↑ / ↓ / ↩ while the 模板 picker is open. True when consumed.
     fn template_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(Menu::Template { selected, .. }) = self.menu else { return false };

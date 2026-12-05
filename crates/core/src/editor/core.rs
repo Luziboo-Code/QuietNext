@@ -981,6 +981,25 @@ impl Core {
         }
     }
 
+    /// Replace every top-level body block of the document with `blocks`, in one
+    /// undo step. The title is kept; the caret goes to the first new block.
+    pub fn replace_body(&mut self, blocks: Vec<Block>) {
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        self.doc.blocks.clear();
+        let blocks: Vec<Block> = blocks.into_iter().map(|b| b.fresh_ids()).collect();
+        let first = blocks.first().map(|b| b.id);
+        self.doc.blocks = blocks;
+        if self.doc.blocks.is_empty() {
+            self.doc.blocks.push(Block::text(""));
+        }
+        self.block_sel = None;
+        self.cell_sel = None;
+        let start = first.unwrap_or(self.doc.blocks[0].id);
+        self.sel = Selection::caret(Pos::new(start, 0));
+        self.normalize();
+    }
+
     /// Insert text at the selection. `\n` in a text block is a soft break.
     pub fn insert_text(&mut self, s: &str) {
         self.checkpoint(EditKind::Typing);

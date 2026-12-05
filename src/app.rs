@@ -259,6 +259,11 @@ pub enum Confirm {
     SwitchLibrary(std::path::PathBuf),
     /// Dropped on the sidebar from outside: import it into the library there?
     Import { what: DropImport, target: crate::sidebar_drop::SidebarDropAt },
+    /// 设置 › 同步 › 覆盖云端: upload this library over the cloud's copy.
+    SyncOverwrite,
+    /// 设置 › 文档库 › 清理重复文档: move all but one of each duplicate group
+    /// to the 回收站. The ids listed are the ones that go.
+    Dedupe { ids: Vec<String>, groups: usize },
 }
 
 /// What a sidebar drop would import: files and folders from the Finder, or a 本机文件.
@@ -409,6 +414,30 @@ pub struct Workspace {
     pub comment_selected: HashSet<String>,
     pub comment_managing: bool,
     pub comment_field: Entity<TextField>,
+    /// AI 助手: whether the panel is open, the conversation, the composer, the
+    /// open inline sheet, the skills found on disk and the ones in use, and
+    /// the error of the last request.
+    pub ai_open: bool,
+    pub ai_messages: Vec<crate::ai::Msg>,
+    pub ai_input: Entity<TextField>,
+    pub ai_menu: Option<crate::ai::Sheet>,
+    pub ai_skills: Option<Vec<crate::ai::Skill>>,
+    pub ai_skill: Option<crate::ai::Skill>,
+    pub ai_attach_doc: bool,
+    pub ai_busy: bool,
+    pub ai_error: Option<SharedString>,
+    pub ai_scroll: ScrollHandle,
+    /// 设置 › 复习 › AI 配置: 测试连接, its busy state and the outcome shown.
+    pub ai_testing: bool,
+    pub ai_test_result: Option<(bool, SharedString)>,
+    /// 每日: the card shown full screen (None when closed) and the kind it
+    /// draws from (每日一句 / 每日一篇).
+    pub daily: Option<crate::daily::Card>,
+    pub daily_kind: crate::daily::Kind,
+    /// 每日 › 换一个: how far the day's pick has been rotated.
+    pub daily_step: usize,
+    /// 设置 › 每日 › 金句: the field being typed into.
+    pub daily_quote_field: Entity<TextField>,
     /// 设置 › 模板: the template being edited (index into `prefs().templates`),
     /// its name and its body.
     pub template_index: Option<usize>,
@@ -433,6 +462,9 @@ pub struct Workspace {
     pub sidebar_width: f32,
     /// The resize handle is being dragged.
     pub sidebar_drag: bool,
+    /// Accumulated rightward travel of a touch pan that began at the left
+    /// edge; opens the phone drawer once it passes its threshold.
+    pub sidebar_swipe: f32,
     /// The sidebar was open at the last render: opening it in a narrow window
     /// widens the window, narrowing the window below it hides it again.
     sidebar_was_open: bool,
@@ -762,6 +794,7 @@ impl Workspace {
             let mut f = TextField::new(crate::settings::tr("未填写", "Not set"), cx);
             f.size = 12.;
             f.line_height = 18.;
+            f.masked = true;
             f.set_text(&crate::review::ai_key(), cx);
             f
         });
@@ -794,6 +827,29 @@ impl Workspace {
             f.max_len = Some(2000);
             f
         });
+        let daily_quote_field = cx.new(|cx| {
+            // Multiline: Enter starts a new paragraph, ⌘↩ (Ctrl + Enter on a PC)
+            // adds the quote. A single-line field could never hold a break, and
+            // a 金句 is often several stanzas.
+            let hint = if crate::shortcuts::mac() { "写一句金句，回车换行，⌘↩ 添加" } else { "写一句金句，回车换行，Ctrl + Enter 添加" };
+            let hint_en = if crate::shortcuts::mac() { "Write a sentence: Enter for a new line, ⌘↩ to add" } else { "Write a sentence: Enter for a new line, Ctrl + Enter to add" };
+            let mut f = TextField::new(crate::settings::tr(hint, hint_en), cx);
+            f.multiline = true;
+            f.wrap = true;
+            f.size = 12.;
+            f.line_height = 18.;
+            f.max_len = Some(4000);
+            f
+        });
+        let ai_input = cx.new(|cx| {
+            let mut f = TextField::new(crate::settings::tr("输入消息…", "Type a message…"), cx);
+            f.multiline = true;
+            f.wrap = true;
+            f.size = 12.5;
+            f.line_height = 19.;
+            f.max_len = Some(8000);
+            f
+        });
         let template_name_field = cx.new(|cx| {
             let mut f = TextField::new(crate::settings::tr("模板名称", "Template name"), cx);
             f.size = 13.;
@@ -817,6 +873,24 @@ impl Workspace {
                 if matches!(ev, TextFieldEvent::Submit | TextFieldEvent::Cancel) { this.finish_comment(cx); }
             }),
             cx.on_focus_out(&comment_field.focus_handle(cx), window, |this, _, _, cx| this.finish_comment(cx)),
+            // A masked key shows dots while it has text; leaving the field puts
+            // the 「未填写」 placeholder back for an empty one, so the dots a
+            // placeholder would draw can never be mistaken for a key.
+            // 每日 › 金句: ⌘↩ adds the quote; Enter breaks the line.
+            cx.subscribe_in(&daily_quote_field, window, |this, _, ev: &TextFieldEvent, _, cx| {
+                if matches!(ev, TextFieldEvent::Submit) { this.add_daily_quote(cx); }
+                else if matches!(ev, TextFieldEvent::Changed) { cx.notify(); }
+            }),
+            cx.on_focus_out(&ai_key_field.focus_handle(cx), window, |this, _, _, cx| {
+                this.ai_test_result = None;
+                cx.notify();
+            }),
+            // AI 助手: Enter sends (the field is multiline, so Shift+Enter breaks a line).
+            cx.subscribe_in(&ai_input, window, |this, _, ev: &TextFieldEvent, window, cx| match ev {
+                TextFieldEvent::Submit => this.ai_send(window, cx),
+                TextFieldEvent::Changed | TextFieldEvent::Cancel => cx.notify(),
+                _ => {}
+            }),
             cx.observe_window_bounds(window, |this, window, cx| crate::quick_note::remember(window, this.quick_note, cx)),
             // The system switched between light and dark (or the app's own look changed).
             cx.observe_window_appearance(window, |this, _, cx| if crate::settings::sync_dark(cx) { crate::settings::refresh_all(this, cx); }),
@@ -853,10 +927,13 @@ impl Workspace {
                 if !this.store.file_task_busy() {
                     let panes = if this.split.is_some() { 2 } else { 1 };
                     for k in 0..panes {
-                        let doc = this.with_pane(k == 1, |w| {
-                            if w.flush(cx) { w.editor.as_ref().map(|ed| ed.read(cx).core.doc.clone()) } else { None }
+                        // Only work a failed save left behind is preserved: a
+                        // successful flush is already on disk, and keeping a
+                        // copy of it would open as a duplicate next launch.
+                        let unsaved = this.with_pane(k == 1, |w| {
+                            if w.flush(cx) { None } else { w.editor.as_ref().map(|ed| ed.read(cx).core.doc.clone()) }
                         });
-                        if let Some(doc) = doc
+                        if let Some(doc) = unsaved
                             && let Err(error) = this.store.recover_later(&doc) {
                             crate::logging::write(&format!("Could not preserve unsaved document: {error:#}"));
                         }
@@ -975,6 +1052,22 @@ impl Workspace {
             comment_selected: HashSet::new(),
             comment_managing: false,
             comment_field,
+            ai_open: false,
+            ai_messages: Vec::new(),
+            ai_input,
+            ai_menu: None,
+            ai_skills: None,
+            ai_skill: None,
+            ai_attach_doc: true,
+            ai_busy: false,
+            ai_error: None,
+            ai_scroll: ScrollHandle::new(),
+            ai_testing: false,
+            ai_test_result: None,
+            daily: None,
+            daily_kind: crate::daily::Kind::from_str(&crate::settings::prefs().daily_kind),
+            daily_step: 0,
+            daily_quote_field,
             template_index: None,
             template_name_field,
             template_body_field,
@@ -994,6 +1087,7 @@ impl Workspace {
             narrow,
             layout_ready: false,
             sidebar_drag: false,
+            sidebar_swipe: 0.,
             folder_current: None,
             create_menu: None,
             import_menu: None,
@@ -1098,6 +1192,7 @@ impl Workspace {
         if let Some(v) = std::env::var_os("QUIET_MD_SETTINGS") {
             let page = match v.to_string_lossy().as_ref() {
                 "review" => crate::settings::Page::Review,
+                "ai" => crate::settings::Page::Ai,
                 "sync" => crate::settings::Page::Sync,
                 "appearance" => crate::settings::Page::Appearance,
                 "templates" => crate::settings::Page::Templates,
@@ -2104,8 +2199,8 @@ impl Workspace {
         // page_header's left inset (26 with the sidebar, else the traffic
         // lights plus the 4 + 28 + 12 of 展开侧栏), then 16 clear of the title.
         let left = (if side { 26. } else { theme::TRAFFIC_LIGHTS_W + 44. + if cfg!(target_os = "windows") { 32. } else { 0. } }) + 2. * 26. + 10. + title_w + 16.;
-        // … 导入 + are 32 wide each, then the right inset; 16 clear of them.
-        let right = 3. * HEADER_ACTIONS_H + crate::ui::header_right_inset() + 16.;
+        // … AI, 分屏 and 搜索 are 32 wide each, then the right inset; 16 clear of them.
+        let right = 4. * HEADER_ACTIONS_H + crate::ui::header_right_inset() + 16.;
         let half = (main / 2. - left).min(main / 2. - right);
         let width = (main - 320.).min(2. * half).min(360.);
         if width < 120. { return None }
@@ -2238,7 +2333,7 @@ impl Workspace {
         // header, which the drawer covers while it is open.
         let side = self.sidebar_open && !self.narrow;
         let left = if side { 18. + 2. * 26. + 10. } else { theme::TRAFFIC_LIGHTS_W + 4. + 28. + 4. + 28. + 2. * 26. + 25. };
-        let room = pane_w - left - crate::ui::header_right_inset() - 3. * HEADER_ACTIONS_H - 8. - 16.;
+        let room = pane_w - left - crate::ui::header_right_inset() - 4. * HEADER_ACTIONS_H - 8. - 16.;
         if room < 360. && !crumbs.is_empty() {
             let path: Vec<&str> = std::iter::once(start).chain(chain.iter().map(|c| c.1.as_str())).collect();
             crumbs = vec![
@@ -2374,6 +2469,13 @@ impl Workspace {
                                 })),
                         )
                     })
+                    // AI 助手: the panel beside the note, or its close button.
+                    .child(
+                        crate::ui::header_icon(id("doc-ai"), "ai")
+                            .when(self.ai_open, |d| d.bg(Theme::fill_hover()))
+                            .tip(if self.ai_open { crate::settings::tr("关闭 AI 助手", "Close AI") } else { crate::settings::tr("AI 助手", "AI assistant") }, None)
+                            .on_click(cx.listener(|w, _, window, cx| w.toggle_ai(window, cx))),
+                    )
                     // 分屏: the second document beside this one, or its close button.
                     .child(
                         crate::ui::header_icon(id("doc-split"), "view-grid")
@@ -2485,7 +2587,8 @@ impl Workspace {
                     // A click anywhere in the pane makes it the one keys and menus act on.
                     .capture_any_mouse_down(cx.listener(move |w, _, _, cx| w.set_active_pane(second, cx)))
                     .child(div().relative().flex_1().min_w_0().h_full().children(self.editor.clone()))
-                    .when(drawer && self.comments_open, |d| d.child(self.render_comments(window, cx)))
+                    .when(drawer && self.comments_open && !self.ai_open, |d| d.child(self.render_comments(window, cx)))
+                    .when(drawer && self.ai_open, |d| d.child(self.render_ai(window, cx)))
                     .when(drawer, |d| d.children(self.render_shortcuts(cx))),
             )
             .into_any_element()
@@ -2583,6 +2686,7 @@ impl Render for Workspace {
         let pref_menu = self.render_pref_menu(cx);
         let font_menu = self.render_font_menu(cx);
         let toast = self.render_toast(window);
+        let daily = self.render_daily(window, cx);
         let reminder_popup = self.render_reminder_popup(cx);
         let forced_update = crate::update::prompt(window, cx);
         let mode_menu = self.render_mode_menu(cx);
@@ -2617,7 +2721,8 @@ impl Render for Workspace {
                                 .h_full()
                                 .children(self.editor.clone()),
                         )
-                        .when(self.comments_open, |d| d.child(self.render_comments(window, cx)))
+                        .when(self.comments_open && !self.ai_open, |d| d.child(self.render_comments(window, cx)))
+                        .when(self.ai_open, |d| d.child(self.render_ai(window, cx)))
                         .children(self.render_shortcuts(cx)),
                 )
                 .into_any_element(),
@@ -2666,6 +2771,7 @@ impl Render for Workspace {
             // Window keys act on the window they were pressed in, not on
             // whichever window macOS considers active.
             .on_mouse_move(cx.listener(|w, ev: &MouseMoveEvent, window, cx| w.track_sidebar_press(ev, window, cx)))
+            .on_scroll(cx.listener(|w, ev: &ScrollEvent, _, cx| w.track_sidebar_swipe(ev, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|w, _, window, cx| w.finish_sidebar_click(window, cx)))
             .on_action(cx.listener(|w, _: &CloseWindow, window, cx| {
                 crate::quick_note::persist(cx);
@@ -2758,6 +2864,13 @@ impl Render for Workspace {
                     w.end_folder_drag(true, cx); cx.stop_propagation(); return;
                 }
                 if w.record_shortcut(ev, cx) { return; }
+                // Esc closes 每日.
+                if ev.keystroke.key == "escape" && w.daily.is_some() {
+                    w.daily = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 // Esc cancels a confirmation dialog.
                 if ev.keystroke.key == "escape" && (w.confirm.is_some() || w.export_md.is_some()) {
                     w.confirm = None;
@@ -2803,6 +2916,7 @@ impl Render for Workspace {
             .children(move_dlg)
             .children(export_md)
             .children(search)
+            .children(daily)
             .children(resize_overlay)
             .children(folder_drag_overlay)
             .when(self.file_history.busy || self.store.file_task_busy(), |d| d.child(deferred(div().id("file-history-pending").absolute().inset_0().occlude()

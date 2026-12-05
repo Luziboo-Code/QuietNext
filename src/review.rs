@@ -561,8 +561,11 @@ impl Workspace {
             .child(div().mt(px(18.)).h(px(1.)).bg(Theme::line_divider()))
             .child(div().mt(px(14.)).text_size(px(11.)).text_color(Theme::text_caption())
                 .child(crate::localized_format!("每日新卡片 {} 张 · 目标记忆率 {}%", "{} new/day · {}% retention", p.review_new_per_day, p.review_retention)))
-            .child(div().mt(px(8.)).child(settings::link_button("rev-settings", tr("复习设置", "Review settings"))
-                .on_click(cx.listener(|w, _, _, cx| w.open_settings(crate::settings::Page::Review, cx)))))
+            .child(div().mt(px(8.)).flex().items_center().gap(px(8.))
+                .child(settings::link_button("rev-settings", tr("复习设置", "Review settings"))
+                    .on_click(cx.listener(|w, _, _, cx| w.open_settings(crate::settings::Page::Review, cx))))
+                .child(settings::link_button("rev-ai-settings", tr("AI 配置", "AI configuration"))
+                    .on_click(cx.listener(|w, _, _, cx| w.open_settings(crate::settings::Page::Ai, cx)))))
     }
 
     pub(crate) fn open_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -697,9 +700,9 @@ impl Workspace {
                 .child(settings::button("ai-count-plus", "+").on_click(cx.listener(|w, _, _, cx| w.ai_count(1, cx)))))
             .child(div().flex().items_center().gap(px(6.))
                 .child(div().flex_1().text_size(px(10.)).line_height(px(15.)).text_color(Theme::text_placeholder())
-                    .child(tr("接口、模型和密钥在 设置 › 复习 中配置；密钥只保存在本机。", "Endpoint, model and key live in Settings › Review; the key stays on this computer.")))
+                    .child(tr("接口、模型和密钥在 设置 › AI 配置 中设置；密钥只保存在本机。", "Endpoint, model and key live in Settings › AI configuration; the key stays on this computer.")))
                 .child(settings::link_button("ai-open-settings", tr("AI 设置", "AI settings"))
-                    .on_click(cx.listener(|w, _, _, cx| w.open_settings(crate::settings::Page::Review, cx)))))
+                    .on_click(cx.listener(|w, _, _, cx| w.open_settings(crate::settings::Page::Ai, cx)))))
             .children(a.error.clone().map(|e| div().text_size(px(11.)).line_height(px(16.)).text_color(Theme::danger()).child(e)))
             .child(div().mt(px(4.)).flex().items_center().gap(px(8.))
                 .child(div().flex_1())

@@ -276,9 +276,27 @@ fn tip_bg() -> Hsla { if theme::dark() { theme::rgbaf(0x3a, 0x3b, 0x3d, 1.) } el
 impl Render for Tooltip {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let lines: Vec<SharedString> = self.label.split('\n').map(|l| SharedString::from(l.to_string())).collect();
+        // The bubble's width is measured from the text and then pinned on it;
+        // left to the flex parent it collapsed to one glyph per line when the
+        // trigger sat near the window's edge (the AI panel's buttons at the
+        // right side).
+        let mut style = window.text_style();
+        style.font_family = theme::ui_family().into();
+        let text_w = lines
+            .iter()
+            .map(|l| {
+                let runs = ui_text(l.clone()).runs(&style);
+                window.text_system().shape_line(l.clone(), px(12.), &runs, None).width
+            })
+            .fold(px(0.), |a, b| a.max(b));
+        let bubble_w = text_w + px(20.);
+        let bubble_h = px(TIP_PAD + TIP_LINE * lines.len() as f32);
         let bubble = div()
             .px(px(10.))
             .py(px(6.))
+            .w(bubble_w)
+            .h(bubble_h)
+            .flex_none()
             .rounded(px(7.))
             .bg(tip_bg())
             .text_color(gpui::white())
@@ -294,17 +312,8 @@ impl Render for Tooltip {
         };
         // 10px from the trigger with an arrow pointing at it, on the preferred
         // side unless it doesn't fit, and kept inside the window.
-        let mut style = window.text_style();
-        style.font_family = theme::ui_family().into();
-        let text_w = lines
-            .iter()
-            .map(|l| {
-                let runs = ui_text(l.clone()).runs(&style);
-                window.text_system().shape_line(l.clone(), px(12.), &runs, None).width
-            })
-            .fold(px(0.), |a, b| a.max(b));
-        let w = text_w + px(20.);
-        let h = px(TIP_PAD + TIP_LINE * lines.len() as f32);
+        let w = bubble_w;
+        let h = bubble_h;
         let vp = window.viewport_size();
         let gap = px(TIP_GAP);
         let s = px(TIP_ARROW);
@@ -339,10 +348,20 @@ impl Render for Tooltip {
             let x = (cx - w / 2.).min(vp.width - w).max(px(0.));
             let fits_below = anchor.bottom() + gap + h <= vp.height;
             let fits_above = anchor.top() - gap - h >= px(0.);
-            let below = if self.side == TipSide::Above { !fits_above } else { fits_below };
+            // Prefer the requested side, else the other; when neither fits
+            // (a tall tip in a short window) stay inside it.
+            let below = match (self.side == TipSide::Above, fits_below, fits_above) {
+                (true, _, true) => false,
+                (true, true, false) => true,
+                (true, false, false) => anchor.center().y > vp.height - anchor.center().y,
+                (false, true, _) => true,
+                (false, false, true) => false,
+                (false, false, false) => anchor.center().y > vp.height - anchor.center().y,
+            };
             let y = if below { anchor.bottom() + gap } else { anchor.top() - gap - h };
+            let y = y.min(vp.height - h).max(px(0.));
             let tip_x = cx.max(x + px(10.)).min(x + w - px(10.));
-            let (base, apex) = if below { (y, y - s) } else { (y + h, y + h + s) };
+            let (base, apex) = if below { (y, y - s.min(y)) } else { (y + h, y + h + s) };
             (x, y, Box::new(move |p: &mut PathBuilder| {
                 p.move_to(point(tip_x - s, base));
                 p.line_to(point(tip_x - px(0.8), apex + (base - apex) * 0.12));

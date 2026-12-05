@@ -62,7 +62,7 @@ pub fn initialize(root: &Path) -> anyhow::Result<()> {
     for (name, bytes) in FILES {
         let path = pending.join(name);
         fs::create_dir_all(path.parent().unwrap())?;
-        let windows = cfg!(target_os = "windows") && is_doc(name);
+        let windows = (cfg!(target_os = "windows") || cfg!(target_family = "wasm")) && is_doc(name);
         match std::str::from_utf8(bytes) {
             Ok(xml) if windows => fs::write(path, for_windows(xml))?,
             _ => fs::write(path, bytes)?,

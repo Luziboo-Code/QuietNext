@@ -1118,7 +1118,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("自动同步", "Otomatik eşitleme"),
     ("每五分钟在后台双向同步一次。", "Her beş dakikada arka planda iki yönlü eşitler."),
     ("手动同步", "Elle eşitleme"),
-    ("手动上传或下载整个文档库。", "Kitaplığın tamamını yükle veya indir."),
+    ("手动上传或下载整个文档库；「覆盖云端」用本机内容替换云端。", "Kitaplığın tamamını yükle veya indir; «Bulutu kapla» bu bilgisayarın içeriğini bulutunkinin yerine koyar."),
     ("同步状态", "Durum"),
     ("同步会复制整个文档库，包括 .quiet 中的偏好、快捷键、主题、复习和日历数据。账号和密钥只保存在这台电脑。同步不会自动删除文件，冲突时云端版本会另存为副本。", "Eşitleme, .quiet içindeki tercihler, kısayollar, temalar, tekrar ve takvim dahil tüm kitaplığı kopyalar. Hesap bilgileri yalnızca bu bilgisayarda kalır. Dosyaları otomatik silmez; çakışmada bulut sürümünü kopya olarak saklar."),
     ("同步完成：上传 {}，下载 {}，冲突 {}。", "Eşitleme tamamlandı: {} yüklendi, {} indirildi, {} çakışma."),

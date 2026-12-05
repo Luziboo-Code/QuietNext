@@ -25,6 +25,39 @@ pub enum Direction {
     Upload,
     Download,
     Both,
+    /// Push this library to the cloud as it is: every file is uploaded and the
+    /// manifest is rebuilt from it, so whatever the cloud held is replaced.
+    Overwrite,
+    /// Pull the cloud down over this library: every file in the cloud's
+    /// manifest is written here (each replaced file backed up first), so the
+    /// local copy becomes the cloud's. Local files the cloud does not have are
+    /// left alone rather than deleted.
+    OverwriteLocal,
+}
+
+/// What a two-way sync does when a file changed on both sides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConflictPolicy {
+    /// Write the cloud copy beside the local one and upload the local version.
+    #[default]
+    KeepBoth,
+    /// The local file wins: upload it, the cloud copy is overwritten.
+    Local,
+    /// The cloud file wins: download it over the local one (backed up first).
+    Remote,
+    /// The more recently modified side wins.
+    Newer,
+}
+
+impl ConflictPolicy {
+    /// `0` KeepBoth, `1` Local, `2` Remote, `3` Newer (the settings' order).
+    pub fn from_index(i: usize) -> Self {
+        match i { 1 => Self::Local, 2 => Self::Remote, 3 => Self::Newer, _ => Self::KeepBoth }
+    }
+    pub fn index(self) -> usize {
+        match self { Self::KeepBoth => 0, Self::Local => 1, Self::Remote => 2, Self::Newer => 3 }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -42,6 +75,8 @@ pub struct Config {
     pub s3_access_key: String,
     pub s3_secret_key: String,
     pub auto: bool,
+    /// What a two-way sync does when a file changed on both sides.
+    pub conflict: ConflictPolicy,
     pub last_sync: u64,
     /// A short, already-translated result line from the last run.
     pub last_status: String,
@@ -503,6 +538,83 @@ fn same_bytes(path: &Path, bytes: &[u8]) -> bool {
     fs::read(path).is_ok_and(|local| local == bytes)
 }
 
+/// A file changed on both sides. `ls` / `rs` are the local and manifest
+/// signatures. `KeepBoth` writes the cloud copy beside the local one and then
+/// uploads the local version; the other policies keep one side.
+#[allow(clippy::too_many_arguments)]
+fn resolve_conflict(
+    root: &Path,
+    local: &mut std::collections::BTreeMap<String, Sig>,
+    manifest: &mut Manifest,
+    remote: &Remote,
+    rel: &str,
+    ls: Sig,
+    rs: Sig,
+    policy: ConflictPolicy,
+    report: &mut Report,
+    errors: &mut Vec<String>,
+) {
+    let bytes = match read_remote(remote, rel) {
+        Ok(b) => b,
+        Err(e) => return errors.push(format!("{rel}: {e}")),
+    };
+    // The cloud copy wins: the local file is backed up, then overwritten.
+    fn take_remote(
+        root: &Path,
+        local: &mut std::collections::BTreeMap<String, Sig>,
+        manifest: &mut Manifest,
+        remote: &Remote,
+        rel: &str,
+        rs: Sig,
+        bytes: &[u8],
+        report: &mut Report,
+        errors: &mut Vec<String>,
+    ) {
+        match download_file(root, local, remote, rel, bytes, report) {
+            Ok(()) => { manifest.files.insert(rel.to_string(), rs); }
+            Err(e) => errors.push(format!("{rel}: {e}")),
+        }
+    }
+    match policy {
+        ConflictPolicy::Remote => take_remote(root, local, manifest, remote, rel, rs, &bytes, report, errors),
+        ConflictPolicy::Newer if rs.modified > ls.modified => take_remote(root, local, manifest, remote, rel, rs, &bytes, report, errors),
+        _ => {
+            // Local wins (or KeepBoth, which first preserves the cloud copy).
+            if policy == ConflictPolicy::KeepBoth {
+                let local_path = match remote_path(root, rel) { Ok(p) => p, Err(e) => return errors.push(format!("{rel}: {e}")) };
+                if !same_bytes(&local_path, &bytes) {
+                    let conflict = conflict_rel(root, rel);
+                    if let Err(e) = write_download(root, &conflict, &bytes) {
+                        return errors.push(format!("{rel}: {e}"));
+                    }
+                    if let Some(sig) = remote_path(root, &conflict).ok().and_then(|p| sig_of(&p)) {
+                        match upload_file(&conflict, &bytes, remote) {
+                            Ok(()) => { manifest.files.insert(conflict.clone(), sig); local.insert(conflict, sig); }
+                            Err(e) => errors.push(format!("{conflict}: {e}")),
+                        }
+                    }
+                    report.conflicts += 1;
+                }
+            }
+            let local_path = match remote_path(root, rel) { Ok(p) => p, Err(e) => return errors.push(format!("{rel}: {e}")) };
+            match fs::read(&local_path) {
+                Ok(local_bytes) => match upload_file(rel, &local_bytes, remote) {
+                    Ok(()) => { manifest.files.insert(rel.to_string(), ls); report.uploaded += 1; }
+                    Err(e) => errors.push(format!("{rel}: {e}")),
+                },
+                Err(e) => errors.push(format!("{rel}: {e}")),
+            }
+        }
+    }
+}
+
+/// Async entry point used by the settings page (the wasm build awaits real
+/// fetch calls here; on desktop the blocking work runs on the background
+/// executor as before).
+pub async fn run_async(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
+    run(root, cfg, direction)
+}
+
 /// Run one sync. Blocking (HTTP and file I/O): call it on the background executor.
 pub fn run(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
     let remote = Remote::new(cfg)?;
@@ -525,12 +637,42 @@ pub fn run(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
                 }
             }
         }
+        // 覆盖云端: upload everything, then make the manifest exactly this
+        // library. A file the cloud had and this one does not stays in the
+        // bucket but leaves the manifest, so no other device downloads it.
+        Direction::Overwrite => {
+            let mut fresh: BTreeMap<String, Sig> = BTreeMap::new();
+            for (rel, sig) in &local {
+                match fs::read(remote_path(root, rel)?) {
+                    Ok(bytes) => match upload_file(rel, &bytes, &remote) {
+                        Ok(()) => { fresh.insert(rel.clone(), *sig); report.uploaded += 1; }
+                        Err(e) => errors.push(format!("{rel}: {e}")),
+                    },
+                    Err(e) => errors.push(format!("{rel}: {e}")),
+                }
+            }
+            if errors.is_empty() { manifest.files = fresh; }
+        }
         Direction::Download => {
             let files = manifest.files.clone();
             for (rel, sig) in files {
                 if state.remote.get(&rel) == Some(&sig) && local.contains_key(&rel) { report.skipped += 1; continue }
                 match read_remote(&remote, &rel) {
                     Ok(bytes) => if let Err(e) = download_file(root, &mut local, &remote, &rel, &bytes, &mut report) { errors.push(format!("{rel}: {e}")) },
+                    Err(e) => errors.push(format!("{rel}: {e}")),
+                }
+            }
+        }
+        // 覆盖本地: the cloud's copy wins everywhere, whether or not this
+        // computer changed the file. Each local file replaced is backed up.
+        Direction::OverwriteLocal => {
+            let files = manifest.files.clone();
+            for (rel, _sig) in files {
+                match read_remote(&remote, &rel) {
+                    Ok(bytes) => {
+                        if same_bytes(&remote_path(root, &rel)?, &bytes) { report.skipped += 1; continue }
+                        if let Err(e) = download_file(root, &mut local, &remote, &rel, &bytes, &mut report) { errors.push(format!("{rel}: {e}")) }
+                    }
                     Err(e) => errors.push(format!("{rel}: {e}")),
                 }
             }
@@ -563,34 +705,8 @@ pub fn run(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
                                 Err(e) => errors.push(format!("{rel}: {e}")),
                             }
                         } else {
-                            // Both sides changed. Keep the local file and save the cloud copy beside it.
-                            match read_remote(&remote, &rel) {
-                                Ok(bytes) => {
-                                    let local_path = remote_path(root, &rel)?;
-                                    if !same_bytes(&local_path, &bytes) {
-                                        let conflict = conflict_rel(root, &rel);
-                                        if let Err(e) = write_download(root, &conflict, &bytes) {
-                                            errors.push(format!("{rel}: {e}"));
-                                            continue;
-                                        }
-                                        if let Some(sig) = sig_of(&remote_path(root, &conflict)?) {
-                                            match upload_file(&conflict, &bytes, &remote) {
-                                                Ok(()) => { manifest.files.insert(conflict.clone(), sig); local.insert(conflict, sig); }
-                                                Err(e) => errors.push(format!("{conflict}: {e}")),
-                                            }
-                                        }
-                                        report.conflicts += 1;
-                                    }
-                                    match fs::read(&local_path) {
-                                        Ok(local_bytes) => match upload_file(&rel, &local_bytes, &remote) {
-                                            Ok(()) => { manifest.files.insert(rel.clone(), ls); report.uploaded += 1; }
-                                            Err(e) => errors.push(format!("{rel}: {e}")),
-                                        },
-                                        Err(e) => errors.push(format!("{rel}: {e}")),
-                                    }
-                                }
-                                Err(e) => errors.push(format!("{rel}: {e}")),
-                            }
+                            // Both sides changed: resolve per the configured policy.
+                            resolve_conflict(root, &mut local, &mut manifest, &remote, &rel, ls, rs, cfg.conflict, &mut report, &mut errors);
                         }
                     }
                     (Some(ls), None) => {
@@ -774,6 +890,54 @@ mod tests {
         dir
     }
 
+    /// 覆盖本地 makes this computer's copy the cloud's, even where the local
+    /// file changed: the cloud's version is written over it.
+    #[test]
+    fn overwrite_local_replaces_this_computer_with_the_cloud() {
+        let server = TestDav::start();
+        let cfg = Config { protocol: "webdav".into(), webdav_url: format!("http://{}/dav", server.addr), ..Default::default() };
+        let cloud = test_dir("ol-cloud");
+        fs::create_dir_all(&cloud).unwrap();
+        fs::write(cloud.join("note.xml"), b"cloud version").unwrap();
+        run(&cloud, &cfg, Direction::Upload).unwrap();
+
+        // This computer has its own, newer text and one file the cloud lacks.
+        let mine = test_dir("ol-mine");
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(mine.join("note.xml"), b"local version").unwrap();
+        fs::write(mine.join("only-local.xml"), b"keep me").unwrap();
+        run(&mine, &cfg, Direction::OverwriteLocal).unwrap();
+        assert_eq!(fs::read(mine.join("note.xml")).unwrap(), b"cloud version");
+        // A file the cloud never had is left alone, not deleted.
+        assert_eq!(fs::read(mine.join("only-local.xml")).unwrap(), b"keep me");
+    }
+
+    /// 覆盖云端 pushes this library over whatever the cloud held: every file
+    /// goes up and the manifest becomes exactly this library's.
+    #[test]
+    fn overwrite_replaces_the_cloud_with_this_library() {
+        let server = TestDav::start();
+        let cfg = Config { protocol: "webdav".into(), webdav_url: format!("http://{}/dav", server.addr), ..Default::default() };
+        let other = test_dir("ow-other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("only-in-cloud.xml"), b"cloud").unwrap();
+        run(&other, &cfg, Direction::Upload).unwrap();
+
+        let mine = test_dir("ow-mine");
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(mine.join("note.xml"), b"mine").unwrap();
+        let report = run(&mine, &cfg, Direction::Overwrite).unwrap();
+        assert!(report.uploaded >= 1);
+        assert_eq!(server.files.lock().unwrap().get("note.xml").map(Vec::as_slice), Some(&b"mine"[..]));
+
+        // A third device downloads exactly this library, not the old cloud copy.
+        let third = test_dir("ow-third");
+        fs::create_dir_all(&third).unwrap();
+        run(&third, &cfg, Direction::Download).unwrap();
+        assert_eq!(fs::read(third.join("note.xml")).unwrap(), b"mine");
+        assert!(!third.join("only-in-cloud.xml").exists());
+    }
+
     #[test]
     fn webdav_upload_download_and_conflicts() {
         let server = TestDav::start();
@@ -823,5 +987,44 @@ mod tests {
 
         let _ = fs::remove_dir_all(&a);
         let _ = fs::remove_dir_all(&b);
+    }
+
+    /// A file changed on both sides resolves per the configured policy. The
+    /// same library is synced twice: between the runs, another device uploads
+    /// its version (the cloud changes) and this library's file is edited.
+    #[test]
+    fn conflict_policies_pick_the_right_side() {
+        for (policy, expect) in [
+            (ConflictPolicy::Local, b"local".to_vec()),
+            (ConflictPolicy::Remote, b"remote".to_vec()),
+            (ConflictPolicy::KeepBoth, b"local".to_vec()),
+            // The cloud's signature is newer than the local file's.
+            (ConflictPolicy::Newer, b"remote".to_vec()),
+        ] {
+            let server = TestDav::start();
+            let cfg = Config { protocol: "webdav".into(), webdav_url: format!("http://{}/dav", server.addr), conflict: policy, ..Default::default() };
+            let a = test_dir("pa");
+            fs::write(a.join("note.xml"), b"base").unwrap();
+            run(&a, &cfg, Direction::Upload).unwrap();
+            // The cloud moves on (another device uploads), and so does this
+            // library: a different body and a new manifest signature.
+            {
+                let mut files = server.files.lock().unwrap();
+                files.insert("note.xml".into(), b"remote".to_vec());
+                let mut m = Manifest { version: 1, updated: now(), files: BTreeMap::new() };
+                // Far in the future: the cloud version is clearly the newer one.
+                m.files.insert("note.xml".into(), Sig { size: 6, modified: u64::MAX / 4, hash: 0xdead });
+                files.insert(MANIFEST_KEY.into(), serde_json::to_vec(&m).unwrap());
+            }
+            fs::write(a.join("note.xml"), b"local").unwrap();
+            let r = run(&a, &cfg, Direction::Both).unwrap();
+            let cloud = server.files.lock().unwrap().get("note.xml").cloned().unwrap_or_default();
+            assert_eq!(cloud, expect, "policy {policy:?}");
+            if policy == ConflictPolicy::KeepBoth {
+                assert!(r.conflicts >= 1);
+                assert!(fs::read_dir(&a).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("cloud conflict")));
+            }
+            let _ = fs::remove_dir_all(&a);
+        }
     }
 }

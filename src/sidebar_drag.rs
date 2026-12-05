@@ -866,6 +866,36 @@ impl Workspace {
         else { self.folder_drag.active = None; }
     }
 
+    /// A rightward finger pan that starts at the very left edge opens the
+    /// phone drawer. GPUI turns a one-finger pan into scroll events whose
+    /// position is where the pan began, so an ordinary page scroll is left
+    /// alone and a pan that starts away from the edge never matches.
+    pub(crate) fn track_sidebar_swipe(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        const EDGE: f32 = 88.;
+        const OPEN_AT: f32 = 48.;
+        if !self.narrow || self.sidebar_open {
+            self.sidebar_swipe = 0.;
+            return;
+        }
+        if ev.source != ScrollSource::Touch || ev.position.x > px(EDGE) {
+            return;
+        }
+        let ScrollDelta::Pixels(delta) = ev.delta else { return };
+        match ev.touch_phase {
+            TouchPhase::Started => self.sidebar_swipe = f32::from(delta.x),
+            TouchPhase::Moved => self.sidebar_swipe += f32::from(delta.x),
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                self.sidebar_swipe = 0.;
+                return;
+            }
+        }
+        if self.sidebar_swipe >= OPEN_AT {
+            self.sidebar_swipe = 0.;
+            self.sidebar_open = true;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn finish_sidebar_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let click = self.folder_drag.active.as_ref().filter(|d| !d.started).map(|d| d.id.clone());
         if let Some(id) = click { self.folder_drag.active = None; self.sidebar_click(&id, window, cx); }

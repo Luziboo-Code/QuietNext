@@ -190,7 +190,7 @@ struct Hits {
     /// Indices into the entries: title hits, then body hits, each in list order.
     rows: Vec<usize>,
     /// Each row's height in the 界面字体 it was measured in on first render.
-    heights: Option<(&'static str, Vec<f32>)>,
+    heights: Option<(&'static str, u32, Vec<f32>)>,
 }
 
 impl SearchCache {
@@ -440,10 +440,10 @@ impl Workspace {
 
     /// Each hit row's height for `q` (not empty): the summary's line count
     /// decides it, so only rows near the view need building.
-    fn search_heights(&self, q: &str, window: &Window) -> Vec<f32> {
+    fn search_heights(&self, q: &str, info_w: f32, window: &Window) -> Vec<f32> {
         let mut cache = self.search_cache.borrow_mut();
         let cache = &mut *cache;
-        if let Some((font, h)) = &cache.rows(&self.entries, q).heights && *font == theme::ui_family() {
+        if let Some((font, w, h)) = &cache.rows(&self.entries, q).heights && *font == theme::ui_family() && *w == info_w as u32 {
             return h.clone();
         }
         let SearchCache { docs, hits, ascii, .. } = cache;
@@ -455,21 +455,21 @@ impl Workspace {
             heights.push(match snippet_text(&d.body, d.body_l(), q) {
                 None => ROW_H,
                 // Clearly wider than a line: two lines, cut by `summary_text` if longer.
-                Some(text) if min_width(ascii, &text, &style, window) > INFO_W + 12. => ROW_H + 40.,
+                Some(text) if min_width(ascii, &text, &style, window) > info_w + 12. => ROW_H + 40.,
                 // Else shaped as `summary_text` and the row will.
-                Some(text) if summary_lines(&text, &style, &[], INFO_W, window) > 2 => ROW_H + 40.,
+                Some(text) if summary_lines(&text, &style, &[], info_w, window) > 2 => ROW_H + 40.,
                 Some(text) => {
                     let hits = find_all(&text, q);
-                    ROW_H + 20. * summary_lines(&text, &style, &hits, INFO_W, window) as f32
+                    ROW_H + 20. * summary_lines(&text, &style, &hits, info_w, window) as f32
                 }
             });
         }
-        hits.heights = Some((theme::ui_family(), heights.clone()));
+        hits.heights = Some((theme::ui_family(), info_w as u32, heights.clone()));
         heights
     }
 
     /// Result `ix`, the entry at `i`.
-    fn search_row(&self, i: usize, ix: usize, q: &str, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn search_row(&self, i: usize, ix: usize, q: &str, info_w: f32, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let e = &self.entries[i];
         let summary = match self.search_cache.borrow().docs.get(i) {
             Some(d) if d.holds(e) => snippet_folded(&d.body, d.body_l(), q),
@@ -497,7 +497,7 @@ impl Workspace {
             }))
             .on_click(cx.listener(move |w, _, window, cx| w.pick_search(row, window, cx)))
             .child(entry_icon(e))
-            .child(result_info(e, q, summary, INFO_W, window))
+            .child(result_info(e, q, summary, info_w, window))
     }
 
     pub(crate) fn render_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -509,6 +509,11 @@ impl Workspace {
         let results = self.search_rows(&q);
         let vh = f32::from(window.viewport_size().height);
         let dialog_h = 630f32.min(vh - 120.).max(200.);
+        // A phone is narrower than the 540pt desktop dialog: fit it inside the
+        // window, and measure result summaries against the narrower text column.
+        let vw = f32::from(window.viewport_size().width);
+        let modal_w = if self.narrow { (vw - 24.).clamp(280., 540.) } else { 540. };
+        let info_w = if self.narrow { (modal_w - 12. - 20. - 34.).max(140.) } else { INFO_W };
 
         let input = div()
             .flex_none()
@@ -580,14 +585,14 @@ impl Workspace {
         }
         if q.is_empty() {
             for (ix, &i) in results.iter().enumerate() {
-                list = list.child(self.search_row(i, ix, &q, window, cx));
+                list = list.child(self.search_row(i, ix, &q, info_w, window, cx));
             }
         } else {
             // Hits can number thousands: rows away from the view and the
             // selection (which a keyboard move scrolls to this frame) are
             // spacers of the row's height, so the scrollbar and scroll
             // positions stay the same.
-            let heights = self.search_heights(&q, window);
+            let heights = self.search_heights(&q, info_w, window);
             let view = dialog_h - 46. - 1. - 36.;
             let top = -f32::from(self.search_scroll.offset().y);
             let (mut y, mut sel) = (4., None);
@@ -599,7 +604,7 @@ impl Workspace {
             for (ix, (&i, &h)) in results.iter().zip(&heights).enumerate() {
                 let near = |(a, b): (f32, f32)| y + h > a && y < b;
                 list = if near((top - 100., top + view + 100.)) || sel.is_some_and(near) {
-                    list.child(self.search_row(i, ix, &q, window, cx).into_any_element())
+                    list.child(self.search_row(i, ix, &q, info_w, window, cx).into_any_element())
                 } else {
                     list.child(div().flex_none().h(px(h)).into_any_element())
                 };
@@ -629,7 +634,7 @@ impl Workspace {
         let modal = div()
             .id("search-dialog")
             .occlude()
-            .w(px(540.))
+            .w(px(modal_w))
             .h(px(dialog_h))
             .flex()
             .flex_col()
@@ -707,7 +712,7 @@ mod tests {
         let mut entries = vec![entry("a", "One", "alpha"), entry("b", "Two", "beta")];
         let mut cache = SearchCache::default();
         assert_eq!(cache.rows(&entries, "beta").rows, [1]);
-        cache.rows(&entries, "beta").heights = Some(("", vec![58.]));
+        cache.rows(&entries, "beta").heights = Some(("", 474, vec![58.]));
         let generation = cache.generation;
         // The same text in new allocations (a fresh `Store::list`) keeps the hits.
         let fresh: Vec<Entry> = entries.iter().map(|e| entry(&e.id, &e.title, e.body.as_ref())).collect();

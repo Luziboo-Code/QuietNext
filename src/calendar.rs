@@ -378,13 +378,23 @@ impl Workspace {
             .child(div().ml(px(2.)).child(next))
             .child(div().ml(px(6.)).child(today))
             .child(div().flex_1())
-            .child(modes);
+            // A phone's header has no room for 月 / 周 / 日: the switch moves
+            // into the bottom panel's header (see `calendar_detail`).
+            .when(!self.narrow, |d| d.child(modes));
         let header = crate::trash::page_header_with(self, header_inner, 26., cx);
 
-        let body = div().flex().flex_1().min_h_0()
-            .child(self.calendar_sidebar(cx))
-            .child(self.calendar_main(cx))
-            .child(self.calendar_detail(window, cx));
+        let main = self.calendar_main(cx);
+        let detail = self.calendar_detail(window, cx);
+        let body = if self.narrow {
+            // Phone: the month grid on top, the day's events / new-event form
+            // in a panel below. The mini calendar and filters are desktop-only.
+            div().flex().flex_1().min_h_0().flex_col().child(main).child(detail)
+        } else {
+            div().flex().flex_1().min_h_0()
+                .child(self.calendar_sidebar(cx))
+                .child(main)
+                .child(detail)
+        };
 
         div().flex_1().min_w_0().h_full().flex().flex_col().bg(Theme::bg_body())
             .font_family(theme::ui_family()).text_color(Theme::text())
@@ -548,9 +558,16 @@ impl Workspace {
         for (zh, _) in WEEK {
             head = head.child(div().flex_1().min_w_0().flex().items_center().justify_center().text_size(px(11.)).text_color(Theme::text_placeholder()).child(crate::settings::text(zh)));
         }
-        let mut weeks = div().flex_1().min_h_0().flex().flex_col();
+        // On a phone the month should hug its six rows so the activity panel
+        // sits directly below it instead of being pushed down by empty space.
+        let weeks = if self.narrow {
+            div().id("cal-month-weeks").flex_none().flex().flex_col()
+        } else {
+            div().id("cal-month-weeks").flex_1().min_h_0().flex().flex_col()
+        };
+        let mut weeks = weeks;
         for row in 0..6 {
-            let mut line = div().flex().flex_1().min_h_0();
+            let mut line = if self.narrow { div().flex().flex_none().h(px(48.)) } else { div().flex().flex_1().min_h_0() };
             for col in 0..7 {
                 let day = start + row * 7 + col;
                 let (y, m, d) = crate::time::civil_from_days(day);
@@ -559,7 +576,12 @@ impl Workspace {
             }
             weeks = weeks.child(line);
         }
-        div().relative().flex_1().min_w_0().h_full().flex().flex_col().child(head).child(weeks).into_any_element()
+        let root = if self.narrow {
+            div().relative().flex_none().w_full().min_w_0().flex().flex_col()
+        } else {
+            div().relative().flex_1().min_w_0().flex().flex_col().h_full()
+        };
+        root.child(head).child(weeks).into_any_element()
     }
 
     fn calendar_month_cell(&self, day: i64, d: u32, inside: bool, is_today: bool, selected: bool, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -568,26 +590,40 @@ impl Workspace {
         let weekday = crate::settings::text(WEEK[weekday_sun(day) as usize].0);
         let lunar = lunar_text(day);
         let holiday = holiday_of(day);
-        let mut cell = div().id(("cal-cell", day as usize)).relative().flex_1().min_w_0().min_h_0().p(px(5.))
+        // A phone's cell is about 50pt wide: the day number is the primary
+        // information, so keep it large and let the lunar line be smaller.
+        let pad = if self.narrow { 3. } else { 5. };
+        let badge = if self.narrow { 24. } else { 22. };
+        let badge_font = if self.narrow { 15. } else { 12. };
+        let head_gap = if self.narrow { 2. } else { 4. };
+        let weekday_font = if self.narrow { 10. } else { 11. };
+        let lunar_font = if self.narrow { 9. } else { 10. };
+        let mut cell = div().id(("cal-cell", day as usize)).relative().flex_1().min_w_0().min_h_0().p(px(pad))
             .flex().flex_col().gap(px(2.)).overflow_hidden().group("cal-cell")
             .border_r_1().border_b_1().border_color(Theme::line_divider())
             .when(!inside, |x| x.bg(theme::ca(craft::N1000, 0.022)))
             .cursor_pointer()
-            .child(div().flex().items_center().justify_between().h(px(22.))
-                .child(div().flex().items_center().gap(px(4.)).min_w_0().overflow_hidden()
-                    .child(div().size(px(22.)).flex_none().flex().items_center().justify_center().rounded_full().text_size(px(12.))
+            .child(div().flex().items_center().justify_between().h(px(if self.narrow { 24. } else { 22. }))
+                .child(div().flex().items_center().gap(px(head_gap)).min_w_0().overflow_hidden()
+                    .child(div().size(px(badge)).flex_none().flex().items_center().justify_center().rounded_full().text_size(px(badge_font))
                         .text_color(if is_today { gpui::white() } else if selected { Theme::primary() } else if inside { Theme::text() } else { Theme::text_placeholder() })
                         .when(is_today, |x| x.bg(theme::c(0xeb5757)).font_weight(FontWeight::SEMIBOLD))
                         .when(!is_today && selected, |x| x.bg(Theme::fill_hover_strong()).font_weight(FontWeight::SEMIBOLD))
                         .child(d.to_string()))
-                    .child(div().flex_none().text_size(px(11.)).line_height(px(14.)).text_color(Theme::text_caption()).child(weekday)))
-                .child(div().id(("cal-cell-add", day as usize)).size(px(18.)).flex().items_center().justify_center().rounded(px(5.))
+                    .child(div().flex_none().text_size(px(weekday_font)).line_height(px(14.)).text_color(Theme::text_caption()).child(weekday)))
+                // The add button is a hover affordance: on a phone it is not
+                // shown (tapping the cell starts a new event) and must not keep
+                // its width, which squeezed the weekday label out of view.
+                .when(!self.narrow, |x| x.child(div().id(("cal-cell-add", day as usize)).size(px(18.)).flex().items_center().justify_center().rounded(px(5.))
                     .invisible().group_hover("cal-cell", |x| x.visible()).hover(|x| x.bg(Theme::fill_hover_strong()))
                     .child(icon("plus", 12., Theme::icon()))
-                    .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.open_new_event(day, window, cx); }))))
-            .child(div().flex().items_center().gap(px(4.)).h(px(14.)).min_w_0().overflow_hidden().text_size(px(10.)).line_height(px(14.))
-                .child(div().flex_none().text_color(Theme::text_placeholder()).child(lunar)))
-            .children(holiday.map(|h| div().h(px(14.)).flex_none().text_size(px(10.)).line_height(px(14.)).text_color(Theme::danger()).child(h)));
+                    .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.open_new_event(day, window, cx); })))))
+            // A phone cell fits one info line: a holiday if there is one, else
+            // the lunar date (the desktop shows both, one under the other).
+            .child(div().flex().items_center().gap(px(4.)).h(px(14.)).min_w_0().overflow_hidden().text_size(px(lunar_font)).line_height(px(14.))
+                .child(div().flex_none().text_color(if self.narrow && holiday.is_some() { Theme::danger() } else { Theme::text_placeholder() })
+                    .child(if self.narrow { holiday.unwrap_or(&lunar).to_string() } else { lunar })))
+            .children(holiday.filter(|_| !self.narrow).map(|h| div().h(px(14.)).flex_none().text_size(px(10.)).line_height(px(14.)).text_color(Theme::danger()).child(h)));
         for e in events.iter().take(shown) {
             let id = e.id.clone();
             let title = e.title.clone();
@@ -670,8 +706,9 @@ impl Workspace {
             }
             grid = grid.child(col);
         }
-        div().flex_1().min_w_0().h_full().flex().flex_col()
-            .child(head).child(all_day)
+        let root = div().flex_1().min_w_0().flex().flex_col();
+        let root = if self.narrow { root.min_h_0() } else { root.h_full() };
+        root.child(head).child(all_day)
             .child(div().id("cal-week-scroll").flex_1().min_h_0().overflow_y_scroll().child(grid)).into_any_element()
     }
 
@@ -680,14 +717,39 @@ impl Workspace {
     fn calendar_detail(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let header = div().flex_none().h(px(48.)).px(px(14.)).flex().items_center().justify_between()
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(tr("活动", "Activity")))
-            .child(div().id("cal-close").size(px(24.)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer()
-                .hover(|s| s.bg(Theme::fill_hover()))
-                .child(icon("x", 14., Theme::icon()))
-                .on_click(cx.listener(|w, _, _, cx| { w.calendar.draft = None; cx.notify(); })));
+            // On a phone the switch and the close button live in the body below
+            // (the panel header there does not take taps on this platform).
+            .child(div().flex().items_center().gap(px(8.))
+                .when(!self.narrow, |d| d
+                    .child(self.calendar_mode_switch(cx))
+                    .child(div().id("cal-close").size(px(24.)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer()
+                        .hover(|s| s.bg(Theme::fill_hover()))
+                        .child(icon("x", 14., Theme::icon()))
+                        .on_click(cx.listener(|w, _, _, cx| { w.calendar.draft = None; cx.notify(); })))));
         let body = if let Some(d) = &self.calendar.draft { self.calendar_draft(d, window, cx) } else { self.calendar_day_detail(cx) };
-        div().flex_none().w(px(DETAIL_W)).h_full().border_l_1().border_color(Theme::line_divider())
-            .bg(theme::raised(Theme::bg_body())).flex().flex_col().overflow_hidden()
+        let card = div().flex_none().bg(theme::raised(Theme::bg_body())).flex().flex_col().overflow_hidden();
+        let card = if self.narrow {
+            // A definite height: a percentage here left the scroll body with an
+            // unresolved height, so taps below its first row missed the fields.
+            let h = (f32::from(window.viewport_size().height) * 0.36).clamp(200., 360.);
+            card.w_full().h(px(h)).border_t_1()
+        } else {
+            card.w(px(DETAIL_W)).h_full().border_l_1()
+        };
+        card.border_color(Theme::line_divider())
             .child(header).child(div().id("cal-detail-scroll").flex_1().min_h_0().overflow_y_scroll().child(body))
+    }
+
+    /// The phone panel's controls, in its scrollable body where taps land:
+    /// 月 / 周 / 日 and, while a draft is open, the close button.
+    fn calendar_detail_controls(&self, cx: &mut Context<Self>) -> Div {
+        div().w_full().flex().items_center().justify_end().gap(px(8.))
+            .child(self.calendar_mode_switch(cx))
+            .when(self.calendar.draft.is_some(), |d| d.child(
+                div().id("cal-close").size(px(24.)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer()
+                    .hover(|s| s.bg(Theme::fill_hover()))
+                    .child(icon("x", 14., Theme::icon()))
+                    .on_click(cx.listener(|w, _, _, cx| { w.calendar.draft = None; cx.notify(); }))))
     }
 
     fn calendar_day_detail(&self, cx: &mut Context<Self>) -> Div {
@@ -709,6 +771,7 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.open_event(&id, window, cx); })));
         }
         div().px(px(14.)).py(px(12.)).flex().flex_col().gap(px(10.))
+            .when(self.narrow, |d| d.child(self.calendar_detail_controls(cx)))
             .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(date_label(day)))
             .child(div().id("cal-new-event").w_full().h(px(30.)).px(px(10.)).flex().items_center().justify_center().rounded(px(8.)).cursor_pointer()
                 .bg(Theme::primary()).text_color(gpui::white()).text_size(px(12.))
@@ -737,6 +800,7 @@ impl Workspace {
         }
         let can_delete = d.id.is_some();
         div().px(px(14.)).py(px(12.)).flex().flex_col().gap(px(10.))
+            .when(self.narrow, |d| d.child(self.calendar_detail_controls(cx)))
             .child(field(d.title.clone()))
             .child(div().flex().items_center().justify_between()
                 .child(div().text_size(px(12.)).text_color(Theme::text_caption()).child(day_label))

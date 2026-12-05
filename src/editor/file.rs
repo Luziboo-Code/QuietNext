@@ -167,7 +167,7 @@ enum Thumb {
 
 pub(super) struct FileUi {
     thumbs: RefCell<HashMap<PathBuf, Thumb>>,
-    queue: RefCell<Vec<PathBuf>>,
+    queue: RefCell<Vec<(PathBuf, Kind)>>,
     sizes: RefCell<HashMap<PathBuf, Option<u64>>>,
     /// Box of every card / preview drawn this frame (window coordinates).
     pub(super) boxes: Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>,
@@ -212,7 +212,7 @@ impl FileUi {
         let t = match first_png(&thumb_dir(p)) {
             Some(png) => Thumb::Ready(png),
             None => {
-                self.queue.borrow_mut().push(p.to_path_buf());
+                self.queue.borrow_mut().push((p.to_path_buf(), k));
                 Thumb::Pending
             }
         };
@@ -252,7 +252,84 @@ fn first_png(dir: &Path) -> Option<PathBuf> {
     fdl_core::vfs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "png"))
 }
 
+/// Makes a PNG of `p`'s first page or frame. macOS uses Quick Look. On Windows
+/// a PDF goes through the browser's own PDF reader (the shell has no
+/// thumbnailer for one here), everything else through the shell's thumbnailer,
+/// so Word and PowerPoint cards match Explorer.
 fn make_thumb(p: &Path) -> Option<PathBuf> {
+    let dir = thumb_dir(p);
+    if let Some(png) = first_png(&dir) { return Some(png) }
+    fdl_core::vfs::create_dir_all(&dir).ok()?;
+    #[cfg(target_os = "macos")]
+    {
+        quicklook_thumb(p)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_thumb(p)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = p;
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_thumb(p: &Path) -> Option<PathBuf> {
+    use windows::core::HSTRING;
+    use windows::Win32::Graphics::Gdi::{BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, GetDC, GetDIBits, ReleaseDC};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY};
+    use windows::Win32::Foundation::SIZE;
+
+    let dir = thumb_dir(p);
+    if let Some(png) = first_png(&dir) { return Some(png) }
+    fdl_core::vfs::create_dir_all(&dir).ok()?;
+    eprintln!("devtools: windows_thumb start {:?}", p);
+
+    let (w, h, rgba) = unsafe {
+        // The shell's thumbnailer is COM: this runs on a background thread.
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        eprintln!("devtools: windows_thumb coinit {:?}", hr);
+        let item: IShellItemImageFactory = match SHCreateItemFromParsingName(&HSTRING::from(p.to_string_lossy().as_ref()), None) {
+            Ok(i) => i,
+            Err(e) => { eprintln!("devtools: windows_thumb item err {e:?}"); return None }
+        };
+        let bmp = match item.GetImage(SIZE { cx: 1200, cy: 1200 }, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK) {
+            Ok(b) => b,
+            Err(e) => { eprintln!("devtools: windows_thumb image err {e:?}"); return None }
+        };
+        let dc = GetDC(None);
+        let mut open = BITMAPINFO::default();
+        open.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        if GetDIBits(dc, bmp, 0, 0, None, &mut open, DIB_RGB_COLORS) == 0 { ReleaseDC(None, dc); return None }
+        let (w, h) = (open.bmiHeader.biWidth, open.bmiHeader.biHeight.abs());
+        let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        // A negative height asks for a top-down bitmap, the order an image has.
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB.0;
+        let rows = GetDIBits(dc, bmp, 0, h as u32, Some(px.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+        ReleaseDC(None, dc);
+        // BGRA → RGBA; a shell thumbnail's alpha byte is not meaningful, so
+        // the picture is drawn opaque.
+        for q in px.as_chunks_mut::<4>().0 { q.swap(0, 2); q[3] = 255; }
+        if hr.is_ok() { CoUninitialize(); }
+        if rows == 0 { return None }
+        (w as u32, h as u32, px)
+    };
+    if w == 0 || h == 0 { return None }
+    let dest = dir.join("thumb.png");
+    image::save_buffer(&dest, &rgba, w, h, image::ColorType::Rgba8).ok().map(|_| dest)
+}
+
+#[cfg(target_os = "macos")]
+fn quicklook_thumb(p: &Path) -> Option<PathBuf> {
     let dir = thumb_dir(p);
     let _ = fdl_core::vfs::create_dir_all(&dir);
     let _ = std::process::Command::new("qlmanage")
@@ -473,12 +550,16 @@ impl R<'_> {
                     Thumb::Ready(t) => {
                         let (tw, th) = ed.img.dims(t).unwrap_or((16., 9.));
                         let full = iw * th / tw.max(1.);
-                        let h = full.clamp(if video { 160. } else { 120. }, 600.);
-                        let pic = picture(t, iw.max(full)).object_fit(if video { ObjectFit::Contain } else { ObjectFit::Fill }).id(("file-thumb", id.0));
-                        let pic = if video { pic.size_full() } else { pic.absolute().top_0().left_0().w(px(iw)).h(px(full)) };
+                        // The picture keeps its own proportion inside a box of
+                        // that shape: a page seen whole, not cropped by a fixed
+                        // band. A very tall page stops at 560pt.
+                        let h = if video { full.clamp(160., 600.) } else { full.min(560.) };
+                        let w = if video { iw } else { iw * h / full.max(1.) };
+                        let pic = picture(t, iw.max(full)).object_fit(ObjectFit::Contain).id(("file-thumb", id.0));
+                        let pic = pic.size_full();
                         div()
                             .relative()
-                            .w(px(iw))
+                            .w(px(w))
                             .h(px(h))
                             .overflow_hidden()
                             .bg(if video { gpui::black() } else { Theme::bg_body() })
@@ -739,10 +820,29 @@ impl Editor {
 
     // ---- thumbnails
 
-    /// Makes queued Quick Look thumbnails off the main thread.
+    /// Makes queued thumbnails off the main thread (a PDF's page is rendered
+    /// through the browser reader, which needs this window's thread).
     pub(super) fn start_thumbs(&mut self, cx: &mut Context<Self>) {
-        let queued: Vec<PathBuf> = self.file.queue.borrow_mut().drain(..).collect();
-        for p in queued {
+        let queued: Vec<(PathBuf, Kind)> = self.file.queue.borrow_mut().drain(..).collect();
+        for (p, kind) in queued {
+            let needs_browser = cfg!(target_os = "windows") && kind == Kind::Pdf && crate::printing::FILE_PREVIEW;
+            if needs_browser {
+                let q = p.clone();
+                let dir = thumb_dir(&q);
+                let _ = fdl_core::vfs::create_dir_all(&dir);
+                let dest = dir.join("page.png");
+                let done = cx.spawn(async move |this, cx| {
+                    let ok = crate::printing::render_file_png(&q, 1200, &dest, cx).await.is_ok();
+                    let t = ok.then(|| dest.clone());
+                    let _ = this.update(cx, |e, cx| {
+                        e.file.thumbs.borrow_mut().insert(q.clone(), t.clone().map_or(Thumb::Failed, Thumb::Ready));
+                        e.img.generation += 1;
+                        cx.notify();
+                    });
+                });
+                done.detach();
+                continue;
+            }
             let q = p.clone();
             let task = cx.background_executor().spawn(async move { make_thumb(&q) });
             cx.spawn(async move |this, cx| {

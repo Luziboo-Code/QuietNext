@@ -1732,6 +1732,45 @@ impl Editor {
         .detach();
     }
 
+    /// 复制图片: puts the shown (cropped) image on the clipboard as PNG, and as
+    /// a picked image wherever the clipboard is simulated (scripted runs).
+    fn lb_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(lb) = &self.img.lightbox else { return };
+        let Some((path, crop, _, _)) = lb.ids.get(lb.ix).and_then(|id| self.lb_source(*id)) else { return };
+        // A cropped image is cut out; an uncropped one is copied as it is (PNG
+        // keeps transparency). Both are re-encoded as PNG for the clipboard.
+        let im = image::ImageReader::open(&path).and_then(|r| r.with_guessed_format()).ok().and_then(|r| r.decode().ok());
+        let png = match im {
+            Some(im) if crop == FULL => {
+                let mut buf = std::io::Cursor::new(Vec::new());
+                im.write_to(&mut buf, image::ImageFormat::Png).map(|_| buf.into_inner()).ok()
+            }
+            Some(im) => {
+                let (w, h) = (im.width() as f32, im.height() as f32);
+                let (x, y) = ((crop[0] * w).round() as u32, (crop[1] * h).round() as u32);
+                let (cw, ch) = (((crop[2] - crop[0]) * w).round().max(1.) as u32, ((crop[3] - crop[1]) * h).round().max(1.) as u32);
+                let mut buf = std::io::Cursor::new(Vec::new());
+                im.crop_imm(x, y, cw, ch).write_to(&mut buf, image::ImageFormat::Png).map(|_| buf.into_inner()).ok()
+            }
+            None => None,
+        };
+        let Some(png) = png else {
+            self.toast(crate::settings::tr("无法复制图片", "Could not copy the image"), cx);
+            return;
+        };
+        let img = Image::from_bytes(ImageFormat::Png, png);
+        let mut fake = crate::clipboard::FAKE_CLIPBOARD.lock().unwrap();
+        if let Some(f) = fake.as_mut() {
+            *f = crate::clipboard::FakeClipboard { images: vec![img], ..Default::default() };
+            drop(fake);
+            self.toast_kind(ToastKind::Success, crate::settings::tr("已复制图片", "Image copied"), cx);
+            return;
+        }
+        drop(fake);
+        cx.write_to_clipboard(ClipboardItem::new_image(&img));
+        self.toast_kind(ToastKind::Success, crate::settings::tr("已复制图片", "Image copied"), cx);
+    }
+
     /// Decodes the rotated pixels of the current image off the main thread.
     fn lb_ensure_rotated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(lb) = &mut self.img.lightbox else { return };
@@ -1958,6 +1997,7 @@ impl Editor {
             })
             .child(sep())
             .child(tool("lb-rotate", "rotate-ccw-square", crate::settings::text("旋转"), true, |e, _, cx| e.lb_rotate(cx)))
+            .child(tool("lb-copy", "image-copy", crate::settings::text("复制图片"), true, |e, _, cx| e.lb_copy(cx)))
             .child(tool("lb-download", "download", crate::settings::text("下载"), true, |e, _, cx| e.lb_download(cx)));
         let pill = div().absolute().bottom(px(20.)).left_0().w(px(vw)).flex().justify_center().opacity(chrome).child(pill);
 

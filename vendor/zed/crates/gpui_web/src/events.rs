@@ -12,6 +12,22 @@ use wasm_bindgen::prelude::*;
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
 
+/// Ask the embedding page to open or close the platform's soft keyboard.
+///
+/// A browser with a coarse pointer handles this itself (see
+/// [`WebWindowInner::show_virtual_keyboard`]); a mouse-driven host — an
+/// Android emulator, a tablet with a trackpad — reports a fine pointer, so the
+/// APK's page exposes `quietShowKeyboard` / `quietHideKeyboard` to forward it
+/// to the native WebView.
+pub(crate) fn notify_host_keyboard(name: &str) {
+    let Some(window) = web_sys::window() else { return };
+    if let Ok(function) = js_sys::Reflect::get(&window, &JsValue::from_str(name))
+        && let Some(function) = function.dyn_into::<js_sys::Function>().ok()
+    {
+        let _ = function.call0(&JsValue::NULL);
+    }
+}
+
 pub struct WebEventListeners {
     _handles: Vec<EventListenerHandle>,
 }
@@ -308,6 +324,14 @@ impl WebWindowInner {
         })
     }
 
+    /// Whether GPUI currently has a text input focused (its handler accepts
+    /// typing). Checked after a tap's synthesized mouse events, so a tap that
+    /// focused a field is seen here even when the field's own MouseDown called
+    /// `prevent_default`, and a tap that ended editing is not.
+    fn focused_text_input(&self) -> bool {
+        self.with_input_handler(|handler| handler.query_accepts_text_input()).unwrap_or(false)
+    }
+
     fn pointer_targets_text_input(&self, position: Point<Pixels>) -> bool {
         self.with_input_handler(|handler| {
             handler.query_accepts_text_input()
@@ -358,11 +382,12 @@ impl WebWindowInner {
                 // A consumed tap may navigate to an editor under this same
                 // coordinate. Do not reinterpret that navigation as editing.
                 // Controls that intend typing can explicitly request a keyboard.
-                if completes_tap
-                    && viewport_stable
-                    && dispatch_result.is_some_and(|result| !result.default_prevented)
-                    && this.pointer_targets_text_input(position)
-                {
+                // A text field's own MouseDown routinely calls prevent_default
+                // (it takes the caret), which must not count as the tap being
+                // consumed: the check below already proves the tap landed on
+                // an input that accepts text.
+                let _ = &dispatch_result;
+                if completes_tap && viewport_stable && this.focused_text_input() {
                     this.show_virtual_keyboard();
                 }
                 this.schedule_ime_mirror_sync();
@@ -387,6 +412,12 @@ impl WebWindowInner {
                 modifiers,
                 click_count,
             }));
+
+            // A mouse click (an emulator's pointer) on a text field must summon
+            // the soft keyboard too; touch taps do this in the branch above.
+            if this.focused_text_input() {
+                this.show_virtual_keyboard();
+            }
 
             this.schedule_ime_mirror_sync();
         })
@@ -496,6 +527,11 @@ impl WebWindowInner {
     /// Chromium-only.
     pub(crate) fn show_virtual_keyboard(self: &Rc<Self>) {
         if !self.touch_input {
+            // Mouse-driven host: tell the page, which forwards to the native
+            // WebView's InputMethodManager, then refocus the mirror so the
+            // focused field keeps the keyboard.
+            notify_host_keyboard("quietShowKeyboard");
+            self.focus_ime_mirror();
             return;
         }
         let was_enabled = self.ime_mirror.virtual_keyboard_enabled();
@@ -513,6 +549,9 @@ impl WebWindowInner {
             // so a coalesced cycle loses nothing.
             self.focus_ime_mirror();
         }
+        // A coarse-pointer device (a phone, a touch tablet) lets the browser
+        // show the keyboard itself; forcing it through the native host as well
+        // made some WebViews open it twice at once and wedge the IME.
     }
 
     /// Restarts DOM input without synchronously re-entering GPUI activation.

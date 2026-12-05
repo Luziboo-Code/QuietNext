@@ -1,0 +1,712 @@
+//! AI 助手: a chat panel over the note. It reuses the OpenAI-compatible endpoint
+//! and key configured for 复习 › AI 生成, can quote the open document, and can
+//! load a skill (a `SKILL.md` folder) as extra instructions. Answers can be
+//! copied or inserted at the caret.
+
+use crate::app::Workspace;
+use crate::settings::tr;
+use crate::theme::{self, Theme};
+use crate::ui::{self, icon, TipExt};
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+use std::path::PathBuf;
+
+/// The panel's width, a little wider than 批注 for chat bubbles.
+const AI_W: f32 = 320.;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Clone)]
+pub struct Msg {
+    pub role: Role,
+    pub text: String,
+}
+
+/// A skill: a folder under `~/.agents/skills` or `.quiet/skills` with a
+/// `SKILL.md`, whose instructions are added to the system prompt.
+#[derive(Clone)]
+pub struct Skill {
+    pub name: String,
+    pub desc: String,
+    pub body: String,
+}
+
+/// The small inline menu above the composer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sheet {
+    Attach,
+    Skills,
+}
+
+/// Marker in the "no answer" error from [`complete`], so the retry can tell it
+/// from a real failure without matching translated text.
+pub const REASONING_ONLY: &str = "[reasoning-only]";
+
+/// Whether `error` (from [`complete`]) means the model wrote only its thinking.
+fn is_reasoning_only(error: &str) -> bool { error.starts_with(REASONING_ONLY) }
+/// Whether a [`Reply`] stopped at the token limit with more still to come.
+fn is_truncated(reply: &Reply) -> bool { reply.finish.as_deref() == Some("length") }
+
+/// One OpenAI-compatible chat completion. Returns the answer only: a reply may
+/// carry the model's thinking in `reasoning_content` plus the answer in
+/// `content`, and only the answer belongs in a note.
+///
+/// A reply cut off at the token budget is continued rather than returned half
+/// written: the model is asked to carry on from what it had written.
+#[cfg(not(target_family = "wasm"))]
+pub fn complete(base: &str, key: &str, model: &str, messages: &[(String, String)], temperature: f32, max_tokens: i64) -> Result<String, String> {
+    let mut messages: Vec<(String, String)> = messages.to_vec();
+    let mut out = String::new();
+    // Three continuations cover a long answer; past that it is a runaway loop.
+    for _ in 0..4 {
+        let reply = chat(base, key, model, &messages, temperature, max_tokens)?;
+        if let Some(error) = reply.error { return Err(error) }
+        let cut_off = is_truncated(&reply);
+        let text = reply.text.unwrap_or_default();
+        if text.trim().is_empty() && out.is_empty() {
+            // The model spent the budget on thinking and never wrote the answer.
+            return Err(format!("{REASONING_ONLY}{}", tr("AI 只返回了思考过程，没有给出结果。请重试，或在 设置 › AI 配置 中换用非推理模型（如 deepseek-chat）。", "The model only returned its reasoning, with no answer. Retry, or use a non-reasoning model (such as deepseek-chat) in Settings › AI configuration.")));
+        }
+        out.push_str(&text);
+        if !cut_off { return Ok(out) }
+        // Ask for the rest, with the answer so far as the assistant's turn.
+        messages.push(("assistant".to_string(), out.clone()));
+        messages.push(("user".to_string(), tr("接着上面的内容继续写完，不要重复已经写过的部分，也不要重新开头。", "Continue exactly where the previous reply stopped. Do not repeat what was already written and do not start over.").to_string()));
+    }
+    Ok(out)
+}
+
+/// One chat completion's reply and the model's thinking, when it sent any.
+pub struct Reply {
+    /// The answer (`content`), or None when the provider sent none.
+    pub text: Option<String>,
+    /// The model's reasoning (`reasoning_content` / `reasoning`), if any.
+    /// Shown nowhere: it is thinking, not the result.
+    #[allow(dead_code)]
+    pub reasoning: Option<String>,
+    /// The provider's `finish_reason` ("stop", "length", …). "length" means
+    /// the answer was cut off at the token budget.
+    pub finish: Option<String>,
+    /// The provider's own error (a 401 body and the like), if any.
+    pub error: Option<String>,
+}
+
+/// Like [`complete`], but keeps an empty answer separate from an error, so
+/// 测试连接 can tell a bad key from a model that answered nothing.
+#[cfg(not(target_family = "wasm"))]
+pub fn chat(base: &str, key: &str, model: &str, messages: &[(String, String)], temperature: f32, max_tokens: i64) -> Result<Reply, String> {
+    use std::io::Write;
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() { return Err("接口地址为空".into()) }
+    let url = if base.ends_with("/chat/completions") { base.to_string() } else { format!("{base}/chat/completions") };
+    let messages: Vec<serde_json::Value> = messages.iter()
+        .map(|(role, content)| serde_json::json!({ "role": role, "content": content }))
+        .collect();
+    let body = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens
+    }).to_string();
+    let header = fdl_core::vfs::temp_dir().join(format!("quiet-next-ai-{}.hdr", uuid::Uuid::new_v4()));
+    fdl_core::vfs::write(&header, format!("Authorization: Bearer {key}\n")).map_err(|e| format!("写入请求头失败：{e}"))?;
+    let header_arg = format!("@{}", header.display());
+    let mut cmd = std::process::Command::new("curl");
+    cmd.arg("-sS").arg("--max-time").arg("120").arg("-X").arg("POST").arg(&url)
+        .arg("-H").arg("Content-Type: application/json")
+        .arg("-H").arg(&header_arg)
+        .arg("--data-binary").arg("@-")
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    #[cfg(target_os = "windows")]
+    { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => { let _ = fdl_core::vfs::remove_file(&header); return Err(format!("无法启动 curl：{e}")) }
+    };
+    if let Some(mut stdin) = child.stdin.take() && let Err(e) = stdin.write_all(body.as_bytes()) {
+        let _ = fdl_core::vfs::remove_file(&header);
+        return Err(format!("发送请求失败：{e}"));
+    }
+    let output = child.wait_with_output().map_err(|e| format!("请求失败：{e}"))?;
+    let _ = fdl_core::vfs::remove_file(&header);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() { "AI 请求失败".into() } else { stderr });
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("AI 返回的不是 JSON：{e}\n{}", String::from_utf8_lossy(&output.stdout).chars().take(300).collect::<String>()))?;
+    if let Some(message) = value.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()) {
+        return Ok(Reply { text: None, reasoning: None, finish: None, error: Some(message.to_string()) });
+    }
+    let choice = value.get("choices").and_then(|c| c.get(0));
+    let message = choice.and_then(|c| c.get("message"));
+    let finish = choice.and_then(|c| c.get("finish_reason")).and_then(|f| f.as_str()).map(str::to_string);
+    let field = |name: &str| message.and_then(|m| m.get(name)).map(content_text).unwrap_or_default();
+    // The answer is `content`; `reasoning_content` / `reasoning` is the model's
+    // thinking and never shown as the answer.
+    let answer = field("content");
+    let text = (!answer.trim().is_empty()).then_some(answer);
+    let thinking = [field("reasoning_content"), field("reasoning")].into_iter().find(|s| !s.trim().is_empty());
+    Ok(Reply { text, reasoning: thinking, finish, error: None })
+}
+
+#[cfg(target_family = "wasm")]
+pub fn chat(_base: &str, _key: &str, _model: &str, _messages: &[(String, String)], _temperature: f32, _max_tokens: i64) -> Result<Reply, String> {
+    Err("网页版暂不支持 AI 助手".into())
+}
+
+/// [`complete`] for the web/APK build: there is no native curl, so `chat`
+/// reports the platform gap and the panel shows it as the error line.
+#[cfg(target_family = "wasm")]
+pub fn complete(base: &str, key: &str, model: &str, messages: &[(String, String)], temperature: f32, max_tokens: i64) -> Result<String, String> {
+    chat(base, key, model, messages, temperature, max_tokens).map(|m| m.text.unwrap_or_default())
+}
+
+/// A message's text, which some providers send as parts.
+fn content_text(value: &serde_json::Value) -> String {
+    if let Some(s) = value.as_str() { return s.trim().to_string() }
+    if let Some(parts) = value.as_array() {
+        return parts.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("\n").trim().to_string();
+    }
+    String::new()
+}
+
+fn front_field(text: &str, key: &str) -> Option<String> {
+    let rest = text.strip_prefix("---")?;
+    let end = rest.find("\n---")?;
+    for line in rest[..end].lines() {
+        let Some(v) = line.trim().strip_prefix(key).and_then(|l| l.strip_prefix(':')) else { continue };
+        let v = v.trim().trim_matches(['"', '\'']).trim();
+        if !v.is_empty() { return Some(v.to_string()) }
+    }
+    None
+}
+
+/// The skill at `file` (a `SKILL.md`, else its folder's name is the skill).
+fn skill_at(file: &std::path::Path) -> Option<Skill> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let fallback = file.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let name = front_field(&text, "name").unwrap_or(fallback);
+    if name.is_empty() { return None }
+    let desc = front_field(&text, "description").unwrap_or_default();
+    Some(Skill { name, desc, body: text.chars().take(8000).collect() })
+}
+
+/// Every skill in `.quiet/skills` and `~/.agents/skills`.
+pub fn load_skills() -> Vec<Skill> {
+    if cfg!(target_family = "wasm") { return vec![] }
+    let mut roots: Vec<PathBuf> = vec![crate::store::Store::internal_dir().join("skills")];
+    if let Some(home) = dirs::home_dir() { roots.push(home.join(".agents").join("skills")); }
+    let mut out: Vec<Skill> = vec![];
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file = if path.is_dir() { path.join("SKILL.md") } else { path };
+            if !file.is_file() { continue }
+            let Some(skill) = skill_at(&file) else { continue };
+            if out.iter().any(|s| s.name == skill.name) { continue }
+            out.push(skill);
+        }
+    }
+    out.sort_by_key(|s| s.name.to_lowercase());
+    out.truncate(60);
+    out
+}
+
+/// A run of text as wrapped lines. `fill` gives each line the column's width
+/// (for the assistant's full-width replies, so a long paragraph wraps instead
+/// of being clipped); the user's bubble is sized to its text, so its lines must
+/// not ask for the parent's width (inside a shrink-to-fit parent that resolves
+/// to zero and breaks one glyph per line).
+fn text_block(text: &str, color: Hsla, fill: bool) -> Div {
+    let mut d = div().flex().flex_col().gap(px(1.));
+    for line in text.split('\n') {
+        let line = div().min_w_0().text_size(px(12.5)).line_height(px(19.)).text_color(color).child(SharedString::from(line.to_string()));
+        d = d.child(if fill { line.w_full() } else { line });
+    }
+    d
+}
+
+impl Workspace {
+    /// The header's AI button: open the panel on the right, or close it.
+    pub(crate) fn toggle_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_open = !self.ai_open;
+        if self.ai_open {
+            self.comments_open = false;
+            self.ai_menu = None;
+            if self.ai_skills.is_none() { self.ai_skills = Some(load_skills()); }
+            let focus = self.ai_input.focus_handle(cx);
+            window.focus(&focus, cx);
+        } else {
+            self.ai_menu = None;
+            // The panel's field is gone: the keys go back to the document.
+            if let Some(focus) = self.editor.as_ref().map(|e| e.read(cx).focus.clone()) {
+                window.focus(&focus, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn ai_new_chat(&mut self, cx: &mut Context<Self>) {
+        self.ai_messages.clear();
+        self.ai_error = None;
+        self.ai_menu = None;
+        cx.notify();
+    }
+
+    pub(crate) fn ai_copy(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(m) = self.ai_messages.get(index) else { return };
+        cx.write_to_clipboard(ClipboardItem::new_string(m.text.clone()));
+        self.show_toast(tr("已复制", "Copied"), cx);
+    }
+
+    /// The answer at the caret, parsed as Markdown so headings, lists and
+    /// quotes come in as themselves.
+    pub(crate) fn ai_insert(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.ai_messages.get(index).map(|m| m.text.clone()) else { return };
+        let Some(editor) = self.editor.clone() else {
+            self.show_toast(tr("请先打开一篇文档", "Open a document first"), cx);
+            return;
+        };
+        editor.update(cx, |e, cx| {
+            e.core.clear_block_sel();
+            let blocks = crate::paste::markdown_to_blocks(&text, crate::paste::Off::default());
+            if blocks.is_empty() { e.core.paste_text(&text) } else { e.core.paste_blocks(blocks) }
+            e.changed(window, cx);
+        });
+        self.show_toast(tr("已插入到光标处", "Inserted at the caret"), cx);
+    }
+
+    /// 替换整篇文档: the answer replaces the note's body (the title stays), as
+    /// one undo step. Markdown is parsed so headings, lists and quotes keep
+    /// their shapes.
+    pub(crate) fn ai_replace_doc(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.ai_messages.get(index).map(|m| m.text.clone()) else { return };
+        let Some(editor) = self.editor.clone() else {
+            self.show_toast(tr("请先打开一篇文档", "Open a document first"), cx);
+            return;
+        };
+        editor.update(cx, |e, cx| {
+            e.replace_body_with_markdown(&text, window, cx);
+        });
+        self.show_toast(tr("已替换整篇文档", "Document replaced"), cx);
+    }
+
+    pub(crate) fn ai_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_busy { return }
+        let text = self.ai_input.read(cx).text.trim().to_string();
+        if text.is_empty() { return }
+        let p = crate::settings::prefs();
+        let base = p.ai_base_url.trim().to_string();
+        let model = p.ai_model.trim().to_string();
+        let key = crate::review::ai_key().trim().to_string();
+        if base.is_empty() || model.is_empty() || key.is_empty() {
+            self.ai_error = Some(tr("请先在 设置 › AI 配置 中填写接口、模型和 API 密钥", "Set the endpoint, model and API key in Settings › AI configuration first").into());
+            self.open_settings(crate::settings::Page::Ai, cx);
+            return;
+        }
+        self.ai_input.update(cx, |f, cx| f.set_text("", cx));
+        self.ai_messages.push(Msg { role: Role::User, text });
+        let mut system = String::from("你是 QuietNext 笔记应用内的 AI 写作助手。使用用户所用的语言回答，直接给出可以用在文档里的结果；只依据用户给出的内容，不编造事实。");
+        if let Some(skill) = &self.ai_skill {
+            system.push_str("\n\n请严格遵循以下技能说明：\n");
+            system.push_str(&skill.body);
+        }
+        if self.ai_attach_doc && let Some(editor) = &self.editor {
+            let editor = editor.read(cx);
+            let title = crate::settings::display_title(&editor.core.doc.title.text);
+            // A long note is quoted whole: cutting it is what made the answer
+            // skip the part the model never saw.
+            let body = editor.core.doc.plain_text();
+            if !body.trim().is_empty() {
+                system.push_str(&format!("\n\n当前文档《{title}》的内容：\n{body}"));
+            }
+            let selected = editor.core.selected_text();
+            if !selected.trim().is_empty() {
+                system.push_str(&format!("\n\n用户当前选中的文字：\n{selected}"));
+            }
+        }
+        let mut messages: Vec<(String, String)> = vec![("system".to_string(), system)];
+        // The whole conversation: an answer that must not lose what was said
+        // earlier (整理 the document over several turns) needs all of it.
+        for m in &self.ai_messages {
+            messages.push((if m.role == Role::User { "user".to_string() } else { "assistant".to_string() }, m.text.clone()));
+        }
+        self.ai_busy = true;
+        self.ai_error = None;
+        self.ai_menu = None;
+        self.ai_scroll.scroll_to_bottom();
+        cx.notify();
+        let work = cx.background_executor().spawn(async move {
+            // A reasoning model spends the budget on its thinking first, and a
+            // reply may then hold no answer at all. Retry once with a larger
+            // budget before giving up.
+            match complete(&base, &key, &model, &messages, 0.5, 8192) {
+                Err(e) if is_reasoning_only(&e) => complete(&base, &key, &model, &messages, 0.5, 16384),
+                other => other,
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |w, _, cx| {
+                w.ai_busy = false;
+                match result {
+                    Ok(text) if text.trim().is_empty() => w.ai_error = Some(tr("AI 没有返回内容", "The AI returned nothing").into()),
+                    Ok(text) => {
+                        w.ai_messages.push(Msg { role: Role::Assistant, text });
+                        w.ai_scroll.scroll_to_bottom();
+                    }
+                    Err(e) => w.ai_error = Some(e.trim_start_matches(REASONING_ONLY).to_string().into()),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn render_ai_sheet(&self, sheet: Sheet, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = div().id("ai-sheet").max_h(px(200.)).overflow_y_scroll().py(px(ui::MENU_PAD_Y))
+            .rounded(px(9.)).border_1().border_color(Theme::line_border()).bg(theme::raised(Theme::popover_bg())).flex().flex_col();
+        match sheet {
+            Sheet::Attach => {
+                let on = self.ai_attach_doc;
+                list = list.child(ui::menu_row("ai-attach-doc", "ai-sheet".into())
+                    .child(ui::checkbox(on))
+                    .child(tr("引用当前文档", "Quote this document"))
+                    .on_click(cx.listener(|w, _, _, cx| {
+                        w.ai_attach_doc = !w.ai_attach_doc;
+                        w.ai_menu = None;
+                        cx.notify();
+                    })));
+                list = list.child(div().px(px(12.)).py(px(6.)).text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_caption())
+                    .child(tr("回答会带上这篇文档的标题、正文与选中的文字。", "Answers include this document's title, body and selected text.")));
+            }
+            Sheet::Skills => {
+                let skills = self.ai_skills.clone().unwrap_or_default();
+                if skills.is_empty() {
+                    list = list.child(div().px(px(12.)).py(px(10.)).text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_placeholder())
+                        .child(tr("还没有技能。把技能放到 ~/.agents/skills，或文档库的 .quiet/skills。", "No skills yet. Put them in ~/.agents/skills or the library's .quiet/skills.")));
+                }
+                for (i, skill) in skills.iter().enumerate() {
+                    let on = self.ai_skill.as_ref().is_some_and(|s| s.name == skill.name);
+                    let picked = skill.clone();
+                    list = list.child(ui::menu_row(("ai-skill", i), "ai-sheet".into())
+                        .when(!skill.desc.is_empty(), |d| d.tip(skill.desc.as_str(), None))
+                        .child(ui::checkbox(on))
+                        .child(div().flex_1().min_w_0().truncate().child(skill.name.clone()))
+                        .on_click(cx.listener(move |w, _, _, cx| {
+                            w.ai_skill = Some(picked.clone());
+                            w.ai_menu = None;
+                            cx.notify();
+                        })));
+                }
+                list = list.child(div().px(px(12.)).py(px(6.)).text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_caption())
+                    .child("~/.agents/skills · .quiet/skills"));
+            }
+        }
+        list.into_any_element()
+    }
+
+    pub(crate) fn render_ai(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let model = crate::settings::prefs().ai_model;
+        let header = div().h(px(48.)).px(px(12.)).flex_none().flex().items_center().gap(px(2.))
+            .border_b_1().border_color(Theme::line_border())
+            .child(div().id("ai-model").h(px(26.)).px(px(8.)).flex().items_center().gap(px(4.)).rounded(px(7.)).bg(Theme::fill_hover()).cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover_strong()))
+                .tip(tr("AI 配置", "AI settings"), None)
+                .child(div().max_w(px(150.)).truncate().text_size(px(12.)).child(model.clone()))
+                .child(icon("chevron-down", 11., Theme::text_caption()))
+                .on_click(cx.listener(|w, _, _, cx| w.open_settings(crate::settings::Page::Ai, cx))))
+            .child(div().id("ai-settings").size(px(26.)).flex_none().flex().items_center().justify_center().rounded(px(7.)).cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover())).tip(tr("AI 配置", "AI settings"), None)
+                .child(icon("settings-gear", 16., Theme::icon()))
+                .on_click(cx.listener(|w, _, _, cx| w.open_settings(crate::settings::Page::Ai, cx))))
+            .child(div().flex_1())
+            .child(div().id("ai-new").size(px(26.)).flex_none().flex().items_center().justify_center().rounded(px(7.)).cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover())).tip(tr("新对话", "New chat"), None)
+                .child(icon("restore", 16., Theme::icon()))
+                .on_click(cx.listener(|w, _, _, cx| w.ai_new_chat(cx))))
+            .child(div().id("ai-close").size(px(26.)).flex_none().flex().items_center().justify_center().rounded(px(7.)).cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover())).tip(tr("关闭", "Close"), None)
+                .child(icon("x", 16., Theme::icon()))
+                .on_click(cx.listener(|w, _, _, cx| { w.ai_open = false; cx.notify(); })));
+
+        // The scroll area's column is pinned to the panel's width: a scroll
+        // container sizes to its content, and a single long unbreakable run
+        // would otherwise shrink the whole column (and its bubbles) to nothing.
+        let mut body = div().id("ai-messages").w_full().flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.ai_scroll)
+            .px(px(12.)).py(px(12.)).flex().flex_col().items_stretch().gap(px(12.));
+        if self.ai_messages.is_empty() {
+            body = body.child(div().flex().flex_col().items_center().gap(px(8.)).mt(px(40.))
+                .child(div().size(px(36.)).rounded_full().bg(Theme::primary().opacity(0.12)).flex().items_center().justify_center().child(icon("ai", 18., Theme::primary())))
+                .child(div().mt(px(2.)).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(tr("先思考，再动笔", "Think first, then write")))
+                .child(div().w(px(220.)).text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption()).text_center()
+                    .child(tr("适合提问、润色与改写，专注表达。", "Great for questions, polishing and rewriting."))));
+        }
+        for (i, m) in self.ai_messages.iter().enumerate() {
+            match m.role {
+                Role::User => body = body.child(div().w_full().flex().justify_end().child(
+                    div().flex_none().min_w_0().max_w(px(250.)).p(px(9.)).rounded(px(10.)).bg(Theme::fill_hover_strong()).child(text_block(&m.text, Theme::text(), false)))),
+                Role::Assistant => body = body.child(div().w_full().flex().flex_col().gap(px(5.))
+                    .child(text_block(&m.text, Theme::text(), true))
+                    .child(div().flex().gap(px(2.))
+                        .child(div().id(("ai-copy", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+                            .tip(tr("复制", "Copy"), None).child(icon("copy", 14., Theme::icon()))
+                            .on_click(cx.listener(move |w, _, _, cx| w.ai_copy(i, cx))))
+                        .child(div().id(("ai-insert", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+                            .tip(tr("插入到光标处", "Insert at the caret"), None).child(icon("import", 14., Theme::icon()))
+                            .on_click(cx.listener(move |w, _, window, cx| w.ai_insert(i, window, cx))))
+                        .child(div().id(("ai-replace", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+                            .tip(tr("替换整篇文档", "Replace the whole note"), None).child(icon("note-replace", 14., Theme::icon()))
+                            .on_click(cx.listener(move |w, _, window, cx| w.ai_replace_doc(i, window, cx)))))),
+            }
+        }
+        if self.ai_busy {
+            body = body.child(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(Theme::text_caption())
+                .child(icon("restore", 13., Theme::icon())).child(tr("正在思考…", "Thinking…")));
+        }
+        if let Some(error) = &self.ai_error {
+            body = body.child(div().text_size(px(11.)).line_height(px(16.)).text_color(Theme::danger()).child(error.clone()));
+        }
+
+        let mut area = div().flex_none().px(px(10.)).pt(px(8.)).pb(px(10.)).flex().flex_col().gap(px(6.));
+        if let Some(sheet) = self.ai_menu { area = area.child(self.render_ai_sheet(sheet, cx)); }
+        let mut chips = div().flex().items_center().gap(px(4.));
+        let chip = |id: (&'static str, usize), label: String| {
+            div().id(id).h(px(22.)).pl(px(8.)).pr(px(5.)).flex().items_center().gap(px(3.)).rounded(px(6.))
+                .bg(Theme::fill_hover()).text_size(px(11.)).text_color(Theme::text_caption()).child(label)
+        };
+        if self.ai_attach_doc {
+            chips = chips.child(chip(("ai-chip", 0), tr("引用当前文档", "This document").to_string())
+                .child(div().id("ai-chip-x-0").size(px(14.)).flex().items_center().justify_center().cursor_pointer().rounded(px(3.))
+                    .hover(|s| s.bg(Theme::fill_hover_strong())).child(icon("x", 10., Theme::text_caption()))
+                    .on_click(cx.listener(|w, _, _, cx| { w.ai_attach_doc = false; cx.notify(); }))));
+        }
+        if let Some(skill) = &self.ai_skill {
+            chips = chips.child(chip(("ai-chip", 1), skill.name.clone())
+                .child(div().id("ai-chip-x-1").size(px(14.)).flex().items_center().justify_center().cursor_pointer().rounded(px(3.))
+                    .hover(|s| s.bg(Theme::fill_hover_strong())).child(icon("x", 10., Theme::text_caption()))
+                    .on_click(cx.listener(|w, _, _, cx| { w.ai_skill = None; cx.notify(); }))));
+        }
+        let has_chips = self.ai_attach_doc || self.ai_skill.is_some();
+        if has_chips { area = area.child(chips); }
+
+        let input_empty = self.ai_input.read(cx).text.trim().is_empty();
+        let send_on = !input_empty && !self.ai_busy;
+        let send = div().id("ai-send").size(px(28.)).flex_none().rounded_full().flex().items_center().justify_center()
+            .bg(if send_on { Theme::primary() } else { Theme::fill_hover_strong() })
+            .child(icon("send", 15., if send_on { gpui::white() } else { Theme::text_placeholder() }))
+            .when(send_on, |d| d.cursor_pointer().hover(|s| s.opacity(0.9)).on_click(cx.listener(|w, _, window, cx| w.ai_send(window, cx))));
+        let box_ = div().relative().rounded(px(12.)).border_1().border_color(Theme::line_border()).bg(theme::raised(Theme::bg_body()))
+            .p(px(8.)).flex().flex_col().gap(px(6.))
+            // The field fills the whole box, so a press anywhere in it lands in
+            // the field and puts the caret where it was clicked. The toolbar
+            // sits over the field's bottom row.
+            .child(div().h(px(122.)).flex().child(self.ai_input.clone()))
+            .child(div().absolute().left(px(6.)).right(px(8.)).bottom(px(8.)).flex().items_center().gap(px(2.))
+                .child(div().id("ai-attach").size(px(26.)).flex_none().flex().items_center().justify_center().rounded(px(7.)).cursor_pointer()
+                    .when(self.ai_menu == Some(Sheet::Attach), |d| d.bg(Theme::fill_hover()))
+                    .hover(|s| s.bg(Theme::fill_hover())).tip(tr("引用文档", "Quote a document"), None)
+                    .child(icon("plus", 15., Theme::icon()))
+                    .on_click(cx.listener(|w, _, _, cx| {
+                        w.ai_menu = if w.ai_menu == Some(Sheet::Attach) { None } else { Some(Sheet::Attach) };
+                        if w.ai_skills.is_none() { w.ai_skills = Some(load_skills()); }
+                        cx.notify();
+                    })))
+                .child(div().id("ai-skill").h(px(26.)).px(px(6.)).flex_none().flex().items_center().gap(px(3.)).rounded(px(7.)).cursor_pointer()
+                    .when(self.ai_menu == Some(Sheet::Skills), |d| d.bg(Theme::fill_hover()))
+                    .hover(|s| s.bg(Theme::fill_hover())).tip(tr("加载技能", "Load a skill"), None)
+                    .child(icon("braces", 14., Theme::icon()))
+                    .child(tr("技能", "Skill"))
+                    .on_click(cx.listener(|w, _, _, cx| {
+                        w.ai_menu = if w.ai_menu == Some(Sheet::Skills) { None } else { Some(Sheet::Skills) };
+                        w.ai_skills = Some(load_skills());
+                        cx.notify();
+                    })))
+                .child(div().flex_1())
+                .child(send));
+        area = area.child(box_)
+            .child(div().flex().items_center().justify_between().px(px(2.))
+                .child(div().text_size(px(10.)).text_color(Theme::text_placeholder()).child(tr("⌘↩ 发送", "⌘↩ to send")))
+                .child(div().text_size(px(10.)).text_color(Theme::text_placeholder()).child(model)));
+
+        div().w(px(AI_W)).min_w(px(AI_W)).max_w(px(AI_W)).flex_none().h_full().flex().flex_col().border_l_1().border_color(Theme::line_border())
+            .bg(Theme::bg_body())
+            // A press anywhere outside the panel puts its open sheet away.
+            .on_mouse_down_out(cx.listener(|w, _, _, cx| if w.ai_menu.take().is_some() { cx.notify(); }))
+            .child(header).child(body).child(area)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{front_field, skill_at, content_text};
+
+    #[test]
+    fn reads_names_and_descriptions_from_front_matter() {
+        let text = "---\nname: h3-prompt-writing\ndescription: \"Write H3 prompts: T2VA, I2VA.\"\n---\n\n# H3\n\nBody.\n";
+        assert_eq!(front_field(text, "name").as_deref(), Some("h3-prompt-writing"));
+        assert_eq!(front_field(text, "description").as_deref(), Some("Write H3 prompts: T2VA, I2VA."));
+        // A missing key is None, not an empty string, so the caller's fallback holds.
+        assert_eq!(front_field(text, "license"), None);
+        // Prose without front matter has no fields either.
+        assert_eq!(front_field("# just a heading", "name"), None);
+    }
+
+    #[test]
+    fn content_may_arrive_as_parts() {
+        assert_eq!(content_text(&serde_json::json!("hello")), "hello");
+        assert_eq!(content_text(&serde_json::json!([{ "type": "text", "text": "a" }, { "type": "text", "text": "b" }])), "a\nb");
+        assert_eq!(content_text(&serde_json::json!(null)), "");
+    }
+
+    #[test]
+    fn a_skill_file_keeps_its_front_matter_in_the_prompt() {
+        let root = fdl_core::vfs::temp_dir().join(format!("qmd-skill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("demo")).unwrap();
+        let file = root.join("demo").join("SKILL.md");
+        std::fs::write(&file, "---\nname: demo\ndescription: A demo skill.\n---\n\nDo the thing.\n").unwrap();
+        let skill = skill_at(&file).unwrap();
+        assert_eq!(skill.name, "demo");
+        assert_eq!(skill.desc, "A demo skill.");
+        assert!(skill.body.contains("Do the thing."));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Mirrors review.rs's loopback test: the request goes through curl to a
+    // local socket, so no network and no real key is involved.
+    #[test]
+    #[ignore = "needs curl and a loopback socket"]
+    fn complete_reads_an_openai_response() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = vec![0u8; 32768];
+            let n = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..n]).to_string();
+            assert!(request.contains("Authorization: Bearer test-key"), "{request}");
+            assert!(request.contains("POST /v1/chat/completions"), "{request}");
+            assert!(request.contains("\"role\":\"system\""), "{request}");
+            let body = r#"{"choices":[{"message":{"content":"Q"}}]}"#;
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let messages = vec![("system".to_string(), "be terse".to_string()), ("user".to_string(), "hi".to_string())];
+        let reply = super::complete(&format!("http://127.0.0.1:{port}/v1"), "test-key", "test-model", &messages, 0.5, 64).unwrap();
+        assert_eq!(reply, "Q");
+        server.join().unwrap();
+    }
+
+    /// A reply cut off at the token budget is continued, not returned half
+    /// written: the panel would otherwise show an incomplete answer.
+    #[test]
+    #[ignore = "needs curl and a loopback socket"]
+    fn complete_continues_a_truncated_reply() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for (i, (content, finish)) in [("前半段。", "length"), ("后半段。", "stop")].into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = vec![0u8; 65536];
+                let n = stream.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..n]).to_string();
+                // The second request carries what was written so far, plus the
+                // instruction to go on.
+                if i == 1 {
+                    assert!(request.contains("前半段。"), "{request}");
+                    assert!(request.contains("assistant"), "{request}");
+                }
+                let body = serde_json::json!({ "choices": [{ "message": { "content": content }, "finish_reason": finish }] }).to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let messages = vec![("user".to_string(), "写两段".to_string())];
+        let reply = super::complete(&format!("http://127.0.0.1:{port}/v1"), "k", "m", &messages, 0.0, 32).unwrap();
+        assert_eq!(reply, "前半段。后半段。");
+        server.join().unwrap();
+    }
+
+    /// A reasoning model sends its thinking in `reasoning_content` and the
+    /// answer in `content`: only the answer is returned, never the thinking.
+    #[test]
+    #[ignore = "needs curl and a loopback socket"]
+    fn chat_separates_the_answer_from_the_reasoning() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = vec![0u8; 32768];
+            let n = stream.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).contains("Authorization: Bearer k"));
+            // Thinking plus the answer, as DeepSeek's reasoning models send it.
+            let body = r#"{"choices":[{"message":{"content":"the answer","reasoning_content":"thinking..."}}]}"#;
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let messages = vec![("user".to_string(), "ping".to_string())];
+        let reply = super::chat(&format!("http://127.0.0.1:{port}/v1"), "k", "m", &messages, 0.0, 256).unwrap();
+        assert!(reply.error.is_none());
+        assert_eq!(reply.text.as_deref(), Some("the answer"));
+        assert_eq!(reply.reasoning.as_deref(), Some("thinking..."));
+        server.join().unwrap();
+    }
+
+    /// Thinking with no answer is not an answer: `complete` fails instead of
+    /// showing the model's reasoning as the result.
+    #[test]
+    #[ignore = "needs curl and a loopback socket"]
+    fn complete_refuses_a_reasoning_only_reply() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = vec![0u8; 32768];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"choices":[{"message":{"content":"","reasoning_content":"thinking only"}}]}"#;
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let messages = vec![("user".to_string(), "ping".to_string())];
+        let result = super::complete(&format!("http://127.0.0.1:{port}/v1"), "k", "m", &messages, 0.0, 256);
+        assert!(result.is_err());
+        server.join().unwrap();
+    }
+
+    /// A provider's own error (401 body) comes back as `error`, not a reply.
+    #[test]
+    #[ignore = "needs curl and a loopback socket"]
+    fn chat_reports_a_provider_error() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = vec![0u8; 32768];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"error":{"message":"Authentication Fails","type":"authentication_error"}}"#;
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let messages = vec![("user".to_string(), "ping".to_string())];
+        let reply = super::chat(&format!("http://127.0.0.1:{port}/v1"), "bad", "m", &messages, 0.0, 256).unwrap();
+        assert_eq!(reply.error.as_deref(), Some("Authentication Fails"));
+        assert!(reply.text.is_none());
+        server.join().unwrap();
+    }
+}

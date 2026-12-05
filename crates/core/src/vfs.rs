@@ -78,7 +78,7 @@ pub fn pending(path: &Path) -> bool {
 }
 
 #[cfg(target_family = "wasm")]
-pub use mem::{add_lazy, set_fetcher};
+pub use mem::{add_lazy, set_fetcher, export_nodes, import_nodes, take_dirty, clear_dirty, mark_dirty};
 
 /// Puts a file into the in-memory library (web build), creating its folders.
 #[cfg(target_family = "wasm")]
@@ -200,6 +200,7 @@ mod mem {
         String::from_utf8(read(p)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
     pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(p: P, contents: C) -> io::Result<()> {
+        mark_dirty();
         let p = norm(p.as_ref());
         with(|m| {
             if !parent_is_dir(m, &p) { return Err(not_found(p.parent().unwrap_or(&p))) }
@@ -210,6 +211,7 @@ mod mem {
         })
     }
     pub fn create_dir<P: AsRef<Path>>(p: P) -> io::Result<()> {
+        mark_dirty();
         let p = norm(p.as_ref());
         with(|m| {
             if m.contains_key(&p) { return Err(io::Error::new(io::ErrorKind::AlreadyExists, "exists")) }
@@ -219,6 +221,7 @@ mod mem {
         })
     }
     pub fn create_dir_all<P: AsRef<Path>>(p: P) -> io::Result<()> {
+        mark_dirty();
         let p = norm(p.as_ref());
         with(|m| {
             for a in p.ancestors().collect::<Vec<_>>().into_iter().rev() {
@@ -232,6 +235,7 @@ mod mem {
         })
     }
     pub fn remove_file<P: AsRef<Path>>(p: P) -> io::Result<()> {
+        mark_dirty();
         let p = norm(p.as_ref());
         with(|m| match m.get(&p) {
             Some(Node::File(..)) => { m.remove(&p); Ok(()) }
@@ -249,6 +253,7 @@ mod mem {
         })
     }
     pub fn remove_dir_all<P: AsRef<Path>>(p: P) -> io::Result<()> {
+        mark_dirty();
         let p = norm(p.as_ref());
         with(|m| {
             if !m.contains_key(&p) { return Err(not_found(&p)) }
@@ -259,6 +264,7 @@ mod mem {
         })
     }
     pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
+        mark_dirty();
         let (from, to) = (norm(from.as_ref()), norm(to.as_ref()));
         if from == to { return metadata(&from).map(|_| ()) }
         with(|m| {
@@ -391,5 +397,43 @@ mod mem {
             self.pos = at as u64;
             Ok(self.pos)
         }
+    }
+
+    // ---- persistence (the APK build keeps the in-memory library on device) ----
+
+    static DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Something changed since the last `take_dirty`: the snapshot should be written.
+    pub fn mark_dirty() { DIRTY.store(true, std::sync::atomic::Ordering::Relaxed); }
+    pub fn take_dirty() -> bool { DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) }
+    pub fn clear_dirty() { DIRTY.store(false, std::sync::atomic::Ordering::Relaxed); }
+
+    /// Every node as (absolute path, is_dir, bytes), in path order.
+    pub fn export_nodes() -> Vec<(String, bool, Vec<u8>)> {
+        with(|m| m.iter().filter(|(p, _)| p.as_os_str() != "/").map(|(p, n)| match n {
+            Node::Dir(_) => (p.to_string_lossy().into_owned(), true, Vec::new()),
+            Node::File(d, _) => (p.to_string_lossy().into_owned(), false, d.lock().unwrap().clone()),
+        }).collect())
+    }
+
+    /// Replace the library with `nodes` (parents created as needed).
+    pub fn import_nodes(nodes: Vec<(String, bool, Vec<u8>)>) {
+        with(|m| {
+            m.retain(|p, _| p.as_os_str().is_empty());
+            m.insert(PathBuf::from("/"), Node::Dir(SystemTime::now()));
+            for (path, dir, bytes) in nodes {
+                let p = norm(Path::new(&path));
+                if let Some(parent) = p.parent() {
+                    let mut cur = PathBuf::from("/");
+                    for c in parent.components() {
+                        if let Component::Normal(s) = c {
+                            cur.push(s);
+                            m.entry(cur.clone()).or_insert(Node::Dir(SystemTime::now()));
+                        }
+                    }
+                }
+                if dir { m.insert(p, Node::Dir(SystemTime::now())); }
+                else { m.insert(p, Node::File(Arc::new(Mutex::new(bytes)), SystemTime::now())); }
+            }
+        });
     }
 }

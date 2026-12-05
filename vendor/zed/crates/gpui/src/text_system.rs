@@ -616,6 +616,25 @@ impl TextSystem {
         if let Some(error) = font_error {
             log::warn!("failed to load font {font:?}: {error:#}");
         }
+        // A browser draws glyphs the loaded faces lack with its own font
+        // fallback, so a family it does not know (PingFang SC, Segoe UI,
+        // Helvetica…) must not abort the app. Resolve to any installed face
+        // and let the canvas substitute per glyph; on Android WebView the
+        // global fallback stack is empty, so this used to panic.
+        #[cfg(target_family = "wasm")]
+        let font_id = font_id.or_else(|| {
+            let any = self
+                .all_font_names()
+                .into_iter()
+                .next()
+                .and_then(|name| self.platform_text_system.font_id(&crate::font(name)).ok());
+            if let Some(font_id) = any {
+                self.font_ids_by_font
+                    .write()
+                    .insert(font.clone(), CachedFont::Fallback(font_id));
+            }
+            any
+        });
         font_id.unwrap_or_else(|| {
             panic!(
                 "failed to resolve font '{}' or any of the fallbacks: {}",

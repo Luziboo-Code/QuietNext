@@ -1150,7 +1150,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("自动同步", "Synchronisation auto"),
     ("每五分钟在后台双向同步一次。", "Synchronisation bidirectionnelle en arrière-plan toutes les cinq minutes."),
     ("手动同步", "Synchronisation manuelle"),
-    ("手动上传或下载整个文档库。", "Envoyer ou télécharger toute la bibliothèque."),
+    ("手动上传或下载整个文档库；「覆盖云端」用本机内容替换云端。", "Envoyer ou télécharger toute la bibliothèque ; « Écraser le cloud » remplace le cloud par le contenu de cet ordinateur."),
     ("同步状态", "État"),
     ("同步会复制整个文档库，包括 .quiet 中的偏好、快捷键、主题、复习和日历数据。账号和密钥只保存在这台电脑。同步不会自动删除文件，冲突时云端版本会另存为副本。", "La synchronisation copie toute la bibliothèque, y compris préférences, raccourcis, thèmes, révision et calendrier dans .quiet. Les identifiants restent sur cet ordinateur. Aucun fichier n’est supprimé ; en cas de conflit, la version cloud est enregistrée à côté."),
     ("同步完成：上传 {}，下载 {}，冲突 {}。", "Synchronisation terminée : {} envoyés, {} téléchargés, {} conflits."),

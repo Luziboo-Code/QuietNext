@@ -456,6 +456,18 @@ impl Workspace {
                 crate::settings::text("重试"),
                 false,
             ),
+            Confirm::SyncOverwrite => (
+                crate::settings::tr("用本机覆盖云端？", "Overwrite the cloud with this computer?").to_string(),
+                crate::settings::tr("整个文档库会上传到云端，云端原有的内容被这次上传取代。请只在确认云端没有需要的改动时使用。", "The whole library is uploaded and replaces what the cloud holds. Use this only when the cloud has no changes you need.").to_string(),
+                crate::settings::tr("覆盖云端", "Overwrite"),
+                true,
+            ),
+            Confirm::Dedupe { ids, groups } => (
+                crate::settings::tr("清理重复文档？", "Remove duplicate documents?").to_string(),
+                crate::localized_format!("找到 {} 组标题和内容都相同的文档。每组保留最早创建的一篇，其余 {} 篇将移到回收站（{} 天后自动清除），可以随时恢复。", "{} groups of documents share the same title and text. The oldest of each stays; the other {} move to the Trash (cleared after {} days) and can be restored at any time.", groups, ids.len(), crate::store::TRASH_DAYS),
+                crate::settings::tr("移到回收站", "Move to Trash"),
+                false,
+            ),
         };
         let no_ask = match c {
             Confirm::Refs { show: false, no_ask } => Some(*no_ask),
@@ -464,7 +476,7 @@ impl Workspace {
         let ok = primary_button("confirm-ok", action);
         let ok = if danger { ok.bg(Theme::danger()).hover(|s| s.bg(theme::c(craft::R600))).active(|s| s.bg(theme::c(craft::R700))) } else { ok };
         let dialog = dialog("confirm-dialog")
-            .w(px(if matches!(c, Confirm::SaveFailed | Confirm::Migrate(_) | Confirm::SwitchLibrary(_)) { 520. } else { 400. }))
+            .w(px(if matches!(c, Confirm::SaveFailed | Confirm::Migrate(_) | Confirm::SwitchLibrary(_) | Confirm::SyncOverwrite) { 520. } else { 400. }))
             .px(px(24.))
             .pt(px(20.))
             .pb(px(24.))
@@ -535,6 +547,8 @@ impl Workspace {
                             Confirm::Migrate(_) => w.migrate_library(window, cx),
                             Confirm::SwitchLibrary(root) => cx.defer(move |cx| crate::app::switch_library(root, cx)),
                             Confirm::Import { what, target } => w.import_dropped(what, target, window, cx),
+                            Confirm::SyncOverwrite => w.sync_now(crate::sync::Direction::Overwrite, window, cx),
+                            Confirm::Dedupe { ids, .. } => w.delete_docs(&ids, window, cx),
                         }
                         cx.notify();
                     }))),

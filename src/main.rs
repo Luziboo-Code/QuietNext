@@ -5,11 +5,13 @@ pub(crate) const APP_ID: &str = "com.quietnext.app";
 /// 数据表 can be made and edited, with 表格 / 看板 / 画廊 / 甘特 views.
 pub(crate) const DATATABLE: bool = true;
 
+mod ai;
 mod app;
 #[cfg(unix)]
 mod big_alloc;
 mod board;
 mod calendar;
+mod daily;
 #[cfg(unix)]
 #[global_allocator]
 static ALLOC: big_alloc::Alloc = big_alloc::Alloc;

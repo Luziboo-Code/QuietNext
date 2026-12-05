@@ -147,7 +147,12 @@ impl Writer<'_> {
             if s.is_empty() && !list {
                 continue;
             }
+            // An attachment is written as `[name](path)` and reads back as a
+            // file card only when it fills its own paragraph: it never shares
+            // the line with a neighbour.
+            let own_para = matches!(b.kind, BlockKind::File(_) | BlockKind::Image { .. } | BlockKind::Board(_));
             let sep = if out.is_empty() { "" } else if list && prev_list && same { "\n" } else { "\n\n" };
+            let sep = if own_para && !out.is_empty() { "\n\n" } else { sep };
             out.push(Piece { sep, text: s });
             prev_list = list;
         }
@@ -208,7 +213,12 @@ impl Writer<'_> {
             },
             // A 数据表: the shown view as a Markdown table.
             BlockKind::DataTable(t) => crate::table::block_markdown(&self.opts.library_root.map(Path::to_path_buf).unwrap_or_else(crate::store::Store::root_dir), t),
-            BlockKind::File(f) => self.file_link(f).map(|url| format!("[{}]({url})", escape(&f.name))).unwrap_or_else(|| escape(&f.name)),
+            // The view is part of the attachment: Markdown has nowhere else to
+            // keep it, so 预览视图 survives a save as a `"preview"` link title.
+            BlockKind::File(f) => self.file_link(f).map(|url| {
+                let title = match f.view { FileView::Preview => " \"preview\"", FileView::Card => "" };
+                format!("[{}]({url}{title})", escape(&f.name))
+            }).unwrap_or_else(|| escape(&f.name)),
             BlockKind::Bookmark(b) => {
                 let label = if b.title.is_empty() { &b.url } else { &b.title };
                 format!("[{}]({})", escape(label), b.url.replace(' ', "%20"))
@@ -957,6 +967,32 @@ mod tests {
         let plain = export(&doc, &Options { library_root: Some(&root), ..Default::default() });
         assert!(plain.files.is_empty());
         assert!(!plain.text.contains("out.assets"));
+        crate::vfs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_attachment_keeps_its_own_paragraph_and_view() {
+        let root = crate::vfs::temp_dir().join(format!("quiet-attach-{}", uuid::Uuid::new_v4()));
+        crate::vfs::create_dir_all(root.join(".assets/files")).unwrap();
+        crate::vfs::write(root.join(".assets/files/a.pdf"), b"pdf").unwrap();
+        for view in [FileView::Card, FileView::Preview] {
+            let f = FileBlock { src_kind: "path".into(), src: ".assets/files/a.pdf".into(), name: "a.pdf".into(), view };
+            let doc = Document {
+                blocks: vec![
+                    Block::new(BlockKind::Text, RichText::plain("before")),
+                    Block::new(BlockKind::File(f), RichText::default()),
+                    Block::new(BlockKind::Text, RichText::plain("after")),
+                ],
+                ..Default::default()
+            };
+            let out = write_file(&doc, "", None);
+            let link = match view { FileView::Preview => "[a.pdf](.assets/files/a.pdf \"preview\")", FileView::Card => "[a.pdf](.assets/files/a.pdf)" };
+            assert!(out.contains(&format!("before\n\n{link}\n\nafter")), "{out}");
+            // And it reads back as the file block, with the view it had.
+            let back = parse_file(&out, "t", None);
+            let got = back.blocks.iter().find_map(|b| match &b.kind { BlockKind::File(f) => Some(f.view), _ => None });
+            assert_eq!(got, Some(view), "{out}");
+        }
         crate::vfs::remove_dir_all(root).unwrap();
     }
 

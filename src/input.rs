@@ -13,7 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
     field,
-    [Backspace, DeleteToHome, Delete, Left, Right, SelectLeft, SelectRight, WordLeft, WordRight, SelectWordLeft, SelectWordRight, Home, End, SelectAll, Copy, Cut, Paste, Submit, ShiftSubmit, Cancel, Up, Down, Swallow, Tab, ShiftTab]
+    [Backspace, DeleteToHome, Delete, Left, Right, SelectLeft, SelectRight, WordLeft, WordRight, SelectWordLeft, SelectWordRight, Home, End, SelectAll, Copy, Cut, Paste, Submit, ShiftSubmit, Send, Cancel, Up, Down, Swallow, Tab, ShiftTab]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -41,6 +41,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-v", Paste, c),
         KeyBinding::new("enter", Submit, c),
         KeyBinding::new("shift-enter", ShiftSubmit, c),
+        // ⌘↩ finishes a multiline field (AI 助手 sends the message).
+        KeyBinding::new("cmd-enter", Send, c),
         KeyBinding::new("escape", Cancel, c),
         KeyBinding::new("up", Up, c),
         KeyBinding::new("down", Down, c),
@@ -365,6 +367,11 @@ impl TextField {
         cx.emit(TextFieldEvent::ShiftSubmit);
     }
 
+    /// ⌘↩: Submit even in a multiline field, where Enter breaks the line.
+    fn send(&mut self, _: &Send, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(TextFieldEvent::Submit);
+    }
+
     fn swallow(&mut self, _: &Swallow, _: &mut Window, cx: &mut Context<Self>) {
         if !self.multiline {
             cx.propagate();
@@ -625,6 +632,7 @@ impl Render for TextField {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::shift_submit))
+            .on_action(cx.listener(Self::send))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))

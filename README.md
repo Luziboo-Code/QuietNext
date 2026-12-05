@@ -1,8 +1,12 @@
 <h1 align="center">QuietNext</h1>
 
 <p align="center">
-  <b>本地优先、原生快速的多维笔记与知识库</b><br>
-  A local-first, native workspace for notes, structured data and visual thinking.
+  <b>Local-first, native notes, structured data and visual thinking.</b><br>
+  A Rust + GPUI workspace where rich-text documents, Markdown, data tables, whiteboards, calendars and reminders all live on your own computer.
+</p>
+
+<p align="center">
+  English · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a>
 </p>
 
 <p align="center">
@@ -14,91 +18,95 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Luziboo-Code/QuietNext/releases/latest"><b>下载</b></a> ·
-  <a href="#功能">功能</a> ·
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#开发">开发</a> ·
-  <a href="docs/ARCHITECTURE.md">架构</a>
+  <a href="https://github.com/Luziboo-Code/QuietNext/releases/latest"><b>Download</b></a> ·
+  <a href="#features">Features</a> ·
+  <a href="#getting-started">Getting started</a> ·
+  <a href="#development">Development</a> ·
+  <a href="docs/ARCHITECTURE.md">Architecture</a>
 </p>
 
 ---
 
-## 简介
+## Overview
 
-QuietNext 是一款用 **Rust + GPUI** 原生绘制的本地笔记应用。它把富文本文档、Markdown、多维数据表、画板、日历和提醒放在同一个工作区中，所有内容都保存在你自己的电脑上。
+QuietNext is a local-first note app drawn natively with **Rust + GPUI**. Rich-text documents, Markdown, data tables, whiteboards, a calendar and reminders share one workspace, and everything is stored on your own computer.
 
-无需账号，默认不联网，不依赖 Electron 或 WebView。侧栏中的每个文件夹都是磁盘上的真实文件夹，每篇文档都是可独立保存和同步的文件。停止使用 QuietNext 后，你的数据仍然保持原样。
+There is no account, no network access by default, and no Electron or WebView. Every folder in the sidebar is a real folder on disk, and every document is a file you can back up and sync. Stop using QuietNext and your data stays exactly as it was.
 
-## 功能
+## Features
 
-### 写作与文档
+### Writing and documents
 
-- 富文本文档与 Markdown 文档并存，支持标题、列表、待办、引用、高亮块、分栏、表格、代码块、LaTeX 公式、图片、附件与封面。
-- Markdown 快捷输入与 `/` 插入菜单。
-- 字体颜色、背景颜色、标题自动编号，以及可配置的编号起始值。
-- 文本批注：选中文字后添加批注，在右侧面板中编辑、管理或批量删除。
-- 文档内查找替换、全文搜索、分屏编辑、模板、版本历史和回收站。
-- 文件卡片双击使用系统默认程序打开；粘贴文件路径时可选择「粘贴为文本」或「导入文件」。
-- 粘贴网址时可选择「粘贴为文本」或「粘贴为书签」，书签卡片会自动抓取网页标题与描述。
+- Rich-text and Markdown documents side by side: headings, lists, to-dos, quotes, callouts, columns, tables, code blocks, LaTeX equations, images, attachments and covers.
+- Markdown shortcuts and a `/` insert menu.
+- Text colors, background colors, automatic heading numbering with a configurable start.
+- Comments: select text, add a comment, then edit, manage or bulk-delete them in the right-hand panel.
+- AI assistant: the AI button at the top right opens a chat panel for drafting, polishing and rewriting. It can quote the open document and the selected text, load `SKILL.md` skills, and insert an answer at the caret. The endpoint, model and key are set in Settings › AI configuration (with a one-click connection test); the key stays on this computer.
+- Daily: the **Daily** button on the home toolbar shows a single screen of content. The daily sentence is drawn from the lines kept in Settings › Daily (or, when none are kept, from the documents checked under Random); the daily note opens one of those documents and shows its longest paragraph. Both the kind and the sentences are set in Settings › Daily.
+- Find and replace in a document, full-text search, split view, templates, version history and a trash.
+- Double-click a file card to open it in the system's default app; paste a file path to choose between plain text and an imported file.
+- Paste a URL to choose between plain text and a bookmark; bookmark cards fetch the page title and description.
 
-### 多维数据表
+### Data tables
 
-- 表格、看板、画廊、甘特/时间轴四种视图。
-- 自定义属性与字段类型，支持筛选、分组、排序、统计和行填色。
-- 看板按单选/人员字段分列；画廊与时间轴可直接打开记录详情。
-- 数据保存在独立的 `.sqlite` 文件中，可导入和导出 CSV。
+- Table, board, gallery and timeline views.
+- Custom properties and field types, with filtering, grouping, sorting, stats and row colors.
+- Boards group rows by a select or person field; galleries and timelines open a record's detail.
+- Data lives in a separate `.sqlite` file and imports and exports CSV.
 
-### 画板
+### Whiteboards
 
-- 内置基于 Excalidraw 的白板：图形、箭头、自由绘制、文字、便签、分区和图片。
-- 可作为页面中的块，也可保存为独立的 `.excalidraw` 文件。
-- 支持缩放、拖拽和大规模图形场景。
+- A built-in Excalidraw-based board: shapes, arrows, freehand drawing, text, sticky notes, frames and images.
+- Use it as a block inside a page, or keep it as a standalone `.excalidraw` file.
+- Zoom, drag and large scenes are supported.
 
-### 组织与同步
+### Organizing and syncing
 
-- 真实文件夹与嵌套目录，文档可置顶、收藏、移动和批量管理。
-- WebDAV 与 S3 兼容对象存储同步，支持手动上传、下载和双向同步。
-- 可选每五分钟自动同步；冲突保留云端副本，覆盖前备份本地文件。
-- 文档与文件夹加密：在「我的文档」中右键选择「加密」，输入密码后内容会用 AES-256-GCM 加密；之后需再次输入密码才能展开或打开，解密后可恢复到原位置。可在 设置 › 通用 中设置统一密码，加密时默认使用它，也可为单个项目单独设置。
-- 随机打开文档：在设置中勾选文档或文件夹，按 `Ctrl+Alt+R` 随机打开一篇。
-- 日历活动与日期提醒；提醒在应用内右上角弹窗显示。
-- 多语言界面、内置主题和自定义主题。
+- Real folders with nesting; pin, favorite, move and batch-manage documents.
+- Sync over WebDAV or S3-compatible object storage: upload, download and two-way sync on demand.
+- Optional automatic two-way sync every five minutes. Conflicts can keep both copies, prefer this computer, prefer the cloud, or let the newer one win; the local file is backed up before it is replaced.
+- **Overwrite cloud** uploads this whole library over the cloud's copy, and **Overwrite this computer** pulls the cloud's copy down over this one. Both ask first.
+- Duplicate detection: Settings › Documents › Duplicate documents finds documents with the same title and text, keeps the oldest of each group and moves the rest to the Trash.
+- Document and folder encryption: right-click › Encrypt in My documents, enter a password and the content is sealed with AES-256-GCM; enter it again to expand or open, and it can be restored to its place afterwards. A shared password can be set in Settings › General and used by default, with a separate one per item when needed.
+- Random document: pick documents or folders in Settings, then open one at random with `Ctrl+Alt+R`.
+- Calendar events and date reminders; reminders appear as a popup at the top right of the window.
+- A multilingual interface, bundled themes and custom themes.
 
-## 下载
+## Download
 
-最新版本与安装包：
+Latest release and installers:
 
 **https://github.com/Luziboo-Code/QuietNext/releases/latest**
 
-| 平台 | 安装包 | 系统要求 |
+| Platform | Package | Requirements |
 |---|---|---|
-| Windows x64 | `QuietNext-<version>-windows-x64-setup.exe` | Windows 10 1809 或更高 |
-| macOS | 从源码构建 | macOS 13 或更高 |
-| Linux | 从源码构建 | 现代 x86_64 桌面环境 |
+| Windows x64 | `QuietNext-<version>-windows-x64-setup.exe` | Windows 10 1809 or later |
+| macOS | Build from source | macOS 13 or later |
+| Linux | Build from source | A modern x86_64 desktop |
 
-### Windows 安装
+### Installing on Windows
 
-运行安装程序即可，无需管理员权限。默认安装到当前用户目录，并创建开始菜单快捷方式；卸载不会删除你的笔记库。
+Run the installer; no administrator rights are needed. It installs into your user folder and adds a Start menu shortcut, and uninstalling never deletes your library.
 
-如果首次运行时出现 SmartScreen 提示，选择「更多信息 → 仍要运行」。
+If SmartScreen appears on first launch, choose **More info → Run anyway**.
 
-## 数据与隐私
+## Data and privacy
 
-- 默认文档库位于 `文档/QuietNext`，可在首次启动时更改。
-- 元数据、历史版本和同步配置保存在文档库内的 `.quiet/` 目录。
-- 应用不包含遥测，不会上传文档内容。
-- 网络访问仅发生在你主动使用同步、远程图片、书签抓取或更新检查时。
-- WebDAV/S3 凭据只保存在本机配置中。
+- The library lives in `Documents/QuietNext` by default and can be changed on first launch.
+- Metadata, version history and sync settings live in the library's `.quiet/` folder.
+- The app has no telemetry and never uploads your documents.
+- Network access happens only when you use sync, remote images, bookmark fetching or update checks.
+- WebDAV and S3 credentials are stored in local configuration only.
 
-## 快速开始
+## Getting started
 
-### 运行发布版
+### Use a release build
 
-从 [Releases](https://github.com/Luziboo-Code/QuietNext/releases/latest) 下载 Windows 安装包并安装。首次启动可设置语言、文档库位置和快捷键。
+Download the Windows installer from [Releases](https://github.com/Luziboo-Code/QuietNext/releases/latest) and run it. The first launch asks for the language, the library location and your shortcuts.
 
-### 从源码运行
+### Run from source
 
-需要 Rust stable 工具链；Windows 还需要 Visual Studio Build Tools 与 Windows SDK。
+You need a stable Rust toolchain; on Windows also Visual Studio Build Tools and the Windows SDK.
 
 ```sh
 git clone https://github.com/Luziboo-Code/QuietNext.git
@@ -106,15 +114,15 @@ cd QuietNext
 cargo build --release --bin QuietNext
 ```
 
-生成 Windows 安装包：
+To build the Windows installer:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File packaging/windows/setup/build.ps1
+powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
 ```
 
-输出位于 `dist/`。
+The output goes to `dist/`.
 
-## 开发
+## Development
 
 ```sh
 scripts/check.sh
@@ -122,22 +130,22 @@ cargo test --bin QuietNext
 cargo clippy --all-targets -- -D warnings
 ```
 
-项目结构：
+Project layout:
 
 ```text
-crates/core/   文档引擎（模型、DocxXML、编辑核心、Markdown、文档库、数据库表）
-src/           GPUI 界面、编辑器、数据表、画板、日历、同步与设置
-packaging/     Windows/macOS/Linux 打包脚本
-docs/          架构、格式、主题与设计文档
+crates/core/   Document engine (model, DocxXML, editing core, Markdown, library, data tables)
+src/           GPUI interface, editor, data tables, whiteboards, calendar, sync and settings
+packaging/     Windows, macOS and Linux packaging scripts
+docs/          Architecture, format, theme and design documents
 ```
 
-更多说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [CONTRIBUTING.md](CONTRIBUTING.md) for more.
 
-## 许可
+## License
 
-代码以 [MIT](LICENSE) 许可发布。第三方代码、字体和图标见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+The code is released under the [MIT](LICENSE) license. Third-party code, fonts and icons are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
-部分图标与品牌资源不属于 MIT 许可范围。若你要再分发或创建衍生版本，请阅读 [THIRD_PARTY.md](THIRD_PARTY.md)，并替换受限图标与品牌名称。
+Some icons and brand assets are outside the MIT license. If you redistribute the app or build on it, read [THIRD_PARTY.md](THIRD_PARTY.md) and replace the restricted icons and the brand name.
 
 ---
 

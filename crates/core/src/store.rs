@@ -280,6 +280,29 @@ pub struct TrashEntry {
 /// The 回收站 is emptied after 30 days.
 pub const TRASH_DAYS: u64 = 30;
 
+/// Documents that hold the same note: same title and same plain text. The
+/// first id of each group (by creation time, oldest first) is the one kept.
+pub fn duplicate_groups(entries: &[Entry]) -> Vec<Vec<String>> {
+    use std::collections::HashMap;
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut seen: HashMap<(String, String), Vec<&Entry>> = HashMap::new();
+    for e in entries.iter().filter(|e| e.meta.folder.is_none()) {
+        let (title, body) = (norm(&e.title), norm(&e.body));
+        // An empty note is not a duplicate of another empty one.
+        if title.is_empty() && body.is_empty() { continue }
+        seen.entry((title, body)).or_default().push(e);
+    }
+    let mut out: Vec<Vec<String>> = seen.into_values()
+        .filter(|g| g.len() > 1)
+        .map(|mut g| {
+            g.sort_by_key(|e| (e.meta.created, e.id.clone()));
+            g.into_iter().map(|e| e.id.clone()).collect()
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub id: String,
@@ -1801,8 +1824,11 @@ impl Store {
 
     fn write_doc_against(&mut self, id: &str, doc: &Document, disk: Option<String>, overwrite: bool) -> Result<Meta> {
         let (xml, copies) = self.serialize_with_copies(id, doc, disk.as_deref());
-        if !overwrite && let Some(previous) = self.loaded.borrow().get(id) {
-            let disk = disk.as_deref().ok_or_else(|| anyhow::anyhow!("文档文件已不在原处，可能已被移动或删除"))?;
+        // A file that is no longer on disk has nothing left to protect: write
+        // it back instead of refusing the save forever. Otherwise the document
+        // could never be saved, deleted or closed (a copy restored into a
+        // library whose file was moved away, say).
+        if !overwrite && let Some(previous) = self.loaded.borrow().get(id) && let Some(disk) = disk.as_deref() {
             let message = if self.index.get(id).is_some_and(Meta::local) { "文件已在别处被修改，未覆盖磁盘内容。请另存副本或重新打开文件" } else { "文档已被另一个实例修改，未覆盖磁盘内容。请另存副本或重新载入磁盘版本" };
             anyhow::ensure!(disk == previous || disk == xml, "{message}");
         }
@@ -3199,6 +3225,45 @@ mod tests {
         assert!(s.create_from(&doc("new")).is_err());
         assert!(s.delete(&id, None).is_err());
         assert_eq!(s.list().len(), 1);
+    }
+
+    /// A document whose file was moved away from the library (a copy restored
+    /// into a library, or the file deleted outside the app) must still be
+    /// saveable: otherwise it can never be edited, deleted or closed.
+    #[test]
+    fn a_missing_file_is_written_back_instead_of_blocking_every_save() {
+        let lib = Lib::new("missing-file");
+        let mut s = lib.open();
+        let id = s.create_from(&doc("restored")).unwrap();
+        // Open it so the store remembers what it read, then lose the file.
+        let opened = s.load_for_edit(&id, false).unwrap();
+        let path = s.file_path(&id).unwrap();
+        crate::vfs::remove_file(&path).unwrap();
+        assert!(!path.fs_exists());
+
+        s.save_editor(&id, &opened).expect("a missing file must not block the save");
+        assert!(path.fs_exists(), "the document is written back");
+        assert_eq!(s.load(&id).unwrap().title.text, "restored");
+    }
+
+    /// Duplicates are the same title and text; the oldest of each group is the
+    /// one kept, and an empty note never pairs with another.
+    #[test]
+    fn duplicate_groups_keep_the_oldest_of_each_note() {
+        let entry = |id: &str, title: &str, body: &str, created: u64| Entry {
+            id: id.into(), meta: Meta { created, ..Default::default() }, title: title.into(), icon: None,
+            body: body.into(), reminders: vec![], links: vec![],
+        };
+        let entries = vec![
+            entry("b", "Same", "text here", 200),
+            entry("a", "Same", "text   here", 100),
+            entry("c", "Same", "text here", 300),
+            entry("d", "Other", "text here", 100),
+            entry("e", "", "", 100),
+            entry("f", "", "", 200),
+        ];
+        let groups = super::duplicate_groups(&entries);
+        assert_eq!(groups, vec![vec!["a".to_string(), "b".into(), "c".into()]]);
     }
 
     #[test]

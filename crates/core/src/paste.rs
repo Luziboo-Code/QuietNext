@@ -1105,6 +1105,15 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
             i += n;
             continue;
         }
+        // A line that is only `[name](path)` pointing at a file in the library
+        // is an attachment written by our own Markdown save: it comes back as
+        // a file card, not as a link to retype.
+        if off.file && let Some((name, src, view)) = file_link_line(body) {
+            let f = crate::model::FileBlock { src_kind: "path".into(), src: src.to_string(), name: name.to_string(), view };
+            out.push(Block::new(BlockKind::File(f), RichText::default()));
+            i += 1;
+            continue;
+        }
         if off.file && let Some((alt, src, width)) = image_line(body).map(|(a, s)| (md_inline(a).text, s.to_string(), None)).or_else(|| html_image_line(body)) {
             let caption = (off.alt && !alt.is_empty()).then_some(alt);
             let mut b = Block::new(
@@ -1121,6 +1130,24 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
         i += 1;
     }
     out
+}
+
+/// `[name](src "preview")` filling the whole line, its src a path to a file
+/// (not a URL): our Markdown save writes an attachment this way. The optional
+/// `"preview"` title carries 预览视图, which Markdown has nowhere else to say.
+fn file_link_line(s: &str) -> Option<(&str, &str, crate::model::FileView)> {
+    use crate::model::FileView;
+    let rest = s.strip_prefix('[')?;
+    let (name, tail) = rest.split_once("](")?;
+    let inner = tail.strip_suffix(')')?;
+    let (src, view) = match inner.strip_suffix(" \"preview\"") {
+        Some(src) => (src, FileView::Preview),
+        None => (inner, FileView::Card),
+    };
+    if name.is_empty() || src.is_empty() || src.contains([')', '<', '>', '\n']) { return None }
+    // A bare URL is a link, never an attachment.
+    if src.contains("://") || src.starts_with("mailto:") || src.starts_with("quiet-wiki:") { return None }
+    Some((name.trim_matches('\\'), src, view))
 }
 
 /// `![alt](src "title")` filling the whole line: its alt and src.
@@ -1781,9 +1808,36 @@ mod tests {
         assert!(t.spans().any(|(_, m)| m.italic), "{t:?}");
     }
 
+    /// An attachment our Markdown save wrote as `[name](path)` reads back as
+    /// the file card it was, not as a line of link text.
     #[test]
-    fn math_delimiters_and_latex_line_breaks() {
-        let t = super::md_inline("Total: $x / 2$; tax($7$) not math, matrix $a \\\\ b$ is.");
+    fn an_attachment_line_reads_back_as_a_file_block() {
+        use crate::model::BlockKind;
+        let off = super::Off { file: true, alt: true, ..Default::default() };
+        let blocks = super::markdown_to_blocks("[合同 v2.pdf](.assets/files/a1/合同 v2.pdf \"preview\")\n", off);
+        match blocks.as_slice() {
+            [b] => match &b.kind {
+                BlockKind::File(f) => {
+                    assert_eq!(f.name, "合同 v2.pdf");
+                    assert_eq!(f.src, ".assets/files/a1/合同 v2.pdf");
+                    assert_eq!(f.view, crate::model::FileView::Preview);
+                }
+                other => panic!("not a file block: {other:?}"),
+            },
+            other => panic!("not one block: {other:?}"),
+        }
+        // Without the title it is a card.
+        let card = super::markdown_to_blocks("[a.pdf](.assets/files/a1/a.pdf)\n", off);
+        assert!(matches!(card.first().map(|b| &b.kind), Some(BlockKind::File(f)) if f.view == crate::model::FileView::Card));
+        // A web link stays a link, and so does a line with words around it.
+        let link = super::markdown_to_blocks("[docs](https://example.com/a.pdf)\n", off);
+        assert!(!matches!(link.first().map(|b| &b.kind), Some(BlockKind::File(_))));
+        let mixed = super::markdown_to_blocks("see [a.pdf](.assets/files/a1/a.pdf)\n", off);
+        assert!(!matches!(mixed.first().map(|b| &b.kind), Some(BlockKind::File(_))));
+    }
+
+    #[test]
+    fn math_delimiters_and_latex_line_breaks() {        let t = super::md_inline("Total: $x / 2$; tax($7$) not math, matrix $a \\\\ b$ is.");
         let equations: Vec<_> = t.spans().filter_map(|(_, m)| m.inline.as_ref().and_then(|i| i.equation().map(str::to_string))).collect();
         assert_eq!(equations, vec!["x / 2", "a \\\\ b"]);
     }
