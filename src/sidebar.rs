@@ -14,10 +14,12 @@ use gpui::{prelude::FluentBuilder, *};
 const ROW_MENU_W: f32 = 180.;
 const ROW_ITEM: f32 = crate::ui::MENU_ROW_H;
 const ROW_DIVIDER: f32 = 11.;
-const ROW_ITEMS: usize = 11;
+const ROW_ITEMS: usize = 12;
 const ROW_DIVIDERS: usize = 2;
-const DOWNLOAD_INDEX: usize = 6;
+const DOWNLOAD_INDEX: usize = 7;
 const DIVIDERS_BEFORE_DOWNLOAD: usize = 1;
+/// 评分 sits directly above 下载; its submenu opens one row higher.
+const RATING_INDEX: usize = 6;
 
 const fn row_menu_height(items: usize, dividers: usize) -> f32 {
     2. + crate::ui::MENU_PAD_Y * 2. + items as f32 * ROW_ITEM + dividers as f32 * ROW_DIVIDER
@@ -27,8 +29,12 @@ const fn row_sub_top(menu_top: f32) -> f32 {
     menu_top + DOWNLOAD_INDEX as f32 * ROW_ITEM + DIVIDERS_BEFORE_DOWNLOAD as f32 * ROW_DIVIDER
 }
 
-const _: () = assert!(row_menu_height(ROW_ITEMS, ROW_DIVIDERS) == 388.);
-const _: () = assert!(row_sub_top(0.) == 203.);
+const _: () = assert!(row_menu_height(ROW_ITEMS, ROW_DIVIDERS) == 420.);
+const _: () = assert!(row_sub_top(0.) == 235.);
+/// 评分's submenu starts level with its row.
+const fn row_rating_top(menu_top: f32) -> f32 {
+    menu_top + RATING_INDEX as f32 * ROW_ITEM + DIVIDERS_BEFORE_DOWNLOAD as f32 * ROW_DIVIDER
+}
 
 /// Sidebar geometry (measured from the window edge), shared by the
 /// document sidebar and 设置's: selection pills start 14pt in, every row is
@@ -570,7 +576,7 @@ impl Workspace {
                     if batch && !w.batch.as_ref().is_some_and(|b| b.contains(&id2)) && !w.toggle_check(&id2) {
                         return;
                     }
-                    w.row_menu = Some(RowMenu { id: id2.clone(), pos: ev.position, corner: Anchor::TopLeft, sub: false, batch });
+                    w.row_menu = Some(RowMenu { id: id2.clone(), pos: ev.position, corner: Anchor::TopLeft, sub: false, rate: false, batch });
                     cx.notify();
                 }),
             )
@@ -610,7 +616,7 @@ impl Workspace {
                     // Hang the menu from the button; a negative x marks "from the button".
                     let b = lookup.borrow().get(&slot2).copied();
                     let pos = b.map_or(ev.position, |b| point(-b.left() - px(1.), b.top()));
-                    w.row_menu = Some(RowMenu { id: id.clone(), pos, corner: Anchor::TopLeft, sub: false, batch: false });
+                    w.row_menu = Some(RowMenu { id: id.clone(), pos, corner: Anchor::TopLeft, sub: false, rate: false, batch: false });
                     cx.notify();
                 }),
             )
@@ -776,6 +782,12 @@ impl Workspace {
                 })
             })
             .child(title)
+            // 评分: a marked page keeps a quiet star at the row's end, so the
+            // sidebar reads at a glance without a column of its own. The title's
+            // `give` above carries it left as the floating controls fade in.
+            .when(!folder && e.meta.rating > 0 && batch.is_none() && !renaming, |d| d.child(
+                icon("star", 12., Theme::rating()).mr(px(2.)).flex_none(),
+            ))
             // A folder's "…", "new folder" and "+" sit in the same columns as the header's
             // 批量操作, 新建文件夹 and 新建文档.
             .when(float, |d| {
@@ -791,7 +803,7 @@ impl Workspace {
         if !m.batch && self.entries.iter().any(|e| e.id == m.id && e.meta.mounted()) { return self.mounted_row_menu(m, cx); }
         if !m.batch && self.entries.iter().any(|e| e.id == m.id && e.meta.folder.is_some()) { return self.folder_row_menu(m, cx); }
         if !m.batch && self.entries.iter().any(|e| e.id == m.id && e.meta.local()) { return self.local_row_menu(m, cx); }
-        let Some((pinned, starred)) = self.entries.iter().find(|e| e.id == m.id).map(|e| (e.meta.pinned, e.meta.starred > 0)) else { return vec![] };
+        let Some((pinned, starred, rating)) = self.entries.iter().find(|e| e.id == m.id).map(|e| (e.meta.pinned, e.meta.starred > 0, e.meta.rating)) else { return vec![] };
         // The context menu: rows on the quiet hover fill.
         let item_c = |id: &'static str, ic: &'static str, label: &'static str, color: Hsla, icon_color: Hsla| {
             let g = SharedString::from(id);
@@ -826,16 +838,27 @@ impl Workspace {
                     .into_any_element(),
             ];
         }
-        // Hovering 下载 opens its submenu; hovering any other item closes it.
+        // Hovering 下载 or 评分 opens its submenu; hovering any other item closes both.
         let set_sub = |open: bool| {
             cx.listener(move |w: &mut Workspace, hovered: &bool, _, cx| {
                 if let Some(m) = w.row_menu.as_mut().filter(|m| *hovered && m.sub != open) {
                     m.sub = open;
+                    m.rate = false;
+                    cx.notify();
+                }
+            })
+        };
+        let set_rate = |open: bool| {
+            cx.listener(move |w: &mut Workspace, hovered: &bool, _, cx| {
+                if let Some(m) = w.row_menu.as_mut().filter(|m| *hovered && m.rate != open) {
+                    m.rate = open;
+                    m.sub = false;
                     cx.notify();
                 }
             })
         };
         let (dup, mv, path, pin, star, dl, ren, del) = (m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone());
+        let rate = m.id.clone();
         let pdf = m.id.clone();
         let new_window = m.id.clone();
         let split = m.id.clone();
@@ -908,6 +931,13 @@ impl Workspace {
                 item("rm-star", if starred { "star-off" } else { "star" }, if starred { crate::settings::text("取消收藏") } else { crate::settings::tr("收藏", "Add to favorites") })
                     .on_hover(set_sub(false))
                     .on_click(cx.listener(move |w, _, _, cx| w.toggle_star(&star, cx))),
+            )
+            .child(
+                // 评分: the reader's own mark, a submenu of the five stars.
+                item("rm-rate", "star", crate::settings::text("评分"))
+                    .when(m.rate, |d| d.bg(Theme::fill_hover()))
+                    .child(icon("chevron-right", 10., Theme::icon()))
+                    .on_hover(set_rate(true)),
             )
             .child(divider())
             .child(
@@ -990,6 +1020,62 @@ impl Workspace {
             );
         } else {
             self.row_sub_bounds.set(None);
+        }
+        // 评分's submenu: the five marks and 清除, opening beside the row.
+        if m.rate {
+            let record = self.row_sub_bounds.clone();
+            record.set(None);
+            let top = row_rating_top(menu_top);
+            let menu_w = self.row_menu_w.get().unwrap_or(ROW_MENU_W);
+            let left = match corner {
+                Anchor::TopRight | Anchor::BottomRight => origin.x - px(menu_w),
+                _ => origin.x,
+            };
+            let x = left + px(menu_w + 4.);
+            let mark = rate.clone();
+            let mut sub = popover().id("rm-rating-menu").occlude().min_w(px(132.)).px(px(5.)).py(px(crate::ui::MENU_PAD_Y))
+                .child(canvas(move |b, _, _| record.set(Some(b)), |_, _, _, _| {}).absolute().inset_0());
+            let star_row = |value: u8| {
+                let mut stars = div().flex().items_center().gap(px(2.));
+                for s in 1u8..=5 {
+                    stars = stars.child(icon("star", 13., if s <= value { Theme::rating() } else { Theme::text_placeholder() }));
+                }
+                stars
+            };
+            for value in 1u8..=5 {
+                let g = SharedString::from(format!("rm-rate-{value}"));
+                let target = mark.clone();
+                let label = crate::localized_format!("{} 星", "{} stars", value);
+                sub = sub.child(
+                    crate::ui::menu_row(g.clone(), g.clone())
+                        .child(star_row(value))
+                        .child(div().flex_1())
+                        .child(div().text_size(px(11.)).text_color(Theme::text_caption()).child(label))
+                        .when(rating == value, |d| d.child(crate::ui::menu_glyph("check", 13., g.clone())))
+                        .on_click(cx.listener(move |w, _, _, cx| {
+                            w.set_rating(&target, value, cx);
+                            w.row_menu = None;
+                            cx.notify();
+                        })),
+                );
+            }
+            if rating > 0 {
+                let g = SharedString::from("rm-rate-clear");
+                let target = mark.clone();
+                sub = sub.child(div().mx(px(8.)).my(px(5.)).h(px(1.)).bg(Theme::line_border()))
+                    .child(crate::ui::menu_row(g.clone(), g.clone()).child(icon("x", 14., Theme::icon()))
+                        .child(crate::settings::text("清除评分"))
+                        .on_click(cx.listener(move |w, _, _, cx| {
+                            w.set_rating(&target, 0, cx);
+                            w.row_menu = None;
+                            cx.notify();
+                        })));
+            }
+            out.push(
+                deferred(anchored().anchor(Anchor::TopLeft).position(point(x, px(top))).snap_to_window_with_margin(px(8.)).child(sub))
+                    .with_priority(2)
+                    .into_any_element(),
+            );
         }
         out
     }

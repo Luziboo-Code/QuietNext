@@ -1161,7 +1161,7 @@ impl Workspace {
         } else {
             let sel = browsers.iter().position(|b| *b == p.browser).map_or(0, |i| i + 1);
             let labels: Vec<&'static str> = std::iter::once(tr("系统默认", "Default")).chain(browsers.iter().copied()).collect();
-            vec![row(tr("打开链接", "Open links"), desc(tr("点击链接时用哪个浏览器打开；网页搜索也用它。", "Which browser a link opens in; “Web search” uses it too.")), {
+            vec![row(tr("打开链接", "Open links"), desc(tr("链接与网页搜索使用的浏览器。", "The browser that opens links and web searches.")), {
                 self.select("browser", labels, sel, |w, i, cx| {
                     let app = crate::settings::browser_at(i);
                     w.set_pref(|p| p.browser = app.clone(), cx)
@@ -1178,36 +1178,36 @@ impl Workspace {
                         .relative()
                         .on_click(cx.listener(move |w, _, _, cx| { w.pref_menu = None; w.lang_menu = if w.lang_menu.is_some() { None } else { Some(current) }; cx.notify(); }))
                 }).into_any_element(),
-                row(tr("启动时打开", "On launch"), desc(tr("上次阅读的文档，或主页。", "The document read last, or the home page.")),
+                row(tr("启动时打开", "On launch"), desc(tr("启动后显示上次的文档或主页。", "Opens the last document or the home page.")),
                     segmented("pref-start", &[tr("上次文档", "Last document"), tr("主页", "Home page")], p.start_home as usize,
                         |w, i, cx| w.set_pref(|p| p.start_home = i == 1, cx), cx)).into_any_element(),
-                row(tr("自动下载网络图片", "Download web images"), desc(tr("关闭后不联网，网络图片显示为占位，点击单独加载。", "When off the app stays offline; web images show a placeholder you can click to load.")),
+                row(tr("自动下载网络图片", "Download web images"), desc(tr("关闭后文档不联网，网络图片点击时才加载。", "When off, web images load only when clicked.")),
                     switch("pref-remote", p.remote_images).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.remote_images = !p.remote_images, cx)))).into_any_element(),
-                row(tr("自动检查更新", "Check for updates automatically"), desc(tr("只读取一份版本信息，不发送任何数据；新版本由你决定何时下载安装。", "Reads a version file and sends nothing about you; you decide when to download and install.")),
+                row(tr("自动检查更新", "Check for updates automatically"), desc(tr("在后台检查新版本，由你决定何时安装。", "Checks for new versions in the background; you choose when to install.")),
                     switch("pref-update", p.auto_update).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.auto_update = !p.auto_update, cx)))).into_any_element(),
-                row(tr("退格键回到标题", "Backspace returns to title"), desc(tr("在正文开头按退格键时回到标题，第一段文字并入标题。关闭后光标留在正文。", "Backspace at the start of the body moves to the title, joining the first paragraph to it. When off the caret stays in the body.")),
+                row(tr("退格键回到标题", "Backspace returns to title"), desc(tr("在正文开头按退格键回到标题。", "Backspace at the start of the body returns to the title.")),
                     switch("pref-backspace-title", p.backspace_to_title).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.backspace_to_title = !p.backspace_to_title, cx)))).into_any_element(),
-                row(tr("保留空行", "Keep blank lines"), desc(tr("Markdown 文档中的空行不再自动合并；关闭后空行会被压缩。", "Blank lines in Markdown documents are kept; when off they are collapsed.")),
+                row(tr("保留空行", "Keep blank lines"), desc(tr("Markdown 文档中保留连续空行。", "Keeps blank lines in Markdown documents.")),
                     switch("pref-blank-lines", p.keep_blank_lines).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.keep_blank_lines = !p.keep_blank_lines, cx)))).into_any_element(),
-                row(tr("统一加密密码", "Unified encryption password"), desc(tr("开启后加密时默认使用这个密码，也可以为单个项目单独设置。密码只保存在这台电脑。", "When on, encryption uses this password by default; individual items can still use their own. Stored on this computer only.")),
+                row(tr("统一加密密码", "Unified encryption password"), desc(tr("加密时默认使用此密码，并保存在本机。", "Encryption uses this password by default; it stays on this computer.")),
                     div().flex().items_center().gap(px(8.))
                         .child(switch("pref-unified-password", p.unified_password_on).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.unified_password_on = !p.unified_password_on, cx))))
                         .child(button("set-unified-password", tr("设置密码", "Set password")).on_click(cx.listener(|w, _, window, cx| w.begin_set_unified(window, cx)))))
                     .into_any_element(),
                 // The key as bound (Ctrl+N off macOS, or the user's own), in every language's text.
-                row(tr("快捷新建默认类型", "Quick new (⌘N)").replace("⌘N", new_key), Some(tr("⌘N 新建时创建的类型；「记住上次」沿用你上次从新建菜单选的类型。", "What ⌘N creates; “Last used” repeats the type you last picked from the New menu.").replace("⌘N", new_key).into()), {
+                row(tr("快捷新建默认类型", "Quick new (⌘N)").replace("⌘N", new_key), Some(tr("⌘N 新建的内容；「记住上次」沿用上次的选择。", "What ⌘N creates; “Last used” repeats the last choice.").replace("⌘N", new_key).into()), {
                     let sel = match p.new_default.as_str() { "doc" => 1, "markdown" => 2, _ => 0 };
                     self.select("quick-new", vec![tr("记住上次", "Last used"), tr("文档", "Document"), "Markdown"], sel,
                         |w, i, cx| w.set_pref(|p| p.new_default = ["", "doc", "markdown"][i].into(), cx), cx)
                 }).into_any_element(),
                 // 网页搜索 opens the selection in the browser; which site is the
                 // user's habit, so it is a preference rather than a constant.
-                row(tr("网页搜索", "Web search"), desc(tr("选中文字后「网页搜索」用哪个网站。", "Which site “Web search” opens the selected text in.")), {
+                row(tr("网页搜索", "Web search"), desc(tr("搜索选中文字时使用的网站。", "The site used to search selected text.")), {
                     let sel = match p.search_engine.as_str() { "baidu" => 1, "bing" => 2, "duckduckgo" => 3, _ => 0 };
                     self.select("search-engine", vec!["Google", tr("百度", "Baidu"), "Bing", "DuckDuckGo"], sel,
                         |w, i, cx| w.set_pref(|p| p.search_engine = ["", "baidu", "bing", "duckduckgo"][i].into(), cx), cx)
                 }).into_any_element(),
-                row(tr("随机打开文档", "Random document"), desc(tr("从勾选的文件夹或文档中随机打开一篇；没有勾选时从全部文档中随机选择。", "Open a random document from the selected folders and documents; with none selected, from the whole library.")),
+                row(tr("随机打开文档", "Random document"), desc(tr("在所选范围内随机打开一篇。", "Opens a random document from the chosen scope.")),
                     button("random-settings", tr("选择范围", "Choose scope")).on_click(cx.listener(|w, _, _, cx| w.open_settings(Page::Random, cx)))).into_any_element(),
             ].into_iter().chain(links).collect()))
             .into_any_element()
@@ -1294,7 +1294,7 @@ impl Workspace {
                 .into_any_element());
         }
         let summary = if p.random_ids.is_empty() {
-            tr("未选择时从全部文档中随机打开。", "With nothing selected, a random document from the whole library opens.").to_string()
+            tr("未选择时从全部文档中随机打开。", "Nothing checked means the whole library.").to_string()
         } else {
             format!("{} {}", tr("已选择", "Selected"), p.random_ids.len())
         };
@@ -1308,7 +1308,7 @@ impl Workspace {
                 })))
                 .child(button("random-none", tr("清空", "Clear")).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.random_ids.clear(), cx)))))
             .child(div().px(px(4.)).text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption())
-                .child(format!("{} · {}", summary, tr("勾选文件夹会包含其中内容。", "Selecting a folder includes everything inside."))))
+                .child(format!("{} · {}", summary, tr("文件夹会连同其中的文档一起勾选。", "A folder includes the documents inside."))))
             .child(if rows.is_empty() {
                 div().text_size(px(13.)).text_color(Theme::text_caption()).child(tr("没有匹配的文档", "No matching documents"))
             } else {
@@ -1334,16 +1334,16 @@ impl Workspace {
         }
         let quote_list = if quotes.is_empty() {
             div().px(px(14.)).py(px(12.)).text_size(px(theme::ui_font_small())).text_color(Theme::text_caption())
-                .child(tr("还没有金句。每日一句会从这里的金句里取；为空时改用「随机打开」勾选文档中的句子。", "No sentences yet. Daily sentence draws from these; when empty it uses sentences from the documents checked under Random.")).into_any_element()
+                .child(tr("还没有金句。为空时，每日一句取所选文档中的句子。", "No sentences yet. When empty, Daily sentence draws from the selected documents.")).into_any_element()
         } else {
             div().w_full().flex().flex_col().children(quotes).into_any_element()
         };
         div().w_full().flex().flex_col().gap(px(28.))
             .child(group(None, vec![
-                row(tr("展示内容", "Kind"), desc(tr("每日一句取一句金句；每日一篇取一篇文章（或其中最长的段落）。", "Daily sentence shows one sentence; Daily note shows one article (or its longest paragraph).")),
+                row(tr("展示内容", "Kind"), desc(tr("每日一句展示一句金句，每日一篇展示一篇文章或其最长段落。", "Daily sentence shows one sentence; Daily note shows an article or its longest paragraph.")),
                     segmented("daily-kind", &[tr("每日一句", "Sentence"), tr("每日一篇", "Note")], if kind == crate::daily::Kind::Note { 1 } else { 0 },
                         |w, i, cx| w.set_daily_kind(i, cx), cx)).into_any_element(),
-                row(tr("打开每日", "Show 每日"), desc(tr("主页工具栏的「每日」按钮会全屏展示这里的内容。", "The 每日 button on the home toolbar shows this full screen.")),
+                row(tr("打开每日", "Show 每日"), desc(tr("全屏展示每日内容。", "Shows the daily content full screen.")),
                     button("daily-open", tr("打开", "Open")).on_click(cx.listener(|w, _, _, cx| w.open_daily(cx)))).into_any_element(),
             ]))
             .child(div().flex().flex_col().gap(px(10.)).w_full()
@@ -1356,7 +1356,7 @@ impl Workspace {
                     .child(if crate::shortcuts::mac() { tr("回车换行，⌘↩ 添加", "Enter for a new line, ⌘↩ to add") } else { tr("回车换行，Ctrl + Enter 添加", "Enter for a new line, Ctrl + Enter to add") }))
                 .child(group(None, vec![quote_list])))
             .child(div().px(px(4.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption())
-                .child(tr("每日一篇从「随机打开」勾选的文档中挑选；未勾选时从整个文档库挑选。", "Daily note picks from the documents checked under Random, or the whole library when nothing is checked.")))
+                .child(tr("每日一篇从所选文档中挑选，未选择时用整个文档库。", "Daily note draws from the selected documents, or the whole library when none are chosen.")))
             .into_any_element()
     }
 
@@ -1419,19 +1419,19 @@ impl Workspace {
                         segmented("appearance", &[tr("跟随系统", "System"), tr("浅色", "Light"), tr("深色", "Dark")], at,
                             |w, i, cx| w.set_pref(|p| p.appearance = ["", "light", "dark"][i].into(), cx), cx)
                     }).into_any_element(),
-                    row(tr("动画", "Animation"), Some(tr("克制：切换即时，只有拖拽带动画。丰富：展开收起、选中和悬停也带动画。", "Low: switching is instant, only dragging animates. High: folding, selection and hover animate too.").into()),
+                    row(tr("动画", "Animation"), Some(tr("克制：只有拖拽带动画。丰富：展开、选中与悬停也带动画。", "Low: only dragging animates. High: folding, selection and hover animate too.").into()),
                         segmented("motion", &[tr("克制", "Low"), tr("丰富", "High")], usize::from(prefs().motion == "high"),
                             |w, i, cx| w.set_pref(|p| p.motion = ["", "high"][i].into(), cx), cx)).into_any_element(),
                     // 窗口背景: the sidebar sits on the desktop material by
                     // default; a busy wallpaper behind it can be distracting.
-                    row(tr("窗口背景", "Window background"), Some(tr("默认让侧栏透出桌面的毛玻璃。开启后整个窗口不透明，背景里动的东西不会透进来。", "By default the sidebar shows the desktop through a frosted surface. Turn this on for an opaque window.").into()),
+                    row(tr("窗口背景", "Window background"), Some(tr("默认让侧栏透出桌面的毛玻璃，开启后整窗不透明。", "The sidebar shows the desktop through frosted glass; on, the whole window is opaque.").into()),
                         switch("pref-opaque", prefs().opaque_window).on_click(cx.listener(|w, _, window, cx| {
                             w.set_pref(|p| p.opaque_window = !p.opaque_window, cx);
                             window.refresh();
                         }))).into_any_element(),
                     // 页宽设置: the default for documents that have not picked
                     // their own width; the document menu still overrides it.
-                    row(tr("页宽设置", "Page width"), Some(tr("设置文档默认页面宽度", "Setting the document width. ").into()), {
+                    row(tr("页宽设置", "Page width"), Some(tr("新文档的默认页宽。", "The default page width for new documents.").into()), {
                         let sel = match prefs().page_width.as_str() { "wide" => 1, "full" => 2, _ => 0 };
                         segmented("page-width", &[tr("默认", "Default"), tr("较宽", "Wide"), tr("全宽", "Full")], sel,
                             |w, i, cx| w.set_pref(|p| p.page_width = ["", "wide", "full"][i].into(), cx), cx)
@@ -1445,12 +1445,12 @@ impl Workspace {
                     }).into_any_element(),
                     // 界面字体: the chrome — sidebar, menus, this page.
                     self.font_row(FontTarget::Ui, tr("界面字体", "Interface font"),
-                        tr("侧栏、菜单和设置页用这个字体；文档用下面的「文档字体」。", "The sidebar, menus and settings use it; the note has its own below."), cx).into_any_element(),
+                        tr("用于侧栏、菜单与设置页。", "Used by the sidebar, menus and settings."), cx).into_any_element(),
                     row(tr("文档主题", "Document theme"), None, picker).into_any_element(),
                     // 文档字体: every family the system has, for the note's
                     // body text and headings (code keeps the theme's).
                     self.font_row(FontTarget::Doc, tr("文档字体", "Document font"),
-                        tr("正文和标题用这个字体，代码块仍用主题的等宽字体。", "Body text and headings use it; code keeps the theme's monospace face."), cx).into_any_element(),
+                        tr("用于正文与标题；代码沿用主题的等宽字体。", "Used by body text and headings; code keeps the theme's monospace face."), cx).into_any_element(),
                     sample.into_any_element(),
                 ].into_iter().chain(THEME_CSS.then(|| {
                     row(tr("主题 CSS", "Theme CSS"), Some(where_),
@@ -1477,16 +1477,16 @@ impl Workspace {
         let sel = match p.review_retention { 85 => 0, 95 => 2, _ => 1 };
         div().w_full().flex().flex_col().gap(px(28.))
             .child(group(None, vec![
-                row(tr("每日新卡片", "New cards per day"), desc(tr("每天最多引入多少张新卡片；0 表示不引入新卡片。", "How many new cards to introduce each day; 0 turns new cards off.")),
+                row(tr("每日新卡片", "New cards per day"), desc(tr("每天最多引入的新卡片数，0 为关闭。", "The most new cards introduced each day; 0 turns them off.")),
                     stepper(("review-new-minus", "review-new-plus"), p.review_new_per_day, true, cx)).into_any_element(),
-                row(tr("每日复习上限", "Daily review limit"), desc(tr("一天最多复习多少张，达到后当天不再安排。", "The most reviews in one day; when reached, nothing more is scheduled that day.")),
+                row(tr("每日复习上限", "Daily review limit"), desc(tr("每天最多复习的卡片数。", "The most cards reviewed each day.")),
                     stepper(("review-max-minus", "review-max-plus"), p.review_max_per_day, false, cx)).into_any_element(),
-                row(tr("目标记忆率", "Target retention"), desc(tr("越高复习越频繁，间隔越短。", "Higher targets review more often, with shorter intervals.")),
+                row(tr("目标记忆率", "Target retention"), desc(tr("越高，复习越频繁，间隔越短。", "Higher targets review more often, at shorter intervals.")),
                     segmented("review-retention", &["85%", "90%", "95%"], sel,
                         |w, i, cx| w.set_pref(|p| p.review_retention = [85, 90, 95][i], cx), cx)).into_any_element(),
-                row(tr("打开复习", "Open review"), desc(tr("查看卡片和今天的复习进度。", "See your cards and today's progress.")),
+                row(tr("打开复习", "Open review"), desc(tr("卡片与今天的复习进度。", "Cards and today's progress.")),
                     button("open-review", tr("打开", "Open")).on_click(cx.listener(|w, _, _, cx| w.show_view(View::Review, cx)))).into_any_element(),
-                row(tr("AI 生成卡片设置", "AI card settings"), desc(tr("接口、模型和密钥的配置已移到「AI 配置」页；AI 助手也使用这里。", "The endpoint, model and key moved to the AI configuration page; the AI assistant uses them too.")),
+                row(tr("AI 生成卡片设置", "AI card settings"), desc(tr("接口、模型与密钥在「AI 配置」中设置。", "The endpoint, model and key are set in AI configuration.")),
                     button("open-ai-settings", tr("打开", "Open")).on_click(cx.listener(|w, _, _, cx| w.open_settings(Page::Ai, cx)))).into_any_element(),
             ]))
             .child(div().px(px(4.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption())
@@ -1500,11 +1500,11 @@ impl Workspace {
         let field = |e: Entity<TextField>| div().w(px(260.)).h(px(30.)).px(px(8.)).flex().items_center().rounded(px(8.)).bg(Theme::fill_hover()).child(e);
         div().w_full().flex().flex_col().gap(px(28.))
             .child(group(None, vec![
-                row(tr("接口地址", "Endpoint"), desc(tr("OpenAI 兼容接口，例如 https://api.openai.com/v1 或 https://api.deepseek.com。", "An OpenAI-compatible endpoint, such as https://api.openai.com/v1 or https://api.deepseek.com.")),
+                row(tr("接口地址", "Endpoint"), desc(tr("OpenAI 兼容接口，例如 https://api.openai.com/v1。", "An OpenAI-compatible endpoint, such as https://api.openai.com/v1.")),
                     field(self.ai_base_field.clone())).into_any_element(),
-                row(tr("模型", "Model"), desc(tr("例如 gpt-4o-mini、deepseek-chat。", "For example gpt-4o-mini, deepseek-chat.")),
+                row(tr("模型", "Model"), desc(tr("例如 gpt-4o-mini 或 deepseek-chat。", "For example gpt-4o-mini or deepseek-chat.")),
                     field(self.ai_model_field.clone())).into_any_element(),
-                row(tr("API 密钥", "API key"), desc(tr("只保存在这台电脑上，不随文档库同步；仅发送给你填写的接口。", "Stored on this computer only, never synced with the library; sent only to the endpoint you enter.")),
+                row(tr("API 密钥", "API key"), desc(tr("仅保存在本机，只发送给上面的接口。", "Stored on this computer; sent only to the endpoint above.")),
                     field(self.ai_key_field.clone())).into_any_element(),
                 row(tr("保存 AI 设置", "Save AI settings"), None,
                     button("save-ai-settings", tr("保存", "Save")).on_click(cx.listener(|w, _, _, cx| w.save_ai_settings(cx)))).into_any_element(),
@@ -1513,7 +1513,7 @@ impl Workspace {
                 row(tr("测试连接", "Test connection"),
                     Some(match &self.ai_test_result {
                         Some((_, message)) => message.clone(),
-                        None => tr("用上面填写的接口、模型和密钥发送一次请求，检查是否可用。", "Send one request with the endpoint, model and key above to see if they work.").into(),
+                        None => tr("发送一次最小请求，检查接口、模型与密钥是否可用。", "Sends one small request to check the endpoint, model and key.").into(),
                     }),
                     button("test-ai", tr("测试连接", "Test"))
                         .when(self.ai_testing, |d| d.opacity(0.6))
@@ -1522,7 +1522,7 @@ impl Workspace {
                         .on_click(cx.listener(|w, _, window, cx| w.test_ai_connection(window, cx)))).into_any_element(),
             ]))
             .child(div().px(px(4.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption())
-                .child(tr("这里的接口、模型和密钥供右侧 AI 助手与「复习」的 AI 生成卡片共用；密钥只保存在本机。", "This endpoint, model and key are shared by the AI assistant and 复习's AI card generation; the key stays on this computer.")))
+                .child(tr("这一组设置由 AI 助手与复习的卡片生成共用，密钥只保存在本机。", "Shared by the AI assistant and review card generation; the key stays on this computer.")))
             .into_any_element()
     }
 
@@ -1531,18 +1531,18 @@ impl Workspace {
         let cfg = &self.sync_config;
         let field = |e: Entity<TextField>| div().w(px(280.)).h(px(30.)).px(px(8.)).flex().items_center().rounded(px(8.)).bg(Theme::fill_hover()).child(e);
         let mut storage = vec![
-            row(tr("同步方式", "Protocol"), desc(tr("WebDAV 适合 NAS 和个人网盘；S3 适合对象存储。", "WebDAV suits NAS boxes and personal clouds; S3 suits object storage.")),
+            row(tr("同步方式", "Protocol"), desc(tr("WebDAV 适合 NAS 和网盘，S3 适合对象存储。", "WebDAV suits NAS and personal clouds; S3 suits object storage.")),
                 segmented("sync-protocol", &["WebDAV", "S3"], if cfg.is_s3() { 1 } else { 0 }, |w, i, cx| w.set_sync_protocol(i, cx), cx)).into_any_element(),
         ];
         if cfg.is_s3() {
             storage.extend([
                 row(tr("S3 端点", "S3 endpoint"), desc(tr("例如 https://s3.us-east-1.amazonaws.com 或 MinIO 地址。", "For example https://s3.us-east-1.amazonaws.com or a MinIO URL.")),
                     field(self.sync_s3_endpoint_field.clone())).into_any_element(),
-                row(tr("区域", "Region"), desc(tr("AWS 区域；留空为 us-east-1。", "AWS region; empty is us-east-1.")),
+                row(tr("区域", "Region"), desc(tr("留空则使用 us-east-1。", "Empty uses us-east-1.")),
                     field(self.sync_s3_region_field.clone())).into_any_element(),
-                row(tr("存储桶", "Bucket"), desc(tr("Bucket 名称。", "Bucket name.")),
+                row(tr("存储桶", "Bucket"), desc(tr("存储桶名称，例如 my-notes。", "The bucket name, such as my-notes.")),
                     field(self.sync_s3_bucket_field.clone())).into_any_element(),
-                row(tr("前缀", "Prefix"), desc(tr("可选；库会同步到这个目录下。", "Optional; the library is mirrored under this folder.")),
+                row(tr("前缀", "Prefix"), desc(tr("可选；库同步到这个子目录下。", "Optional; the library syncs under this subfolder.")),
                     field(self.sync_s3_prefix_field.clone())).into_any_element(),
                 row("Access Key", None, field(self.sync_s3_access_field.clone())).into_any_element(),
                 row("Secret Key", None, field(self.sync_s3_secret_field.clone())).into_any_element(),
@@ -1573,13 +1573,13 @@ impl Workspace {
         div().w_full().flex().flex_col().gap(px(28.))
             .child(group(Some(tr("云端存储", "Cloud storage")), storage))
             .child(group(Some(tr("同步", "Sync")), vec![
-                row(tr("自动同步", "Automatic sync"), desc(tr("每五分钟在后台双向同步一次。", "Two-way sync in the background every five minutes.")),
+                row(tr("自动同步", "Automatic sync"), desc(tr("后台每五分钟双向同步一次。", "Syncs both ways every five minutes in the background.")),
                     switch("sync-auto", cfg.auto).on_click(cx.listener(|w, _, _, cx| w.set_sync_auto(!w.sync_config.auto, cx)))).into_any_element(),
-                row(tr("手动同步", "Manual sync"), desc(tr("手动上传或下载整个文档库；「覆盖云端」用本机内容替换云端。", "Upload or download the whole library; 覆盖云端 replaces the cloud with this computer's copy.")),
+                row(tr("手动同步", "Manual sync"), desc(tr("手动上传或下载整个文档库。", "Uploads or downloads the whole library on demand.")),
                     actions).into_any_element(),
                 // 冲突处理: what a two-way sync does when both sides changed.
                 row(tr("冲突处理", "Conflicts"),
-                    desc(tr("双向同步时文件在本机和云端都改动过，按这里的方式处理。", "When a file changed both here and in the cloud, resolve it this way.")),
+                    desc(tr("两端都改过同一文件时的处理方式。", "How to settle a file changed on both sides.")),
                     segmented("sync-conflict", &[
                         tr("保留双方", "Keep both"),
                         tr("以本机为准", "Local wins"),
@@ -1590,10 +1590,8 @@ impl Workspace {
                     div().w(px(280.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption()).child(status)).into_any_element(),
             ]))
             .child(div().px(px(4.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption())
-                .child(tr("同步会复制整个文档库，包括 .quiet 中的偏好、快捷键、主题、复习和日历数据。账号和密钥只保存在这台电脑。同步不会自动删除文件，冲突时云端版本会另存为副本。",
-                    "Sync copies the whole library, including preferences, shortcuts, themes, review and calendar data in .quiet. Account details and keys stay on this computer. Sync never deletes files; a conflicting cloud copy is saved beside the local one.")))
-            .child(div().px(px(4.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption())
-                .child(tr("双向同步遇到两端都改动的文件时，按上面「冲突处理」的方式解决。", "For a file changed on both sides, two-way sync resolves it with the Conflicts setting above.")))
+                .child(tr("同步会复制整个文档库，包括 .quiet 中的设置与数据。账号和密钥只保存在本机；同步不会自动删除文件，冲突的另一侧版本会另存为副本。",
+                    "Sync copies the whole library, including settings in .quiet. Account details and keys stay on this computer. Files are never deleted; a conflicting copy is saved beside the local one.")))
             .into_any_element()
     }
 
@@ -2022,7 +2020,7 @@ impl Workspace {
                 row(tr("回收站", "Trash"), Some(crate::localized_format!("删除的文档保留 {} 天后自动清除。", "Deleted documents are kept for {} days.", crate::store::TRASH_DAYS).into()),
                     button("open-trash", tr("打开", "Open")).on_click(cx.listener(|w, _, _, cx| w.show_view(View::Trash, cx)))).into_any_element(),
                 // #237: files no document (the Trash included) mentions.
-                row(tr("未使用资源", "Unused assets"), Some(tr("资源文件夹里没有任何文档（含回收站、版本历史和本机文件）引用的图片和文件。检查后确认才会移出。", "Images and files in the asset folder that no document mentions, including the Trash, version history and local files. Nothing is moved until you confirm.").into()),
+                row(tr("未使用资源", "Unused assets"), Some(tr("没有被任何文档引用的图片和文件（含回收站、版本历史与本机文件）。确认后才会移出。", "Images and files no document references, including the Trash, history and local files. Nothing moves until you confirm.").into()),
                     button("sweep-assets", tr("检查", "Check")).on_click(cx.listener(|w, _, window, cx| {
                         let root = crate::store::Store::root_dir();
                         let (live, outside) = w.sweep_inputs(window, cx);
@@ -2036,7 +2034,7 @@ impl Workspace {
                         }).detach();
                     }))).into_any_element(),
                 // 清理重复文档: same title and text; the oldest stays.
-                row(tr("重复文档", "Duplicate documents"), Some(tr("标题和正文都相同的文档。每组保留最早创建的一篇，其余移到回收站。", "Documents with the same title and text. The oldest of each group stays; the rest move to the Trash.").into()),
+                row(tr("重复文档", "Duplicate documents"), Some(tr("标题和正文相同的文档。每组保留最早的一篇，其余移到回收站。", "Documents with the same title and text. The oldest of each group stays; the rest move to the Trash.").into()),
                     button("dedupe-docs", tr("检查", "Check")).on_click(cx.listener(|w, _, _, cx| {
                         let groups = crate::store::duplicate_groups(&w.entries);
                         if groups.is_empty() { return w.show_toast(crate::settings::text("没有重复文档"), cx) }
@@ -2045,7 +2043,7 @@ impl Workspace {
                         cx.notify();
                     }))).into_any_element(),
                 row(tr("版本历史", "Version history"),
-                    desc(tr("每篇文档保留的历史版本数（1–30 份）", "Snapshots kept for each document (1–30)")),
+                    desc(tr("每篇文档保留的历史版本数（1–30 份）。", "Snapshots kept for each document (1–30).")),
                     div().flex_none().flex().items_center().gap(px(12.))
                         .child(button("history-minus", "−").on_click(cx.listener(|w, _, window, cx| w.change_history_limit(-1, window, cx))))
                         .child(div().w(px(40.)).flex().items_center().justify_center().text_size(px(theme::ui_font())).text_color(Theme::text()).child(self.history_limit.to_string()))
@@ -2075,7 +2073,7 @@ impl Workspace {
             .child(div().text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).text_color(Theme::text_caption()).child(if cfg!(target_os = "macos") { tr("本地优先的笔记应用：无需账号，文档就是你电脑上的文件。", "Local-first notes: no account, your documents are files on your Mac.") }
                 else { tr("本地优先的笔记应用：无需账号，文档就是你电脑上的文件。", "Local-first notes: no account, your documents are files on your computer.") })))
             .child(group(None, vec![update_row(cx).into_any_element()]))
-            .child(group(None, vec![row("Onboarding", Some(tr("在这个窗口上再走一遍首次启动的欢迎页（⌘⌥⇧O）；只会应用快捷键，不改动文档库", "Go through the first-launch pages again over this window (⌘⌥⇧O); only the shortcut is applied, the library stays as it is").into()),
+            .child(group(None, vec![row(tr("欢迎页", "Welcome tour"), Some(tr("在这个窗口重看首次启动的页面（⌘⌥⇧O），不会改动文档库。", "Replay the first-launch pages over this window (⌘⌥⇧O); the library stays as it is.").into()),
                 button("replay-onboarding", tr("打开", "Open")).on_click(cx.listener(|w, _, window, cx| w.replay_onboarding(window, cx)))).into_any_element()]))
             .into_any_element()
     }
@@ -2167,6 +2165,9 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "我的文档" => "My documents",
         "置顶" => "Pinned",
         "收藏" => "Favorites",
+        "评分" => "Rating",
+        "清除评分" => "Clear rating",
+        "最近阅读" => "Recently read",
         "设置" => "Settings",
         "新建" => "New",
         "新建文档" => "New document",
@@ -2326,7 +2327,7 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "阅读" => "Read",
         "仅查看或评论文档" => "View this document",
         "键盘快捷键" => "Keyboard shortcuts",
-        "Markdown 是一种快速输入带格式文本的方式，让你书写文档时行云流水，一气呵成，例如输入#空格，即可输入一级标题。" => "Markdown lets you format text as you type. For example, type # followed by Space to create a heading.",
+        "在行首输入 Markdown 标记即可套用格式，例如 # 加空格生成一级标题。" => "Type a Markdown marker at the start of a line to format it, for example # then Space for a heading.",
         "页宽设置" => "Page width",
         "查找和替换" => "Find and replace",
         "从“置顶”移除" => "Unpin",
@@ -2430,10 +2431,10 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "确认彻底删除？" => "Delete permanently?",
         "彻底删除后，该页面及其子页面将无法恢复" => "This page and its child pages cannot be recovered after permanent deletion.",
         "是否隐藏引用列表？" => "Hide references?",
-        "选择隐藏后，协作者将无法查看本文的引用列表。如需重新显示，可点击文档右上角的更多按钮“...”，打开“显示引用列表”开关。" => "The reference list will be hidden. To show it again, open the document’s More menu and turn on Show references.",
+        "隐藏后，文档底部不再列出引用它的页面。可从文档右上角的「…」菜单重新打开。" => "The reference list at the bottom of the document will be hidden. Turn it back on from the document's More menu.",
         "隐藏" => "Hide",
         "是否显示引用列表？" => "Show references?",
-        "选择显示后，协作者可再次查看本文的引用列表。" => "The document’s reference list will be visible again.",
+        "显示后，文档底部重新列出引用它的页面。" => "The reference list will be visible at the bottom of the document again.",
         "显示" => "Show",
         "文档保存失败" => "Could not save document",
         "重试" => "Retry",
@@ -2529,7 +2530,7 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "无法复制图片" => "Could not copy the image",
         "替换整篇文档" => "Replace the whole note",
         "已替换整篇文档" => "Document replaced",
-        "AI 只返回了思考过程，没有给出结果。请重试，或在 设置 › AI 配置 中换用非推理模型（如 deepseek-chat）。" => "The model only returned its reasoning, with no answer. Retry, or use a non-reasoning model (such as deepseek-chat) in Settings › AI configuration.",
+        "模型只返回了思考过程，没有给出答案。请重试，或改用非推理模型。" => "The model returned only its reasoning. Retry, or use a non-reasoning model.",
         "红色" => "Red",
         "橙色" => "Orange",
         "黄色" => "Yellow",
@@ -2916,7 +2917,6 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "设置排序条件" => "Sort by",
         "设置筛选条件" => "Filter",
         "设置行高" => "Row height",
-        "评分" => "Rating",
         "请先添加关联字段" => "Add a link field first",
         "已删除的数据表" => "Deleted table",
         "是" => "Yes",

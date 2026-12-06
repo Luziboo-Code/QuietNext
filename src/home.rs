@@ -28,6 +28,10 @@ pub enum HomeTab {
     #[default]
     Recent,
     Starred,
+    /// 最近阅读: what was opened lately, most recent first, rated or not.
+    RecentReads,
+    /// 评分: only documents the reader marked, best first.
+    Rated,
 }
 
 /// The optional list columns (标题 is always shown).
@@ -334,13 +338,13 @@ fn thumb_block_in(b: &crate::model::Block, depth: usize, inherited: Hsla, quote:
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum HomeSort { Manual, Visited, Modified, Created, Title, Starred }
+enum HomeSort { Manual, Visited, Modified, Created, Title, Starred, Rating }
 impl HomeSort {
     fn key(self) -> &'static str {
-        match self { Self::Manual => "manual", Self::Visited => "visited", Self::Modified => "modified", Self::Created => "created", Self::Title => "title", Self::Starred => "starred" }
+        match self { Self::Manual => "manual", Self::Visited => "visited", Self::Modified => "modified", Self::Created => "created", Self::Title => "title", Self::Starred => "starred", Self::Rating => "rating" }
     }
-    /// Time columns read newest-first the first time; titles read A→Z.
-    fn default_desc(self) -> bool { matches!(self, Self::Visited | Self::Modified | Self::Created | Self::Starred) }
+    /// Time columns read newest-first the first time; titles read A→Z; marks read best first.
+    fn default_desc(self) -> bool { matches!(self, Self::Visited | Self::Modified | Self::Created | Self::Starred | Self::Rating) }
     /// `key` plus "-desc" when descending.
     fn stored(self, desc: bool) -> String {
         if desc && self != Self::Manual { format!("{}-desc", self.key()) } else { self.key().to_string() }
@@ -350,7 +354,7 @@ impl HomeSort {
             Some(base) => (base, true),
             None => (value, false),
         };
-        let sort = match base { "manual" => Self::Manual, "modified" => Self::Modified, "created" => Self::Created, "title" => Self::Title, "starred" => Self::Starred, _ => Self::Visited };
+        let sort = match base { "manual" => Self::Manual, "modified" => Self::Modified, "created" => Self::Created, "title" => Self::Title, "starred" => Self::Starred, "rating" => Self::Rating, _ => Self::Visited };
         (sort, desc || sort.default_desc())
     }
 }
@@ -363,6 +367,7 @@ impl HomeSort {
             Self::Created => "创建时间（最新优先）",
             Self::Title => "标题（升序）",
             Self::Starred => "收藏时间（最新优先）",
+            Self::Rating => crate::settings::tr("评分（最高优先）", "Rating (highest first)"),
         }
     }
 }
@@ -433,7 +438,7 @@ impl Home {
 
     fn cols(&self) -> Vec<Col> {
         match self.tab {
-            HomeTab::Recent => RECENT_COLS.to_vec(),
+            HomeTab::Recent | HomeTab::RecentReads | HomeTab::Rated => RECENT_COLS.to_vec(),
             HomeTab::Starred => STARRED_COLS.to_vec(),
         }
     }
@@ -444,7 +449,8 @@ impl Home {
             HomeSort::Modified => Col::Modified,
             HomeSort::Created => Col::Created,
             HomeSort::Starred => Col::Starred,
-            HomeSort::Title | HomeSort::Manual => Col::Visited,
+            // 评分 has no column of its own: the stars sit under the title.
+            HomeSort::Rating | HomeSort::Title | HomeSort::Manual => Col::Visited,
         }
     }
 }
@@ -479,6 +485,68 @@ fn entry_icon(e: &Entry) -> AnyElement {
 }
 
 impl Workspace {
+    /// 评分: the five stars under a title. Clicking a star sets the mark;
+    /// clicking the current mark again clears it. A rating can be set from
+    /// any surface that has the entry, so the deepest call sites all write
+    /// through `Workspace::set_rating`.
+    pub(crate) fn rating_stars(&self, e: &Entry, cx: &mut Context<Self>) -> Div {
+        let id = e.id.clone();
+        let shown = e.meta.rating;
+        let mut row = div().flex().items_center().gap(px(0.)).h(px(18.));
+        for star in 1u8..=5 {
+            let filled = star <= shown;
+            let target = id.clone();
+            let next = if shown == star { 0 } else { star };
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("rate-{}-{}", e.id, star)))
+                    .size(px(15.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Theme::fill_hover()))
+                    .child(icon("star", 12., if filled { Theme::rating() } else { Theme::text_placeholder() }))
+                    // Both events are stopped, as the row's "…" does: a press on a
+                    // star marks the page, it never opens it.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |w: &mut Workspace, _, _, cx| {
+                        cx.stop_propagation();
+                        w.set_rating(&target, next, cx);
+                    })),
+            );
+        }
+        row
+    }
+
+    /// A card's mark at a glance: one filled star and the number, for grid
+    /// view where the interactive row would crowd the preview.
+    pub(crate) fn rating_badge(&self, e: &Entry) -> Div {
+        div()
+            .h(px(18.))
+            .pl(px(4.))
+            .pr(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .rounded(px(9.))
+            .bg(crate::theme::raised(Theme::bg_body()))
+            .border_1()
+            .border_color(Theme::line_sheet())
+            .shadow(crate::theme::shadow_button())
+            .child(icon("star", 11., Theme::rating()))
+            .child(div().text_size(px(11.)).line_height(px(18.)).font_weight(FontWeight::MEDIUM).text_color(Theme::text_caption()).child(e.meta.rating.to_string()))
+    }
+
+    /// Write a document's 评分 and patch the in-memory entries, so the tab,
+    /// the sort and every list that draws it agree without a re-list.
+    pub(crate) fn set_rating(&mut self, id: &str, rating: u8, cx: &mut Context<Self>) {
+        let Ok(r) = self.store.set_rating(id, rating) else { return };
+        if let Some(entry) = self.entries.iter_mut().find(|x| x.id == id) { entry.meta.rating = r; }
+        cx.notify();
+    }
+
     /// In 批量管理 a click checks or unchecks; otherwise it opens.
     fn home_click(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.batch.is_none() { return self.open(id, window, cx) }
@@ -501,6 +569,19 @@ impl Workspace {
             // 我的文档 is the library's top level.
             HomeTab::Recent => self.level_entries(None),
             HomeTab::Starred => self.sorted_entries(self.entries.iter().filter(|e| e.meta.folder.is_none() && e.meta.starred > 0).cloned().collect()),
+            // 最近阅读: opened on this computer, the last one first. Documents
+            // never opened stay out of it.
+            HomeTab::RecentReads => {
+                let mut v: Vec<Entry> = self.entries.iter().filter(|e| e.meta.folder.is_none() && e.meta.opened > 0).cloned().collect();
+                v.sort_by(|a, b| b.meta.opened.cmp(&a.meta.opened).then_with(|| a.id.cmp(&b.id)));
+                v
+            }
+            // 评分: the marks the reader kept, best first, then newest.
+            HomeTab::Rated => {
+                let mut v: Vec<Entry> = self.entries.iter().filter(|e| e.meta.folder.is_none() && e.meta.rating > 0).cloned().collect();
+                v.sort_by(|a, b| b.meta.rating.cmp(&a.meta.rating).then_with(|| b.meta.modified.cmp(&a.meta.modified)));
+                v
+            }
         }
     }
 
@@ -535,6 +616,8 @@ impl Workspace {
                 HomeSort::Created => a.meta.created.cmp(&b.meta.created),
                 HomeSort::Title => a.title.cmp(&b.title),
                 HomeSort::Starred => a.meta.starred.cmp(&b.meta.starred),
+                // Unrated pages sit below every mark when read best first.
+                HomeSort::Rating => a.meta.rating.cmp(&b.meta.rating),
             };
             let order = if desc { order.reverse() } else { order };
             (if self.home.folders_first && self.home.sort != HomeSort::Manual { b.meta.folder.is_some().cmp(&a.meta.folder.is_some()) } else { std::cmp::Ordering::Equal }).then(order).then_with(|| a.id.cmp(&b.id))
@@ -618,7 +701,7 @@ impl Workspace {
     fn open_row_menu(&mut self, id: &str, key: &str, cx: &mut Context<Self>) {
         let b = self.more_bounds.borrow().get(key).copied();
         let Some(b) = b else { return };
-        self.row_menu = Some(RowMenu { id: id.to_string(), pos: point(b.right(), b.bottom() + px(2.)), corner: Anchor::TopRight, sub: false, batch: false });
+                self.row_menu = Some(RowMenu { id: id.to_string(), pos: point(b.right(), b.bottom() + px(2.)), corner: Anchor::TopRight, sub: false, rate: false, batch: false });
         cx.notify();
     }
 
@@ -807,7 +890,10 @@ impl Workspace {
             // would fire, so toggle on mouse-down from this snapshot.
             let sort_open = self.home.sort_menu; toolbar
             .child(tab("home-tab-recent", crate::settings::text("我的文档"), HomeTab::Recent))
+            .child(tab("home-tab-recentreads", crate::settings::text("最近阅读"), HomeTab::RecentReads))
             .child(tab("home-tab-star", crate::settings::text("收藏"), HomeTab::Starred))
+            // 评分: the notes kept with a mark, best first.
+            .child(tab("home-tab-rated", crate::settings::text("评分"), HomeTab::Rated))
             .child(div().flex_1())
             .child(text_btn("home-daily", "calendar", crate::settings::text("每日"), true).text_color(Theme::text_caption()).mr(px(8.))
                 .tip(crate::settings::text("每日一句 / 每日一篇"), None)
@@ -939,7 +1025,7 @@ impl Workspace {
                 .when(check.is_none(), |d| d.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
-                        w.row_menu = Some(RowMenu { id: id2.clone(), pos: ev.position, corner: Anchor::TopLeft, sub: false, batch: false });
+                        w.row_menu = Some(RowMenu { id: id2.clone(), pos: ev.position, corner: Anchor::TopLeft, sub: false, rate: false, batch: false });
                         cx.notify();
                     }),
                 ))
@@ -951,7 +1037,10 @@ impl Workspace {
                         .items_center()
                         .when_some(check, |d, c| d.child(c.mr(px(12.))))
                         .child(entry_icon(e))
-                        .child(div().min_w_0().text_size(px(15.)).line_height(px(22.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(display_title(&e.title))))
+                        .child(div().min_w_0().flex_1().flex().flex_col()
+                            .child(div().min_w_0().text_size(px(15.)).line_height(px(22.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(display_title(&e.title))))
+                            // 评分: kept inline so a row can be marked without opening it.
+                            .when(self.batch.is_none(), |d| d.child(self.rating_stars(e, cx))))
                         .when(e.meta.pinned, |d| d.child(icon("pin-filled", 14., Theme::pinned()).ml(px(6.)))),
                 );
             for c in &cols {
@@ -1080,7 +1169,7 @@ impl Workspace {
                     .when(check.is_none(), |d| d.on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
-                            w.row_menu = Some(RowMenu { id: id2.clone(), pos: ev.position, corner: Anchor::TopLeft, sub: false, batch: false });
+                            w.row_menu = Some(RowMenu { id: id2.clone(), pos: ev.position, corner: Anchor::TopLeft, sub: false, rate: false, batch: false });
                             cx.notify();
                         }),
                     ))
@@ -1091,6 +1180,12 @@ impl Workspace {
                         .when(!menu_on, |d| d.opacity(0.).group_hover("home-card", |s| s.opacity(1.)))
                         .child(crate::ui::squircle_outline(radius + RING, RING, Theme::ring_sheet())))
                     .when_some(check, |d, c| d.child(div().absolute().top(px(12.)).left(px(12.)).child(c)))
+                    // 评分: a marked card shows its mark beside the menu, so the grid
+                    // reads at a glance without the interactive row crowding the page.
+                    .when(e.meta.rating > 0 && self.batch.is_none(), |d| d.child(
+                        div().absolute().top(px(8.)).right(px(38.)).when(!menu_on, |d| d.opacity(0.).group_hover("home-card", |s| s.opacity(1.)))
+                            .child(self.rating_badge(e)),
+                    ))
                     .when(self.batch.is_none(), |d| d.child(
                         div().absolute().top(px(8.)).right(px(8.))
                             .when(!menu_on, |d| d.opacity(0.).group_hover("home-card", |s| s.opacity(1.)))
@@ -1113,7 +1208,7 @@ impl Workspace {
             && let Some(b) = self.home.anchor("home-sort") {
                 let mut menu = popover().id("sort-menu").occlude().min_w(px(200.)).py(px(crate::ui::MENU_PAD_Y))
                     .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.home.sort_menu = false; cx.notify(); }));
-                for (index, order) in [HomeSort::Manual, HomeSort::Visited, HomeSort::Modified, HomeSort::Created, HomeSort::Starred, HomeSort::Title].into_iter().enumerate() {
+                for (index, order) in [HomeSort::Manual, HomeSort::Visited, HomeSort::Modified, HomeSort::Created, HomeSort::Starred, HomeSort::Rating, HomeSort::Title].into_iter().enumerate() {
                     let g = SharedString::from(format!("home-order-{index}"));
                     menu = menu.child(menu_row(g.clone(), g.clone()).when(self.home.sort == HomeSort::Manual, |d| d.opacity(0.4))
                         .child(menu_label(order.label(), g.clone(), gpui::white()).flex_1())

@@ -53,6 +53,9 @@ pub struct Meta {
     /// 收藏时间 (0: not starred).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub starred: u64,
+    /// 评分: 0 is unrated, 1–5 is the mark a reader kept it with.
+    #[serde(default, skip_serializing_if = "rating_zero")]
+    pub rating: u8,
     /// 阅读模式, remembered per document like the page width.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reading: bool,
@@ -143,7 +146,7 @@ impl Default for Meta {
         Self {
             folder: None, root_order: None, created: 0, modified: 0, pinned: false, opened: 0,
             width: None, catalogue_closed: true,
-            parent: None, order: 0, starred: 0, reading: false, locked: false,
+            parent: None, order: 0, starred: 0, rating: 0, reading: false, locked: false,
             info: InfoRow::default(), refs_hidden: false,
             markdown: false, path: None, name: None, rel: String::new(), kind: DocKind::Doc,
         }
@@ -175,6 +178,9 @@ impl InfoRow {
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
+
+/// `is_zero` for the 8-bit 评分.
+fn rating_zero(r: &u8) -> bool { *r == 0 }
 
 impl Meta {
     /// Where a page or folder sits among its siblings: the sidebar's order, the
@@ -447,6 +453,8 @@ struct Attached {
     pinned: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     starred: u64,
+    #[serde(default, skip_serializing_if = "rating_zero")]
+    rating: u8,
     #[serde(default, skip_serializing_if = "is_zero")]
     order: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -469,11 +477,11 @@ type DiskIndex = BTreeMap<String, Attached>;
 
 impl Attached {
     fn of(id: &str, m: &Meta) -> Self {
-        Attached { id: id.to_string(), created: m.created, modified: m.modified, pinned: m.pinned, starred: m.starred, order: m.order, root_order: m.root_order,
+        Attached { id: id.to_string(), created: m.created, modified: m.modified, pinned: m.pinned, starred: m.starred, rating: m.rating, order: m.order, root_order: m.root_order,
             width: m.width, catalogue_closed: m.catalogue_closed, reading: m.reading, locked: m.locked, info: m.info, refs_hidden: m.refs_hidden }
     }
     fn meta(&self) -> Meta {
-        Meta { created: self.created, modified: self.modified, pinned: self.pinned, starred: self.starred, order: self.order, root_order: self.root_order,
+        Meta { created: self.created, modified: self.modified, pinned: self.pinned, starred: self.starred, rating: self.rating, order: self.order, root_order: self.root_order,
             width: self.width, catalogue_closed: self.catalogue_closed, reading: self.reading, locked: self.locked, info: self.info, refs_hidden: self.refs_hidden, ..Default::default() }
     }
 }
@@ -2657,6 +2665,17 @@ impl Store {
         }
         self.save_index()
     }
+
+    /// 评分: 0 clears it, 1–5 sets the mark.
+    pub fn set_rating(&mut self, id: &str, rating: u8) -> Result<u8> {
+        let _lock = self.begin_write()?;
+        let rating = rating.min(5);
+        if let Some(m) = self.index.get_mut(id) {
+            m.rating = rating;
+        }
+        self.save_index()?;
+        Ok(rating)
+    }
 }
 
 #[cfg(test)]
@@ -3594,6 +3613,22 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert!(list.iter().find(|e| e.id == one).unwrap().meta.pinned, "b kept a's entry");
         assert!(list.iter().find(|e| e.id == two).unwrap().meta.starred > 0, "a kept b's entry");
+    }
+
+    #[test]
+    fn a_rating_survives_a_reopen_and_is_clamped() {
+        let lib = Lib::new("rating");
+        let mut s = lib.open();
+        let id = s.create_from(&doc("一")).unwrap();
+        // The UI offers 1–5; the store keeps that range even from a bad caller.
+        assert_eq!(s.set_rating(&id, 4).unwrap(), 4);
+        assert_eq!(s.set_rating(&id, 9).unwrap(), 5);
+        let mut c = lib.open();
+        assert_eq!(c.list().iter().find(|e| e.id == id).unwrap().meta.rating, 5);
+        // 0 clears it, and an unrated entry is not written at all.
+        assert_eq!(s.set_rating(&id, 0).unwrap(), 0);
+        let mut c = lib.open();
+        assert_eq!(c.list().iter().find(|e| e.id == id).unwrap().meta.rating, 0);
     }
 
     #[test]

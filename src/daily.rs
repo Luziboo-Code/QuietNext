@@ -229,7 +229,7 @@ impl Workspace {
         let mut column = div().id("daily-text").w(px(max_w)).max_h(px(body_h)).overflow_y_scroll().flex().flex_col().gap(px(size * 0.9));
         if empty {
             column = column.child(div().text_size(px(15.)).line_height(px(26.)).text_color(Theme::text_caption())
-                .child(tr("还没有可展示的内容。在 设置 › 每日 里添加金句，或在 随机打开 中勾选文档。", "Nothing to show yet. Add 金句 in Settings › Daily, or check documents under Random.")));
+                .child(tr("还没有内容。在 设置 › 每日 添加金句，或在随机打开中勾选文档。", "Nothing to show yet. Add sentences in Settings › Daily, or check documents under Random.")));
         } else {
             for (i, para) in card.paragraphs.iter().enumerate() {
                 column = column.child(div().id(("daily-p", i)).min_w_0().text_size(px(size)).line_height(px(line))

@@ -437,7 +437,7 @@ impl Workspace {
             page = page
                 .child(div().mt(px(8.)).text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(tr("还没有卡片", "No cards yet")))
                 .child(div().max_w(px(420.)).text_center().text_size(px(13.)).line_height(px(20.)).text_color(Theme::text_caption())
-                    .child(tr("先新建一张卡片，正面写问题，背面写答案。之后按间隔安排复习。", "Create a card with a question on the front and the answer on the back; reviews are scheduled for you.")))
+                    .child(tr("正面写问题，背面写答案，之后按间隔安排复习。", "Put a question on the front and the answer on the back; reviews are scheduled for you.")))
                 .child(div().mt(px(10.)).id("rev-empty-new").h(px(30.)).px(px(14.)).flex().items_center().rounded(px(8.)).cursor_pointer()
                     .bg(Theme::primary()).text_color(gpui::white()).text_size(px(12.)).hover(|s| s.opacity(0.9)).child(tr("新建卡片", "New card"))
                     .on_click(cx.listener(|w, _, window, cx| w.open_card(None, window, cx))));
@@ -669,7 +669,7 @@ impl Workspace {
                 .child(settings::link_button("ai-close", tr("关闭", "Close"))
                     .on_click(cx.listener(|w, _, _, cx| { w.review.ai = None; cx.notify(); }))))
             .child(div().text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_caption())
-                .child(tr("学习材料直接来自你选择的文档；可以同时选择一篇或多篇，生成后先预览再加入。", "Study material comes straight from the documents you pick; choose one or several, preview, then add.")))
+                .child(tr("学习材料来自所选文档，可多选；生成后可先预览再加入。", "Study material comes from the documents you pick, one or many; preview before adding.")))
             .child(div().flex().items_center().justify_between()
                 .child(label(tr("选择文档", "Documents")))
                 .child(settings::link_button("ai-select-all", if all_visible { tr("全不选", "Select none") } else { tr("全选", "Select all") })
@@ -700,7 +700,7 @@ impl Workspace {
                 .child(settings::button("ai-count-plus", "+").on_click(cx.listener(|w, _, _, cx| w.ai_count(1, cx)))))
             .child(div().flex().items_center().gap(px(6.))
                 .child(div().flex_1().text_size(px(10.)).line_height(px(15.)).text_color(Theme::text_placeholder())
-                    .child(tr("接口、模型和密钥在 设置 › AI 配置 中设置；密钥只保存在本机。", "Endpoint, model and key live in Settings › AI configuration; the key stays on this computer.")))
+                    .child(tr("接口、模型与密钥在 设置 › AI 配置 中设置。", "Endpoint, model and key are set in Settings › AI configuration.")))
                 .child(settings::link_button("ai-open-settings", tr("AI 设置", "AI settings"))
                     .on_click(cx.listener(|w, _, _, cx| w.open_settings(crate::settings::Page::Ai, cx)))))
             .children(a.error.clone().map(|e| div().text_size(px(11.)).line_height(px(16.)).text_color(Theme::danger()).child(e)))
@@ -790,7 +790,7 @@ impl Workspace {
         let error = if ids.is_empty() {
             Some(tr("请先选择至少一篇文档", "Choose at least one document").to_string())
         } else if base.is_empty() || model.is_empty() || key.is_empty() {
-            Some(tr("请先在 设置 › 复习 中配置接口、模型和 API 密钥", "Configure the endpoint, model and API key in Settings › Review first").to_string())
+            Some(tr("请先在 设置 › AI 配置 中填写接口、模型和 API 密钥", "Set the endpoint, model and API key in Settings › AI configuration first").to_string())
         } else { None };
         if let Some(e) = error {
             self.review.ai.as_mut().unwrap().error = Some(e.into());

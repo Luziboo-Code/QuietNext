@@ -15,6 +15,8 @@ pub struct DocInfo {
     pub words: usize,
     pub chars: usize,
     pub size: u64,
+    /// 评分 (0: unrated), mirroring `Meta::rating` while the dialog is open.
+    pub rating: u8,
 }
 
 fn is_cjk(c: char) -> bool {
@@ -99,6 +101,7 @@ impl Workspace {
             words: word_count(&text),
             chars: char_count(&text),
             size: self.store.size_of(&id, doc),
+            rating: meta.rating,
         });
         self.doc_menu = false;
         self.doc_sub = None;
@@ -110,6 +113,7 @@ impl Workspace {
     /// close disc, a quiet selected nav item and soft tiles.
     pub(crate) fn render_doc_info(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let info = self.doc_info.clone()?;
+        let doc_id = self.current.clone();
         let section = |title: &'static str| {
             div().text_size(px(13.)).line_height(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(title)
         };
@@ -134,6 +138,48 @@ impl Workspace {
                 )
         };
         let grid = |tiles: Vec<Div>| div().mt(px(12.)).flex().flex_wrap().gap_x(px(12.)).gap_y(px(8.)).children(tiles);
+        // 评分: the same five-star row as the home list, laid in a tile so it
+        // reads beside 文档统计. Clicking the current mark clears it.
+        let rating_tile = {
+            let shown = info.rating;
+            let id = doc_id.clone().unwrap_or_default();
+            let mut stars = div().flex().items_center().gap(px(2.));
+            for star in 1u8..=5 {
+                let filled = star <= shown;
+                let target = id.clone();
+                let next = if shown == star { 0 } else { star };
+                stars = stars.child(
+                    div()
+                        .id(SharedString::from(format!("doc-info-rate-{star}")))
+                        .size(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Theme::fill_hover()))
+                        .child(icon("star", 16., if filled { Theme::rating() } else { Theme::text_placeholder() }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |w, _, _, cx| {
+                            cx.stop_propagation();
+                            w.set_rating(&target, next, cx);
+                            if let Some(info) = w.doc_info.as_mut() { info.rating = next; }
+                            cx.notify();
+                        })),
+                );
+            }
+            div()
+                .w(px(278.))
+                .h(px(40.))
+                .pl(px(16.))
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .rounded(px(10.))
+                .bg(Theme::bg_overlay())
+                .child(div().text_size(px(13.)).line_height(px(20.)).text_color(Theme::text_caption()).child(crate::settings::tr("评分", "Rating")))
+                .child(stars)
+        };
         let close = cx.listener(|w, _, _, cx| {
             w.doc_info = None;
             cx.notify();
@@ -196,7 +242,9 @@ impl Workspace {
                                 tile(crate::settings::text("总字数"), info.words.to_string(), true),
                                 tile(crate::settings::text("总字符数"), info.chars.to_string(), true),
                                 tile(crate::settings::text("大小"), format_size(info.size), true),
-                            ])),
+                            ]))
+                            .child(div().mt(px(24.)).child(section(crate::settings::tr("评分", "Rating"))))
+                            .child(grid(vec![rating_tile])),
                     ),
             );
         Some(

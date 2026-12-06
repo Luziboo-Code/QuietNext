@@ -69,7 +69,7 @@ pub fn complete(base: &str, key: &str, model: &str, messages: &[(String, String)
         let text = reply.text.unwrap_or_default();
         if text.trim().is_empty() && out.is_empty() {
             // The model spent the budget on thinking and never wrote the answer.
-            return Err(format!("{REASONING_ONLY}{}", tr("AI 只返回了思考过程，没有给出结果。请重试，或在 设置 › AI 配置 中换用非推理模型（如 deepseek-chat）。", "The model only returned its reasoning, with no answer. Retry, or use a non-reasoning model (such as deepseek-chat) in Settings › AI configuration.")));
+            return Err(format!("{REASONING_ONLY}{}", tr("模型只返回了思考过程，没有给出答案。请重试，或改用非推理模型。", "The model returned only its reasoning. Retry, or use a non-reasoning model.")));
         }
         out.push_str(&text);
         if !cut_off { return Ok(out) }
@@ -306,7 +306,7 @@ impl Workspace {
         let model = p.ai_model.trim().to_string();
         let key = crate::review::ai_key().trim().to_string();
         if base.is_empty() || model.is_empty() || key.is_empty() {
-            self.ai_error = Some(tr("请先在 设置 › AI 配置 中填写接口、模型和 API 密钥", "Set the endpoint, model and API key in Settings › AI configuration first").into());
+            self.ai_error = Some(tr("请先在 设置 › AI 配置 中填写接口、模型和密钥", "Set the endpoint, model and key in Settings › AI configuration first").into());
             self.open_settings(crate::settings::Page::Ai, cx);
             return;
         }
@@ -369,10 +369,11 @@ impl Workspace {
     }
 
     fn render_ai_sheet(&self, sheet: Sheet, cx: &mut Context<Self>) -> AnyElement {
-        let mut list = div().id("ai-sheet").max_h(px(200.)).overflow_y_scroll().py(px(ui::MENU_PAD_Y))
-            .rounded(px(9.)).border_1().border_color(Theme::line_border()).bg(theme::raised(Theme::popover_bg())).flex().flex_col();
+        let panel = || div().w_full().rounded(px(10.)).border_1().border_color(Theme::line_border())
+            .bg(theme::raised(Theme::popover_bg())).flex().flex_col().overflow_hidden();
         match sheet {
             Sheet::Attach => {
+                let mut list = panel().py(px(ui::MENU_PAD_Y));
                 let on = self.ai_attach_doc;
                 list = list.child(ui::menu_row("ai-attach-doc", "ai-sheet".into())
                     .child(ui::checkbox(on))
@@ -384,42 +385,74 @@ impl Workspace {
                     })));
                 list = list.child(div().px(px(12.)).py(px(6.)).text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_caption())
                     .child(tr("回答会带上这篇文档的标题、正文与选中的文字。", "Answers include this document's title, body and selected text.")));
+                list.into_any_element()
             }
             Sheet::Skills => {
                 let skills = self.ai_skills.clone().unwrap_or_default();
+                let chosen = self.ai_skill.as_ref().map(|s| s.name.clone());
+                // A short header names the sheet and the count, so the list below
+                // stays plain rows rather than a heading repeated per item.
+                let mut list = panel();
+                list = list.child(div().flex_none().h(px(34.)).px(px(12.)).flex().items_center().justify_between()
+                    .border_b_1().border_color(Theme::line_divider())
+                    .child(div().text_size(px(11.5)).line_height(px(16.)).font_weight(FontWeight::MEDIUM).text_color(Theme::text_caption())
+                        .child(tr("技能", "Skills")))
+                    .when(!skills.is_empty(), |d| d.child(div().text_size(px(11.)).text_color(Theme::text_placeholder()).child(skills.len().to_string()))));
                 if skills.is_empty() {
-                    list = list.child(div().px(px(12.)).py(px(10.)).text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_placeholder())
-                        .child(tr("还没有技能。把技能放到 ~/.agents/skills，或文档库的 .quiet/skills。", "No skills yet. Put them in ~/.agents/skills or the library's .quiet/skills.")));
+                    list = list.child(div().px(px(12.)).py(px(14.)).flex().flex_col().gap(px(4.))
+                        .child(div().text_size(px(12.)).line_height(px(17.)).text_color(Theme::text_caption()).child(tr("还没有技能", "No skills yet")))
+                        .child(div().text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_placeholder())
+                            .child(tr("把 SKILL.md 放进 ~/.agents/skills，或文档库的 .quiet/skills。", "Put a SKILL.md in ~/.agents/skills or the library's .quiet/skills."))));
                 }
-                for (i, skill) in skills.iter().enumerate() {
-                    let on = self.ai_skill.as_ref().is_some_and(|s| s.name == skill.name);
-                    let picked = skill.clone();
-                    list = list.child(ui::menu_row(("ai-skill", i), "ai-sheet".into())
-                        .when(!skill.desc.is_empty(), |d| d.tip(skill.desc.as_str(), None))
-                        .child(ui::checkbox(on))
-                        .child(div().flex_1().min_w_0().truncate().child(skill.name.clone()))
-                        .on_click(cx.listener(move |w, _, _, cx| {
-                            w.ai_skill = Some(picked.clone());
-                            w.ai_menu = None;
-                            cx.notify();
-                        })));
+                // One line per skill at 12pt over its 11pt description, in a
+                // scroller, so a dozen skills fit without crowding the note.
+                if !skills.is_empty() {
+                    let mut rows = div().id("ai-skills").max_h(px(228.)).overflow_y_scroll().px(px(4.)).py(px(4.)).flex().flex_col();
+                    for (i, skill) in skills.iter().enumerate() {
+                        let on = chosen.as_deref() == Some(skill.name.as_str());
+                        let picked = skill.clone();
+                        let check = div().size(px(14.)).flex_none().flex().items_center().justify_center()
+                            .child(icon(if on { "check" } else { "circle-filled" }, if on { 12. } else { 7. },
+                                if on { Theme::primary() } else { Theme::text_placeholder().opacity(0.55) }));
+                        let mut row = div().id(("ai-skill", i)).w_full().px(px(8.)).py(px(6.)).rounded(px(6.))
+                            .flex().items_center().gap(px(8.)).cursor_pointer()
+                            .when(on, |d| d.bg(Theme::fill_hover_strong()))
+                            .when(!on, |d| d.hover(|s| s.bg(Theme::fill_hover())))
+                            .child(check)
+                            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.))
+                                .child(div().text_size(px(12.)).line_height(px(16.))
+                                    .when(on, |d| d.font_weight(FontWeight::MEDIUM)).text_color(Theme::text())
+                                    .truncate().child(skill.name.clone()))
+                                .when(!skill.desc.is_empty(), |d| d.child(div().text_size(px(11.)).line_height(px(14.))
+                                    .text_color(Theme::text_caption()).truncate().child(skill.desc.clone()))))
+                            .on_click(cx.listener(move |w, _, _, cx| {
+                                // A second click on the chosen skill lets it go.
+                                w.ai_skill = if on { None } else { Some(picked.clone()) };
+                                w.ai_menu = None;
+                                cx.notify();
+                            }));
+                        if !skill.desc.is_empty() { row = row.tip(skill.desc.as_str(), None) }
+                        rows = rows.child(row);
+                    }
+                    list = list.child(rows);
+                    list = list.child(div().flex_none().h(px(26.)).px(px(12.)).flex().items_center()
+                        .border_t_1().border_color(Theme::line_divider())
+                        .child(div().text_size(px(10.5)).text_color(Theme::text_placeholder()).child("~/.agents/skills · .quiet/skills")));
                 }
-                list = list.child(div().px(px(12.)).py(px(6.)).text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_caption())
-                    .child("~/.agents/skills · .quiet/skills"));
+                list.into_any_element()
             }
         }
-        list.into_any_element()
     }
 
     pub(crate) fn render_ai(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let model = crate::settings::prefs().ai_model;
         let header = div().h(px(48.)).px(px(12.)).flex_none().flex().items_center().gap(px(2.))
             .border_b_1().border_color(Theme::line_border())
-            .child(div().id("ai-model").h(px(26.)).px(px(8.)).flex().items_center().gap(px(4.)).rounded(px(7.)).bg(Theme::fill_hover()).cursor_pointer()
-                .hover(|s| s.bg(Theme::fill_hover_strong()))
+            .child(div().id("ai-model").h(px(24.)).px(px(7.)).flex().items_center().gap(px(4.)).rounded(px(6.)).cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover()))
                 .tip(tr("AI 配置", "AI settings"), None)
-                .child(div().max_w(px(150.)).truncate().text_size(px(12.)).child(model.clone()))
-                .child(icon("chevron-down", 11., Theme::text_caption()))
+                .child(div().max_w(px(150.)).truncate().text_size(px(11.5)).text_color(Theme::text_caption()).child(model.clone()))
+                .child(icon("chevron-down", 10., Theme::text_placeholder()))
                 .on_click(cx.listener(|w, _, _, cx| w.open_settings(crate::settings::Page::Ai, cx))))
             .child(div().id("ai-settings").size(px(26.)).flex_none().flex().items_center().justify_center().rounded(px(7.)).cursor_pointer()
                 .hover(|s| s.bg(Theme::fill_hover())).tip(tr("AI 配置", "AI settings"), None)
@@ -443,9 +476,9 @@ impl Workspace {
         if self.ai_messages.is_empty() {
             body = body.child(div().flex().flex_col().items_center().gap(px(8.)).mt(px(40.))
                 .child(div().size(px(36.)).rounded_full().bg(Theme::primary().opacity(0.12)).flex().items_center().justify_center().child(icon("ai", 18., Theme::primary())))
-                .child(div().mt(px(2.)).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(tr("先思考，再动笔", "Think first, then write")))
-                .child(div().w(px(220.)).text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption()).text_center()
-                    .child(tr("适合提问、润色与改写，专注表达。", "Great for questions, polishing and rewriting."))));
+                .child(div().mt(px(2.)).text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(tr("从这里开始", "Start here")))
+                .child(div().w(px(232.)).text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption()).text_center()
+                    .child(tr("提问、润色、改写，结果可以插入文档。", "Ask, polish or rewrite, then insert the result."))));
         }
         for (i, m) in self.ai_messages.iter().enumerate() {
             match m.role {
@@ -475,10 +508,11 @@ impl Workspace {
 
         let mut area = div().flex_none().px(px(10.)).pt(px(8.)).pb(px(10.)).flex().flex_col().gap(px(6.));
         if let Some(sheet) = self.ai_menu { area = area.child(self.render_ai_sheet(sheet, cx)); }
-        let mut chips = div().flex().items_center().gap(px(4.));
+        let mut chips = div().flex().flex_wrap().items_center().gap(px(4.));
         let chip = |id: (&'static str, usize), label: String| {
-            div().id(id).h(px(22.)).pl(px(8.)).pr(px(5.)).flex().items_center().gap(px(3.)).rounded(px(6.))
-                .bg(Theme::fill_hover()).text_size(px(11.)).text_color(Theme::text_caption()).child(label)
+            div().id(id).h(px(22.)).max_w(px(196.)).pl(px(8.)).pr(px(5.)).flex().items_center().gap(px(3.)).rounded(px(6.))
+                .bg(Theme::fill_hover()).text_size(px(11.)).text_color(Theme::text_caption())
+                .child(div().min_w_0().truncate().child(label))
         };
         if self.ai_attach_doc {
             chips = chips.child(chip(("ai-chip", 0), tr("引用当前文档", "This document").to_string())
@@ -517,11 +551,12 @@ impl Workspace {
                         if w.ai_skills.is_none() { w.ai_skills = Some(load_skills()); }
                         cx.notify();
                     })))
-                .child(div().id("ai-skill").h(px(26.)).px(px(6.)).flex_none().flex().items_center().gap(px(3.)).rounded(px(7.)).cursor_pointer()
-                    .when(self.ai_menu == Some(Sheet::Skills), |d| d.bg(Theme::fill_hover()))
+                .child(div().id("ai-skill").h(px(26.)).pl(px(6.)).pr(px(7.)).flex_none().flex().items_center().gap(px(4.)).rounded(px(7.)).cursor_pointer()
+                    .when(self.ai_menu == Some(Sheet::Skills), |d| d.bg(Theme::fill_hover_strong()))
                     .hover(|s| s.bg(Theme::fill_hover())).tip(tr("加载技能", "Load a skill"), None)
-                    .child(icon("braces", 14., Theme::icon()))
-                    .child(tr("技能", "Skill"))
+                    .child(icon("braces", 13., Theme::icon()))
+                    .child(div().text_size(px(11.5)).text_color(Theme::text_caption()).child(tr("技能", "Skill")))
+                    .child(icon("chevron-down", 10., if self.ai_menu == Some(Sheet::Skills) { Theme::icon() } else { Theme::text_placeholder() }))
                     .on_click(cx.listener(|w, _, _, cx| {
                         w.ai_menu = if w.ai_menu == Some(Sheet::Skills) { None } else { Some(Sheet::Skills) };
                         w.ai_skills = Some(load_skills());

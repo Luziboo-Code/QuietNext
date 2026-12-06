@@ -394,18 +394,18 @@ impl Workspace {
             Confirm::Purge(_) => (crate::settings::text("确认彻底删除？").to_string(), crate::settings::text("彻底删除后，该页面及其子页面将无法恢复").to_string(), crate::settings::text("删除"), true),
             Confirm::RemoveUnused(files) => (
                 crate::settings::text("清理未使用资源").to_string(),
-                crate::localized_format!("{} 个文件（{}）将移到文档库的 .quiet/removed-assets 文件夹，{} 天后自动删除；在此之前可以从那里拖回 .assets。", "{} files ({}) will be moved to .quiet/removed-assets in the library and deleted after {} days; until then they can be dragged back to .assets.",
+                crate::localized_format!("{} 个文件（{}）将移到文档库的 .quiet/removed-assets，{} 天后自动删除。在此之前可以从那里拖回 .assets。", "{} files ({}) move to .quiet/removed-assets and are deleted after {} days. Until then you can drag them back to .assets.",
                     files.len(), crate::docinfo::format_size(files.iter().map(|(_, n)| n).sum()), crate::store::TRASH_DAYS),
                 crate::settings::text("移出"),
                 true,
             ),
             Confirm::Refs { show: false, .. } => (
                 crate::settings::text("是否隐藏引用列表？").to_string(),
-                crate::settings::text("选择隐藏后，协作者将无法查看本文的引用列表。如需重新显示，可点击文档右上角的更多按钮“...”，打开“显示引用列表”开关。").to_string(),
+                crate::settings::text("隐藏后，文档底部不再列出引用它的页面。可从文档右上角的「…」菜单重新打开。").to_string(),
                 crate::settings::text("隐藏"),
                 false,
             ),
-            Confirm::Refs { show: true, .. } => (crate::settings::text("是否显示引用列表？").to_string(), crate::settings::text("选择显示后，协作者可再次查看本文的引用列表。").to_string(), crate::settings::text("显示"), false),
+            Confirm::Refs { show: true, .. } => (crate::settings::text("是否显示引用列表？").to_string(), crate::settings::text("显示后，文档底部重新列出引用它的页面。").to_string(), crate::settings::text("显示"), false),
             Confirm::Migrate(reason) => {
                 use crate::store::{ConsentReason, DeviceHint, SyncService};
                 let why = match reason {
@@ -464,7 +464,7 @@ impl Workspace {
             ),
             Confirm::Dedupe { ids, groups } => (
                 crate::settings::tr("清理重复文档？", "Remove duplicate documents?").to_string(),
-                crate::localized_format!("找到 {} 组标题和内容都相同的文档。每组保留最早创建的一篇，其余 {} 篇将移到回收站（{} 天后自动清除），可以随时恢复。", "{} groups of documents share the same title and text. The oldest of each stays; the other {} move to the Trash (cleared after {} days) and can be restored at any time.", groups, ids.len(), crate::store::TRASH_DAYS),
+                crate::localized_format!("找到 {} 组标题和内容相同的文档。每组保留最早的一篇，其余 {} 篇移到回收站（{} 天后清除），可随时恢复。", "{} groups of documents share the same title and text. The oldest of each stays; the other {} move to the Trash (cleared after {} days) and can be restored at any time.", groups, ids.len(), crate::store::TRASH_DAYS),
                 crate::settings::tr("移到回收站", "Move to Trash"),
                 false,
             ),

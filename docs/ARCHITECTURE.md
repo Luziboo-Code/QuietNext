@@ -132,7 +132,7 @@ Whiteboard and history modules in core:
 | `html.rs` / `printing.rs` / `transfer.rs` | HTML/PDF export, printing and import/export UI |
 | `clipboard.rs` | System clipboard HTML and the simulated clipboard in script mode |
 | `sidebar.rs` / `tree.rs` | Sidebar and document tree, including child documents and Move to |
-| `home.rs` / `trash.rs` | Home and trash |
+| `home.rs` / `trash.rs` | Home and trash. 主页's tabs are 我的文档, 最近阅读, 收藏 and 评分; a document's 评分 (`Meta::rating`, 1–5) is set from five inline stars in list rows, from a badge and the row menu in grid view, from 文档信息 and from the document's 「…」 menu, and sorts under 评分（最高优先）. |
 | `search.rs` | Search dialog and advanced search |
 | `ai.rs` | AI 助手: a right-hand chat panel over the note. It uses the OpenAI-compatible endpoint, model and key set on 设置 › AI 配置 (`review::ai_key`), tests that connection with one small request, can quote the open document and its selection, loads `SKILL.md` skills from `.quiet/skills` and `~/.agents/skills` into the system prompt, and inserts an answer at the caret as Markdown (parsed by `paste`). 复习's card generation shares the same settings. Requests go through `curl`, so the web build reports them as unsupported. |
 | `docmenu.rs` / `docinfo.rs` / `modes.rs` | More menu, document information, edit/read mode switch and shortcut panel. 分屏 (split view) opens a document beside the open one; each pane keeps its own document, undo stack and menus (`PaneState` in `app.rs`). |

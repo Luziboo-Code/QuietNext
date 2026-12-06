@@ -209,6 +209,8 @@ pub struct RowMenu {
     pub corner: Anchor,
     /// 下载 submenu open.
     pub sub: bool,
+    /// The 评分 submenu for the same row.
+    pub rate: bool,
     /// The 批量操作 menu for the checked rows.
     pub batch: bool,
 }

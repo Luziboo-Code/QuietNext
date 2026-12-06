@@ -522,9 +522,9 @@ impl Workspace {
             .child(div().text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption()).text_center().child(hint));
         let list = if visible.is_empty() {
             if h.versions.is_empty() {
-                empty(crate::settings::tr("还没有历史版本", "No versions yet"), crate::settings::tr("编辑时每 5 分钟自动保存一份；保留的份数在 设置 › 文档库 里调。", "A version is kept every 5 minutes as you edit. How many are kept is in Settings › Library."))
+                empty(crate::settings::tr("还没有历史版本", "No versions yet"), crate::settings::tr("编辑时每 5 分钟自动保存一份。保留份数在 设置 › 文档库 中调整。", "A version is kept every 5 minutes while you edit. The count is set in Settings › Documents."))
             } else {
-                empty(crate::settings::tr("还没有命名版本", "Nothing named yet"), crate::settings::tr("把鼠标移到某一版上，点铅笔给它起个名字。", "Hover a version and click the pencil to name it."))
+                empty(crate::settings::tr("还没有命名版本", "Nothing named yet"), crate::settings::tr("将指针移到某一版上，点铅笔即可命名。", "Hover a version and click the pencil to name it."))
             }.into_any_element()
         } else {
             div().id("history-list").flex_1().min_h_0().overflow_y_scroll().track_scroll(&h.list_scroll).flex().flex_col().pb(px(6.)).children(rows).into_any_element()

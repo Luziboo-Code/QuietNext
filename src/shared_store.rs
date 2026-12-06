@@ -56,6 +56,7 @@ impl SharedStore {
     pub fn set_parent(&mut self, id: &str, parent: Option<&str>) -> Result<Meta> { self.0.borrow_mut().set_parent(id, parent) }
     pub fn set_starred(&mut self, id: &str, on: bool) -> Result<u64> { self.0.borrow_mut().set_starred(id, on) }
     pub fn set_pinned(&mut self, id: &str, pinned: bool) -> Result<()> { self.0.borrow_mut().set_pinned(id, pinned) }
+    pub fn set_rating(&mut self, id: &str, rating: u8) -> Result<u8> { self.0.borrow_mut().set_rating(id, rating) }
     pub fn is_markdown(&self, id: &str) -> bool { self.0.borrow().is_markdown(id) }
     pub fn create_markdown(&mut self, doc: &Document, front: &str) -> Result<String> { self.0.borrow_mut().create_markdown(doc, front) }
     pub fn create_markdown_in(&mut self, doc: &Document, front: &str, parent: Option<&str>) -> Result<String> { self.0.borrow_mut().create_markdown_in(doc, front, parent) }

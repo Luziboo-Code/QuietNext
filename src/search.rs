@@ -313,9 +313,13 @@ fn extra_segment(glyph: Option<&'static str>, text: String) -> Div {
         .child(ui_text(text))
 }
 
-/// A result's extra line: 所有者 and the opened / modified times.
+/// A result's extra line: 所有者, the mark the reader kept, and the opened /
+/// modified times.
 pub(crate) fn extra_line(e: &Entry) -> Div {
     let mut extra = vec![extra_segment(None, crate::settings::tr("所有者：我", "Owner: me").into())];
+    if e.meta.rating > 0 {
+        extra.push(extra_segment(Some("star"), crate::localized_format!("{} 星", "{} stars", e.meta.rating)));
+    }
     if e.meta.opened > 0 {
         extra.push(extra_segment(Some("eye"), crate::localized_format!("你在 {}打开过", "Opened {}", format_visit(e.meta.opened))));
     }

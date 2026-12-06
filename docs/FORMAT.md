@@ -43,6 +43,7 @@ Keys are relative paths. Folder keys end in a slash (e.g. `"Work/"`). Each value
 | `created` / `modified` | Unix time in seconds | Required |
 | `pinned` | Pinned | false |
 | `starred` | Time starred, or 0 if unstarred | 0 |
+| `rating` | 评分: the reader's mark, 1–5, or 0 if unrated | 0 |
 | `order` | Sibling order within a folder | 0 (automatic) |
 | `root_order` | Top-level sibling order | Automatic |
 | `width` | Page width, `standard` (820), `wide` (1020) or `full` | standard |

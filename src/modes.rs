@@ -215,7 +215,7 @@ impl Workspace {
                                 .text_size(px(12.))
                                 .line_height(px(18.))
                                 .text_color(Theme::text_caption())
-                                .child(crate::settings::text("Markdown 是一种快速输入带格式文本的方式，让你书写文档时行云流水，一气呵成，例如输入#空格，即可输入一级标题。")),
+                                .child(crate::settings::text("在行首输入 Markdown 标记即可套用格式，例如 # 加空格生成一级标题。")),
                         )
                         .children(rows(MARKDOWN)),
                 )

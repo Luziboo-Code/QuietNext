@@ -402,6 +402,8 @@ impl Theme {
     /// The caret is the accent, 2pt wide.
     pub fn caret() -> Hsla { c(craft::B500) }
     pub fn pinned() -> Hsla { c(craft::B500) }
+    /// 评分: the filled stars, an amber that reads as a mark rather than a control.
+    pub fn rating() -> Hsla { c(craft::O350) }
     /// Table header row / column fill.
     pub fn table_header() -> Hsla { c(0xf8f8f8) }
     /// Table grid lines.

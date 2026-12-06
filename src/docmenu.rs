@@ -164,6 +164,7 @@ impl Workspace {
         let entry = self.entries.iter().find(|e| e.id == id);
         let pinned = entry.is_some_and(|e| e.meta.pinned);
         let starred = entry.is_some_and(|e| e.meta.starred > 0);
+        let rating = entry.map_or(0, |e| e.meta.rating);
         let width = entry.and_then(|e| e.meta.width).unwrap_or_else(|| crate::settings::prefs().page_width());
         let numbering = self.editor.as_ref().map(|e| e.read(cx).core.doc.numbering.clone()).unwrap_or_default();
         let locked = entry.is_some_and(|e| e.meta.locked);
@@ -275,6 +276,28 @@ impl Workspace {
                     .on_hover(hover_sub(None))
                     .on_click(cx.listener(move |w, _, _, cx| w.toggle_star(&star_id, cx))),
             )
+            // 评分: five stars inline, so a mark is one click from the open note.
+            .child({
+                let target = id.clone();
+                let mut stars = div().flex().items_center().gap(px(1.));
+                for v in 1u8..=5 {
+                    let t = target.clone();
+                    let next = if rating == v { 0 } else { v };
+                    stars = stars.child(
+                        div().id(SharedString::from(format!("dm-rate-{v}{sfx}"))).size(px(18.)).flex().items_center().justify_center()
+                            .rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+                            .child(crate::ui::icon("star", 14., if v <= rating { Theme::rating() } else { Theme::text_placeholder() }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |w, _, _, cx| {
+                                cx.stop_propagation();
+                                w.set_rating(&t, next, cx);
+                            })),
+                    );
+                }
+                menu_item("dm-rate", "star", crate::settings::text("评分"), false, false)
+                    .on_hover(hover_sub(None))
+                    .child(stars)
+            })
             .child(divider())
             .child(
                 menu_item("dm-copy", "copy", crate::settings::text("创建副本"), false, false)

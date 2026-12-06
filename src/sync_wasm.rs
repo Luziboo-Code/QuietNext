@@ -46,6 +46,9 @@ pub enum Direction {
     Both,
     /// Upload everything and make the cloud manifest exactly this library.
     Overwrite,
+    /// Pull the cloud over this library: every manifest file is written here
+    /// (each replaced file backed up first); local-only files stay.
+    OverwriteLocal,
 }
 
 /// What a two-way sync does when a file changed on both sides.
@@ -563,6 +566,19 @@ pub async fn run_async(root: &Path, cfg: &Config, direction: Direction) -> Resul
                 }
             }
             if errors.is_empty() { manifest.files = fresh; }
+        }
+        Direction::OverwriteLocal => {
+            let files = manifest.files.clone();
+            for (rel, _sig) in files {
+                match remote.get(&rel).await {
+                    Ok(Some(bytes)) => {
+                        if same_bytes(&remote_path(root, &rel)?, &bytes) { report.skipped += 1; continue }
+                        if let Err(e) = download_file(root, &mut local, &rel, &bytes, &mut report) { errors.push(format!("{rel}: {e}")) }
+                    }
+                    Ok(None) => errors.push(format!("{rel}: 云端文件不存在 / Remote file is missing")),
+                    Err(e) => errors.push(format!("{rel}: {e}")),
+                }
+            }
         }
         Direction::Download => {
             let files = manifest.files.clone();
