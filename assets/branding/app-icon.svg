@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- QuietNext app icon. Two colours only: ink #101113 and paper #FFFFFF.
+       Flat: no gradients, no shadows, no stroke outlines. The mark is a Q whose
+       tail leaves the bowl at 4:30 and runs to the corner. -->
+  <rect id="bg" x="0" y="0" width="1024" height="1024" rx="228" ry="228" fill="#101113"/>
+  <g id="mark" fill="#FFFFFF">
+    <!-- Bowl: an even-width ring. Outer r 300, inner r 212 (band 88 wide),
+         centre (500, 488): a touch high and left so the tail has room. -->
+    <path id="bowl" fill-rule="evenodd" d="M500 188a300 300 0 1 0 0 600 300 300 0 0 0 0-600Zm0 88a212 212 0 1 1 0 424 212 212 0 0 1 0-424Z"/>
+    <!-- Tail: a 96-wide round-capped stroke on the 45° line. The start centre
+         sits at r 272 from the bowl centre, so its 48-half cap stops 12 short
+         of the inner edge (r 212) and never pokes into the bowl. -->
+    <path id="tail" d="M692 680 846 834" stroke="#FFFFFF" stroke-width="96" stroke-linecap="round"/>
+  </g>
+</svg>
