@@ -389,7 +389,10 @@ pub struct Home {
     /// titles to A→Z). Clicking the active column flips it.
     sort_desc: bool,
     folders_first: bool,
+    /// 评分 tab's 筛选: the lowest mark shown, 0 for every mark.
+    pub(crate) min_rating: u8,
     pub sort_menu: bool,
+    pub rating_menu: bool,
     thumbs: RefCell<HashMap<String, (u64, Thumb, web_time::Instant)>>,
     /// Last-frame bounds of the controls the popovers hang from.
     anchors: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
@@ -413,7 +416,9 @@ impl Default for Home {
             sort: HomeSort::Manual,
             sort_desc: false,
             folders_first: false,
+            min_rating: 0,
             sort_menu: false,
+            rating_menu: false,
             thumbs: Default::default(),
             anchors: Default::default(),
             folders: Default::default(),
@@ -457,6 +462,11 @@ impl Home {
 
 fn visited(e: &Entry) -> u64 {
     if e.meta.opened > 0 { e.meta.opened } else { e.meta.modified }
+}
+
+/// 评分: whether a page is shown under the 筛选. `floor` 0 keeps every mark.
+fn passes_rating_filter(rating: u8, floor: u8) -> bool {
+    rating > 0 && rating >= floor
 }
 
 fn cell_text(e: &Entry, c: Col) -> String {
@@ -576,9 +586,13 @@ impl Workspace {
                 v.sort_by(|a, b| b.meta.opened.cmp(&a.meta.opened).then_with(|| a.id.cmp(&b.id)));
                 v
             }
-            // 评分: the marks the reader kept, best first, then newest.
+            // 评分: the marks the reader kept, best first, then newest. The
+            // 筛选 keeps only marks at or above the chosen star.
             HomeTab::Rated => {
-                let mut v: Vec<Entry> = self.entries.iter().filter(|e| e.meta.folder.is_none() && e.meta.rating > 0).cloned().collect();
+                let floor = self.home.min_rating;
+                let mut v: Vec<Entry> = self.entries.iter()
+                    .filter(|e| e.meta.folder.is_none() && passes_rating_filter(e.meta.rating, floor))
+                    .cloned().collect();
                 v.sort_by(|a, b| b.meta.rating.cmp(&a.meta.rating).then_with(|| b.meta.modified.cmp(&a.meta.modified)));
                 v
             }
@@ -775,6 +789,7 @@ impl Workspace {
         let s = self.store.settings();
         self.home.grid = !s.home_list;
         self.home.folders_first = s.home_folders_first;
+        self.home.min_rating = s.home_min_rating.min(5);
         let (sort, desc) = s.home_sort.as_deref().map(HomeSort::parse).unwrap_or((HomeSort::Manual, false));
         self.home.sort = sort;
         self.home.sort_desc = desc;
@@ -783,6 +798,7 @@ impl Workspace {
     fn save_home(&mut self) {
         let mut s = self.store.settings();
         s.home_folders_first = self.home.folders_first;
+        s.home_min_rating = self.home.min_rating;
         (s.home_list, s.home_sort) = (!self.home.grid, Some(self.home.sort.stored(self.home.sort_desc)));
         if let Err(e) = self.store.save_settings(&s) { eprintln!("无法保存主页视图：{e}"); }
     }
@@ -843,6 +859,7 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _, _, cx| {
                     w.home.tab = t;
                     w.home.sort_menu = false;
+                    w.home.rating_menu = false;
                     cx.notify();
                 }))
         };
@@ -888,13 +905,36 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, _, cx| { w.batch = None; w.row_menu = None; cx.notify(); })))
         } else { // Menu state at render: the popover's outside-press handler clears it on mouse-down, before a click
             // would fire, so toggle on mouse-down from this snapshot.
-            let sort_open = self.home.sort_menu; toolbar
+            let sort_open = self.home.sort_menu; let rating_open = self.home.rating_menu; toolbar
             .child(tab("home-tab-recent", crate::settings::text("我的文档"), HomeTab::Recent))
             .child(tab("home-tab-recentreads", crate::settings::text("最近阅读"), HomeTab::RecentReads))
             .child(tab("home-tab-star", crate::settings::text("收藏"), HomeTab::Starred))
             // 评分: the notes kept with a mark, best first.
             .child(tab("home-tab-rated", crate::settings::text("评分"), HomeTab::Rated))
             .child(div().flex_1())
+            // 筛选: only on 评分, a chip naming the lowest mark shown. A value
+            // in both states, so it reads the same whether or not it narrows.
+            .when(self.home.tab == HomeTab::Rated, |d| d.child(
+                div().id("home-rating-filter").relative().h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.))
+                    .rounded(px(9.)).text_size(px(13.)).cursor_pointer()
+                    .hover(|s| s.bg(Theme::fill_hover())).when(self.home.rating_menu, |d| d.bg(Theme::fill_hover_strong()))
+                    .tip(crate::settings::text("按评分筛选"), None)
+                    .child(icon("star", 14., if self.home.min_rating > 0 { Theme::rating() } else { Theme::text_placeholder() }))
+                    .child(div().text_size(px(13.)).when(self.home.min_rating == 0, |d| d.text_color(Theme::text_caption())).when(self.home.min_rating > 0, |d| d.text_color(Theme::text()))
+                        .child(if self.home.min_rating == 0 {
+                            crate::settings::label("全部评分").to_string()
+                        } else {
+                            crate::localized_format!("{} 星及以上", "{}★ and up", self.home.min_rating)
+                        }))
+                    .child(icon("chevron-down", 10., Theme::text_placeholder()))
+                    .child(self.home.track("home-rating-filter"))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |w, _, _, cx| {
+                        cx.stop_propagation();
+                        w.home.rating_menu = !rating_open;
+                        w.home.sort_menu = false;
+                        cx.notify();
+                    })),
+            ))
             .child(text_btn("home-daily", "calendar", crate::settings::text("每日"), true).text_color(Theme::text_caption()).mr(px(8.))
                 .tip(crate::settings::text("每日一句 / 每日一篇"), None)
                 .on_click(cx.listener(|w, _, _, cx| { w.row_menu = None; w.home.sort_menu = false; w.open_daily(cx); })))
@@ -906,13 +946,18 @@ impl Workspace {
                     .hover(|s| s.bg(Theme::fill_hover())).when(self.home.sort_menu, |d| d.bg(Theme::fill_hover_strong()))
                     .child(icon("sort-down", 14., Theme::icon())).child(crate::settings::label(self.home.sort.label()))
                     .child(self.home.track("home-sort"))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.home.sort_menu = !sort_open; cx.notify(); })),
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.home.sort_menu = !sort_open; w.home.rating_menu = false; cx.notify(); })),
             )
             .child(self.view_switch(cx).ml(px(16.))
             ) };
 
         let entries = self.home_entries();
-        let body = if entries.is_empty() && (self.home.grid || self.home.tab == HomeTab::Recent) {
+        // 评分 with a 筛选 that hides everything: say so, rather than the
+        // generic empty list.
+        let filtered_empty = self.home.tab == HomeTab::Rated && self.home.min_rating > 0 && entries.is_empty();
+        let body = if filtered_empty {
+            empty_state("illus/empty-list.svg", crate::settings::text("没有符合当前筛选的评分文档")).into_any_element()
+        } else if entries.is_empty() && (self.home.grid || self.home.tab == HomeTab::Recent) {
             empty_state("illus/empty-list.svg", crate::settings::text("当前列表暂无内容")).into_any_element()
         } else if self.home.grid {
             self.render_home_grid(&entries, false, window, cx)
@@ -1231,6 +1276,50 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, _, cx| { if w.home.sort == HomeSort::Manual { return; } w.home.folders_first = !w.home.folders_first; w.save_home(); w.home.sort_menu = false; cx.notify(); })));
                 out.push(place(point(b.right(), b.bottom() + px(4.)), Anchor::TopRight, menu));
             }
+        // 评分's 筛选: every mark, or one star and above.
+        if self.home.rating_menu && self.home.tab == HomeTab::Rated
+            && let Some(b) = self.home.anchor("home-rating-filter") {
+                let mut menu = popover().id("rating-filter-menu").occlude().min_w(px(160.)).px(px(5.)).py(px(crate::ui::MENU_PAD_Y))
+                    .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.home.rating_menu = false; cx.notify(); }));
+                for value in 0u8..=5 {
+                    let g = SharedString::from(format!("home-rating-{value}"));
+                    let label = if value == 0 { crate::settings::text("全部评分").to_string() } else { crate::localized_format!("{} 星及以上", "{}★ and up", value) };
+                    let row = menu_row(g.clone(), g.clone())
+                        .child(icon("star", 13., if value == 0 { Theme::text_placeholder() } else { Theme::rating() }))
+                        .child(menu_label(label, g.clone(), gpui::white()).flex_1())
+                        .when(self.home.min_rating == value, |d| d.child(menu_glyph("check", 14., g)))
+                        .on_click(cx.listener(move |w, _, _, cx| {
+                            w.home.min_rating = value;
+                            w.save_home();
+                            w.home.rating_menu = false;
+                            w.home.grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            w.home.list_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        }));
+                    menu = menu.child(row);
+                }
+                out.push(place(point(b.right(), b.bottom() + px(4.)), Anchor::TopRight, menu));
+        }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::passes_rating_filter;
+
+    #[test]
+    fn the_rating_filter_keeps_marks_at_or_above_the_floor() {
+        // No 筛选: every marked page shows, unrated pages never do.
+        assert!(passes_rating_filter(1, 0));
+        assert!(passes_rating_filter(5, 0));
+        assert!(!passes_rating_filter(0, 0));
+        // A 四星 floor keeps 4 and 5 only.
+        assert!(!passes_rating_filter(3, 4));
+        assert!(passes_rating_filter(4, 4));
+        assert!(passes_rating_filter(5, 4));
+        // A 五星 floor leaves only the top mark.
+        assert!(!passes_rating_filter(4, 5));
+        assert!(passes_rating_filter(5, 5));
     }
 }

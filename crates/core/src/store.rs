@@ -182,6 +182,9 @@ fn is_zero(n: &u64) -> bool {
 /// `is_zero` for the 8-bit 评分.
 fn rating_zero(r: &u8) -> bool { *r == 0 }
 
+/// `is_zero` for the 8-bit 评分 筛选 in settings.
+fn is_zero_u8(n: &u8) -> bool { *n == 0 }
+
 impl Meta {
     /// Where a page or folder sits among its siblings: the sidebar's order, the
     /// numbers a drop writes and Home's manual order all use it. Those never
@@ -233,6 +236,9 @@ pub struct Settings {
     pub home_sort: Option<String>,
     #[serde(default)]
     pub home_folders_first: bool,
+    /// 评分 tab's 筛选: the lowest mark shown (0–5), 0 for every mark.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub home_min_rating: u8,
     #[serde(default)]
     pub home_manual_initialized: bool,
     /// Main window size, remembered like the quick note window's.
