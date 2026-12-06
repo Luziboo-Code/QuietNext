@@ -136,6 +136,12 @@ pub struct Preferences {
     /// 复习: target memory rate, 85 / 90 / 95.
     #[serde(default = "review_retention_default")]
     pub review_retention: u32,
+    /// 复习 › 随机复习: shuffle each session's queue instead of following due order.
+    #[serde(default)]
+    pub review_random: bool,
+    /// 复习 › 试卷: how many cards one paper draws (shorter decks use what they have).
+    #[serde(default = "review_exam_size_default")]
+    pub review_exam_size: u32,
     /// 复习 › AI 生成: an OpenAI-compatible endpoint (…/v1).
     #[serde(default = "ai_base_default")]
     pub ai_base_url: String,
@@ -210,6 +216,7 @@ fn system_lang() -> Lang {
 fn review_new_default() -> u32 { 20 }
 fn review_max_default() -> u32 { 200 }
 fn review_retention_default() -> u32 { 90 }
+fn review_exam_size_default() -> u32 { 10 }
 fn ai_base_default() -> String { "https://api.openai.com/v1".into() }
 fn ai_model_default() -> String { "gpt-4o-mini".into() }
 /// 模板: the built-in starters, shown until the user edits the list.
@@ -219,7 +226,7 @@ fn keep_blank_lines_default() -> bool { true }
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
     }
 }
 
@@ -1468,22 +1475,37 @@ impl Workspace {
     /// 复习: how many new cards and reviews a day, and the day's target.
     fn review_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = prefs();
-        let stepper = |id: (&'static str, &'static str), value: u32, minus: bool, cx: &mut Context<Self>| {
+        // One stepper, three targets: 新卡片, 复习上限 and 试卷题量.
+        #[derive(Clone, Copy)]
+        enum Step { New, Max, Exam }
+        let stepper = |id: (&'static str, &'static str), value: u32, which: Step, cx: &mut Context<Self>| {
+            let nudge = move |delta: i32| move |w: &mut Workspace, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Workspace>| match which {
+                Step::New => w.change_review_new(delta, cx),
+                Step::Max => w.change_review_max(delta, cx),
+                Step::Exam => w.change_review_exam(delta, cx),
+            };
             div().flex().items_center().gap(px(8.))
-                .child(button(id.0, "−").on_click(cx.listener(move |w, _, _, cx| if minus { w.change_review_new(-1, cx) } else { w.change_review_max(-1, cx) })))
+                .child(button(id.0, "−").on_click(cx.listener(nudge(-1))))
                 .child(div().w(px(44.)).flex().justify_center().text_size(px(theme::ui_font())).text_color(Theme::text()).child(value.to_string()))
-                .child(button(id.1, "+").on_click(cx.listener(move |w, _, _, cx| if minus { w.change_review_new(1, cx) } else { w.change_review_max(1, cx) })))
+                .child(button(id.1, "+").on_click(cx.listener(nudge(1))))
         };
         let sel = match p.review_retention { 85 => 0, 95 => 2, _ => 1 };
         div().w_full().flex().flex_col().gap(px(28.))
             .child(group(None, vec![
                 row(tr("每日新卡片", "New cards per day"), desc(tr("每天最多引入的新卡片数，0 为关闭。", "The most new cards introduced each day; 0 turns them off.")),
-                    stepper(("review-new-minus", "review-new-plus"), p.review_new_per_day, true, cx)).into_any_element(),
+                    stepper(("review-new-minus", "review-new-plus"), p.review_new_per_day, Step::New, cx)).into_any_element(),
                 row(tr("每日复习上限", "Daily review limit"), desc(tr("每天最多复习的卡片数。", "The most cards reviewed each day.")),
-                    stepper(("review-max-minus", "review-max-plus"), p.review_max_per_day, false, cx)).into_any_element(),
+                    stepper(("review-max-minus", "review-max-plus"), p.review_max_per_day, Step::Max, cx)).into_any_element(),
                 row(tr("目标记忆率", "Target retention"), desc(tr("越高，复习越频繁，间隔越短。", "Higher targets review more often, at shorter intervals.")),
                     segmented("review-retention", &["85%", "90%", "95%"], sel,
                         |w, i, cx| w.set_pref(|p| p.review_retention = [85, 90, 95][i], cx), cx)).into_any_element(),
+                // 随机复习: shuffle each session's queue instead of following due order.
+                row(tr("复习顺序", "Review order"), desc(tr("随机打乱每次复习的顺序，顺序则按到期先后。", "Random shuffles each session; In order follows what is due first.")),
+                    segmented("review-order", &[tr("顺序", "In order"), tr("随机", "Random")], usize::from(p.review_random),
+                        |w, i, cx| w.set_review_random(i == 1, cx), cx)).into_any_element(),
+                // 试卷: how many questions one paper draws.
+                row(tr("试卷题量", "Paper size"), desc(tr("每次生成试卷的题目数，卡片不足时按实际数量。", "How many questions a paper draws; a smaller deck uses what it has.")),
+                    stepper(("review-exam-minus", "review-exam-plus"), p.review_exam_size, Step::Exam, cx)).into_any_element(),
                 row(tr("打开复习", "Open review"), desc(tr("卡片与今天的复习进度。", "Cards and today's progress.")),
                     button("open-review", tr("打开", "Open")).on_click(cx.listener(|w, _, _, cx| w.show_view(View::Review, cx)))).into_any_element(),
                 row(tr("AI 生成卡片设置", "AI card settings"), desc(tr("接口、模型与密钥在「AI 配置」中设置。", "The endpoint, model and key are set in AI configuration.")),

@@ -36,11 +36,51 @@ pub enum Rating {
     Easy,
 }
 
+/// 题型. `Front` is the original question/answer card; the others add structure
+/// that the session, the exam and the AI generator all understand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    #[default]
+    Front,
+    /// 填空题: `front` holds the sentence, with `___` marking the blank.
+    Cloze,
+    /// 单选题: `options` are the choices, `correct` the one right index.
+    Single,
+    /// 多选题: `correct` lists every right index.
+    Multi,
+    /// 判断题: two choices, `correct` is the right one.
+    Judge,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Front => tr("问答", "Q&A"),
+            Kind::Cloze => tr("填空", "Cloze"),
+            Kind::Single => tr("单选", "Single"),
+            Kind::Multi => tr("多选", "Multi"),
+            Kind::Judge => tr("判断", "True/false"),
+        }
+    }
+    /// Whether answering means picking from `options`.
+    pub fn is_choice(self) -> bool { matches!(self, Kind::Single | Kind::Multi | Kind::Judge) }
+    pub fn all() -> [Kind; 5] { [Kind::Front, Kind::Cloze, Kind::Single, Kind::Multi, Kind::Judge] }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Card {
     pub id: String,
     pub front: String,
     pub back: String,
+    #[serde(default)]
+    pub kind: Kind,
+    /// 选择题's choices, in display order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// Indexes into `options` that are right.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub correct: Vec<u32>,
     #[serde(default)]
     pub created: i64,
     /// Unix seconds.
@@ -59,6 +99,30 @@ pub struct Card {
     pub state: State,
     #[serde(default)]
     pub last: i64,
+}
+
+impl Card {
+    /// A right answer as text, for the reveal and for the answer column.
+    fn answer_text(&self) -> String {
+        if self.kind.is_choice() && !self.options.is_empty() {
+            let picked: Vec<&str> = self.correct.iter()
+                .filter_map(|i| self.options.get(*i as usize).map(String::as_str))
+                .collect();
+            if !picked.is_empty() { return picked.join(tr("、", ", ")) }
+        }
+        self.back.clone()
+    }
+
+    /// Whether `picks` (indexes the reader chose) is exactly the right set.
+    fn is_right(&self, picks: &[u32]) -> bool {
+        let mut a: Vec<u32> = picks.to_vec();
+        let mut b: Vec<u32> = self.correct.clone();
+        a.sort_unstable();
+        a.dedup();
+        b.sort_unstable();
+        b.dedup();
+        !b.is_empty() && a == b
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -86,13 +150,12 @@ pub enum Filter {
     New,
 }
 
-pub struct Draft {
-    id: Option<String>,
-    front: Entity<TextField>,
-    back: Entity<TextField>,
-    /// 删除 was pressed once: the next press really removes the card.
-    armed: bool,
-    error: Option<SharedString>,
+/// 复习顺序: `Random` shuffles the whole queue once per session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Order {
+    #[default]
+    Sequential,
+    Random,
 }
 
 pub struct Session {
@@ -100,12 +163,72 @@ pub struct Session {
     at: usize,
     revealed: bool,
     completed: u32,
+    /// The reader's picks for the card on screen, while it is a choice card.
+    picks: Vec<u32>,
+    /// Whether the picks were already scored for this card.
+    scored: bool,
 }
 
-#[derive(Clone)]
+impl Session {
+    fn new(queue: Vec<String>) -> Self {
+        Self { queue, at: 0, revealed: false, completed: 0, picks: Vec::new(), scored: false }
+    }
+}
+
+/// 试卷: a fixed set of cards answered in one run, scored at the end.
+pub struct Exam {
+    cards: Vec<ExamItem>,
+    at: usize,
+    /// Picks per item, kept so the sheet can be reviewed after scoring.
+    picks: Vec<Vec<u32>>,
+    /// The last score, once the sheet is finished.
+    score: Option<ExamScore>,
+}
+
+struct ExamItem {
+    front: String,
+    kind: Kind,
+    options: Vec<String>,
+    correct: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExamScore {
+    right: u32,
+    total: u32,
+    percent: u32,
+}
+
+/// One finished exam, kept for the scores list.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExamRecord {
+    pub time: i64,
+    pub right: u32,
+    pub total: u32,
+}
+
+pub struct Draft {
+    id: Option<String>,
+    front: Entity<TextField>,
+    back: Entity<TextField>,
+    /// 题型 of the card being written.
+    kind: Kind,
+    /// 选择题's choices, as one field each; edited in place.
+    options: Vec<Entity<TextField>>,
+    /// Indexes into `options` that are right.
+    correct: Vec<u32>,
+    /// 删除 was pressed once: the next press really removes the card.
+    armed: bool,
+    error: Option<SharedString>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct AiDraft {
     front: String,
     back: String,
+    kind: Kind,
+    options: Vec<String>,
+    correct: Vec<u32>,
     selected: bool,
 }
 
@@ -125,6 +248,8 @@ pub struct AiPanel {
     folder_menu: Option<Point<Pixels>>,
     search: Entity<TextField>,
     count: u32,
+    /// Which 题型 the generator should produce.
+    kinds: Vec<Kind>,
     generating: bool,
     error: Option<SharedString>,
     results: Vec<AiDraft>,
@@ -137,8 +262,29 @@ pub struct Review {
     draft: Option<Draft>,
     session: Option<Session>,
     ai: Option<AiPanel>,
+    exam: Option<Exam>,
+    exams: Vec<ExamRecord>,
     filter: Filter,
+    order: Order,
     _subs: Vec<Subscription>,
+}
+
+fn exam_path() -> PathBuf { crate::store::Store::internal_dir().join("exams.json") }
+
+fn load_exams() -> Vec<ExamRecord> {
+    fdl_core::vfs::read(exam_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn save_exams(records: &[ExamRecord]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let dir = crate::store::Store::internal_dir();
+    fdl_core::vfs::create_dir_all(&dir)?;
+    let tmp = dir.join("exams.json.tmp");
+    let mut f = fdl_core::vfs::File::create(&tmp)?;
+    f.write_all(&serde_json::to_vec_pretty(records)?)?;
+    f.sync_all()?;
+    fdl_core::vfs::rename(tmp, exam_path())?;
+    Ok(())
 }
 
 fn path() -> PathBuf { crate::store::Store::internal_dir().join("review.json") }
@@ -198,11 +344,45 @@ fn save(cards: &[Card], log: &[Log]) -> anyhow::Result<()> {
 impl Default for Review {
     fn default() -> Self {
         let store = load();
-        Self { cards: store.cards, log: store.log, draft: None, session: None, ai: None, filter: Filter::All, _subs: Vec::new() }
+        let order = if crate::settings::prefs().review_random { Order::Random } else { Order::Sequential };
+        Self {
+            cards: store.cards, log: store.log, draft: None, session: None, ai: None,
+            exam: None, exams: load_exams(), filter: Filter::All, order, _subs: Vec::new(),
+        }
     }
 }
 
 fn now() -> i64 { crate::time::now() as i64 }
+
+/// A tiny deterministic PRNG, so a shuffle needs no dependency and tests can
+/// replay one by passing the same seed.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self { Self(seed | 1) }
+    fn next(&mut self) -> u64 {
+        // xorshift64*
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    /// An index in `0..n`.
+    fn below(&mut self, n: usize) -> usize {
+        if n == 0 { return 0 }
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// Fisher–Yates with `rng`.
+fn shuffle<T>(items: &mut [T], rng: &mut Rng) {
+    for i in (1..items.len()).rev() {
+        let j = rng.below(i + 1);
+        items.swap(i, j);
+    }
+}
 
 fn day_start(secs: i64) -> i64 {
     let (y, m, d, _, _) = crate::time::civil(secs.max(0) as u64);
@@ -337,6 +517,22 @@ impl Workspace {
             .bg(theme::raised(Theme::bg_body())).border_1().border_color(Theme::button_border()).text_size(px(12.))
             .hover(|s| s.bg(Theme::fill_hover())).child(tr("新建卡片", "New card"))
             .on_click(cx.listener(|w, _, window, cx| w.open_card(None, window, cx)));
+        // 试卷: a fixed sheet from the deck, scored at the end.
+        let exam = div().id("rev-exam").no_drag().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).cursor_pointer()
+            .bg(theme::raised(Theme::bg_body())).border_1().border_color(Theme::button_border()).text_size(px(12.))
+            .hover(|s| s.bg(Theme::fill_hover()))
+            .child(if self.review.exam.is_some() { tr("退出试卷", "Exit paper") } else { tr("试卷", "Paper") })
+            .on_click(cx.listener(|w, _, _, cx| {
+                if w.review.exam.is_some() { w.review.exam = None; } else { w.start_exam(false, cx); }
+                cx.notify();
+            }));
+        // 顺序 / 随机: one toggle for how the next session walks the queue.
+        let random = self.review.order == Order::Random;
+        let order = div().id("rev-order").no_drag().h(px(28.)).px(px(10.)).flex().items_center().gap(px(5.)).rounded(px(8.)).cursor_pointer()
+            .bg(Theme::fill_hover_strong()).text_size(px(12.)).hover(|s| s.bg(Theme::fill_pressed()))
+            .child(icon(if random { "shuffle" } else { "list-ordered" }, 13., Theme::icon()))
+            .child(if random { tr("随机", "Random") } else { tr("顺序", "In order") })
+            .on_click(cx.listener(move |w, _, _, cx| w.set_review_random(!random, cx)));
         let session = if self.review.session.is_some() {
             div().id("rev-stop").no_drag().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).cursor_pointer()
                 .bg(Theme::fill_hover_strong()).text_size(px(12.)).hover(|s| s.bg(Theme::fill_pressed())).child(tr("结束复习", "End session"))
@@ -351,7 +547,9 @@ impl Workspace {
         let header_inner = div().w_full().flex().items_center().child(title)
             .when(!self.narrow, |d| d.child(summary))
             .child(div().flex_1())
+            .when(!self.narrow, |d| d.child(div().mr(px(8.)).child(order)))
             .when(!self.narrow, |d| d.child(div().mr(px(8.)).child(ai)))
+            .when(!self.narrow, |d| d.child(div().mr(px(8.)).child(exam)))
             .when(!self.narrow, |d| d.child(div().mr(px(8.)).child(new_card)))
             .child(session);
         let header = crate::trash::page_header_with(self, header_inner, 26., cx);
@@ -422,6 +620,7 @@ impl Workspace {
     fn review_main(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.review.ai.is_some() { return self.review_ai(window, cx) }
         if self.review.draft.is_some() { return self.review_editor(window, cx) }
+        if self.review.exam.is_some() { return self.review_exam(cx) }
         if self.review.session.is_some() { return self.review_session(cx) }
         self.review_home(cx)
     }
@@ -477,31 +676,86 @@ impl Workspace {
         }
         let card = card.unwrap();
         let state = status(card.state);
+        let right = s.scored && card.is_right(&s.picks);
         let mut panel = div().w_full().min_h(px(320.)).p(px(36.)).rounded(px(18.))
             .border_1().border_color(Theme::line_border()).bg(theme::raised(Theme::bg_body())).shadow(theme::shadow_card())
             .flex().flex_col().gap(px(18.))
             .child(div().flex().items_center().justify_between()
-                .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_placeholder()).child(tr("问题", "Question")))
+                .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_placeholder())
+                    .child(format!("{} · {}", card.kind.label(), tr("问题", "Question"))))
                 .child(div().text_size(px(10.)).text_color(Theme::text_placeholder()).child(state)))
+            // The prompt: a question, a cloze sentence, or a choice stem.
             .child(div().flex_1().flex().items_center()
                 .child(div().w_full().text_size(px(23.)).line_height(px(36.)).child(card.front.clone())));
-        if s.revealed {
+
+        // 选择题: the options as rows the reader clicks. Single and 判断 reveal on
+        // the click; 多选 waits for 提交 so several can be marked.
+        if card.kind.is_choice() && !card.options.is_empty() {
+            let mut list = div().w_full().flex().flex_col().gap(px(8.));
+            for (i, opt) in card.options.iter().enumerate() {
+                let idx = i as u32;
+                let chosen = s.picks.contains(&idx);
+                let correct = card.correct.contains(&idx);
+                // Before scoring, a pick just shows as chosen. After, right answers
+                // go green and wrong picks red, so the reveal teaches.
+                let (border, bg, ink) = if !s.revealed {
+                    if chosen { (Theme::primary(), theme::ca(0x2383e2, 0.10), Theme::text()) }
+                    else { (Theme::line_border(), theme::raised(Theme::bg_body()), Theme::text()) }
+                } else if correct {
+                    (theme::c(0x0f7b6c), theme::ca(0x0f7b6c, 0.12), theme::c(0x0f7b6c))
+                } else if chosen {
+                    (theme::c(0xd14345), theme::ca(0xd14345, 0.12), theme::c(0xd14345))
+                } else {
+                    (Theme::line_border(), theme::raised(Theme::bg_body()), Theme::text_caption())
+                };
+                let marker = if chosen || (s.revealed && correct) { "check" } else { "circle-filled" };
+                list = list.child(div().id(("rev-opt", i)).min_h(px(44.)).px(px(14.)).flex().items_center().gap(px(10.)).rounded(px(10.))
+                    .border_1().border_color(border).bg(bg)
+                    .when(!s.revealed, |d| d.cursor_pointer().hover(|s| s.bg(Theme::fill_hover())))
+                    .child(icon(marker, if chosen || (s.revealed && correct) { 16. } else { 9. },
+                        if chosen || (s.revealed && correct) { ink } else { Theme::text_placeholder() }))
+                    .child(div().flex_1().min_w_0().text_size(px(14.)).line_height(px(20.)).text_color(ink).child(opt.clone()))
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        if card.kind == Kind::Judge { w.judge_answer(idx, cx) } else { w.pick_option(idx, cx) }
+                    })));
+            }
+            panel = panel.child(list);
+        } else if s.revealed {
             panel = panel
                 .child(div().h(px(1.)).bg(Theme::line_divider()))
                 .child(div().p(px(16.)).rounded(px(12.)).bg(Theme::fill_hover()).flex().flex_col().gap(px(6.))
                     .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_placeholder()).child(tr("答案", "Answer")))
-                    .child(div().text_size(px(18.)).line_height(px(28.)).child(card.back.clone())));
+                    .child(div().text_size(px(18.)).line_height(px(28.)).child(card.answer_text())));
         }
+
         let actions = if s.revealed {
+            // A choice card that was answered right or wrong still asks the usual
+            // four grades; the schedule is the reader's call, the score is the truth.
             let colors = [(Rating::Again, tr("重来", "Again"), 0xd14345), (Rating::Hard, tr("困难", "Hard"), 0xd9730d), (Rating::Good, tr("良好", "Good"), 0x2383e2), (Rating::Easy, tr("简单", "Easy"), 0x0f7b6c)];
-            div().w_full().flex().gap(px(10.)).children(colors.map(|(rating, label, color)| {
-                div().id(("rev-rate", rating as usize)).flex_1().h(px(62.)).rounded(px(12.)).cursor_pointer()
-                    .bg(theme::ca(color, 0.12)).border_1().border_color(theme::ca(color, 0.2)).hover(|s| s.bg(theme::ca(color, 0.2)))
-                    .flex().flex_col().items_center().justify_center().gap(px(2.))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(theme::c(color)).child(label))
-                    .child(div().text_size(px(10.)).text_color(Theme::text_caption()).child(preview(&card, rating)))
-                    .on_click(cx.listener(move |w, _, _, cx| w.rate_review(rating, cx)))
-            }))
+            div().w_full().flex().flex_col().gap(px(10.))
+                .when(card.kind.is_choice(), |d| d.child(
+                    div().w_full().flex().items_center().justify_center().gap(px(6.)).text_size(px(12.))
+                        .text_color(if right { theme::c(0x0f7b6c) } else { theme::c(0xd14345) })
+                        .child(icon(if right { "todo-check" } else { "x" }, 14., if right { theme::c(0x0f7b6c) } else { theme::c(0xd14345) }))
+                        .child(if right { tr("回答正确", "Correct") } else { tr("回答错误", "Wrong") })))
+                .child(div().w_full().flex().gap(px(10.)).children(colors.map(|(rating, label, color)| {
+                    div().id(("rev-rate", rating as usize)).flex_1().h(px(62.)).rounded(px(12.)).cursor_pointer()
+                        .bg(theme::ca(color, 0.12)).border_1().border_color(theme::ca(color, 0.2)).hover(|s| s.bg(theme::ca(color, 0.2)))
+                        .flex().flex_col().items_center().justify_center().gap(px(2.))
+                        .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(theme::c(color)).child(label))
+                        .child(div().text_size(px(10.)).text_color(Theme::text_caption()).child(preview(&card, rating)))
+                        .on_click(cx.listener(move |w, _, _, cx| w.rate_review(rating, cx)))
+                })))
+        } else if card.kind == Kind::Multi {
+            // 多选 needs an explicit submit once at least one option is marked.
+            div().w_full().flex().justify_center().child(
+                div().id("rev-submit").h(px(38.)).px(px(26.)).flex().items_center().rounded(px(10.))
+                    .cursor_pointer().shadow(theme::shadow_button()).text_size(px(13.))
+                    .bg(if s.picks.is_empty() { Theme::fill_hover_strong() } else { Theme::primary() })
+                    .text_color(if s.picks.is_empty() { Theme::text_placeholder() } else { gpui::white() })
+                    .when(!s.picks.is_empty(), |d| d.hover(|s| s.opacity(0.9)))
+                    .child(tr("提交答案", "Submit"))
+                    .on_click(cx.listener(|w, _, _, cx| w.submit_picks(cx))))
         } else {
             div().w_full().flex().justify_center().child(
                 div().id("rev-reveal").h(px(38.)).px(px(26.)).flex().items_center().rounded(px(10.)).cursor_pointer()
@@ -514,6 +768,81 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// 试卷: one card at a time, answers scored at the end.
+    fn review_exam(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(e) = &self.review.exam else { return div().into_any_element() };
+        let total = e.cards.len();
+        let progress = div().flex_none().px(px(32.)).pt(px(20.)).flex().items_center().gap(px(14.))
+            .child(div().flex_1().h(px(6.)).rounded(px(3.)).bg(Theme::fill_hover_strong())
+                .child(div().h_full().rounded(px(3.)).bg(Theme::primary())
+                    .w(relative(if total == 0 { 0. } else { e.at as f32 / total as f32 }))))
+            .child(div().text_size(px(11.)).text_color(Theme::text_caption()).child(format!("{} / {total}", (e.at + 1).min(total))));
+
+        if let Some(score) = e.score {
+            let pct = score.percent;
+            let color = if pct >= 80 { 0x0f7b6c } else if pct >= 60 { 0xd9730d } else { 0xd14345 };
+            return div().flex_1().min_w_0().h_full().flex().flex_col().child(progress)
+                .child(div().flex_1().flex().flex_col().items_center().justify_center().gap(px(10.))
+                    .child(div().size(px(72.)).rounded(px(22.)).bg(theme::ca(color, 0.12)).shadow(theme::shadow_card())
+                        .flex().items_center().justify_center()
+                        .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::c(color)).child(format!("{pct}%"))))
+                    .child(div().mt(px(6.)).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(tr("试卷已交", "Paper submitted")))
+                    .child(div().text_size(px(12.)).text_color(Theme::text_caption())
+                        .child(crate::localized_format!("答对 {} / {} 题", "{} of {} correct", score.right, score.total)))
+                    .child(div().mt(px(10.)).flex().gap(px(8.))
+                        .child(div().id("exam-again").h(px(32.)).px(px(16.)).flex().items_center().rounded(px(9.)).cursor_pointer()
+                            .bg(theme::raised(Theme::bg_body())).border_1().border_color(Theme::button_border()).text_size(px(12.))
+                            .hover(|s| s.bg(Theme::fill_hover())).child(tr("再做一套", "Another paper"))
+                            .on_click(cx.listener(|w, _, _, cx| w.start_exam(false, cx))))
+                        .child(div().id("exam-done").h(px(32.)).px(px(16.)).flex().items_center().rounded(px(9.)).cursor_pointer()
+                            .bg(Theme::primary()).text_color(gpui::white()).text_size(px(12.)).hover(|s| s.opacity(0.9))
+                            .child(tr("完成", "Done"))
+                            .on_click(cx.listener(|w, _, _, cx| w.exam_finish(cx))))))
+                .into_any_element();
+        }
+
+        let Some(item) = e.cards.get(e.at) else { return div().into_any_element() };
+        let picks = e.picks.get(e.at).cloned().unwrap_or_default();
+        let mut panel = div().w_full().min_h(px(300.)).p(px(36.)).rounded(px(18.))
+            .border_1().border_color(Theme::line_border()).bg(theme::raised(Theme::bg_body())).shadow(theme::shadow_card())
+            .flex().flex_col().gap(px(18.))
+            .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_placeholder())
+                .child(format!("{} · {}", item.kind.label(), tr("试题", "Question"))))
+            .child(div().text_size(px(22.)).line_height(px(34.)).child(item.front.clone()));
+        if item.kind.is_choice() && !item.options.is_empty() {
+            let mut list = div().w_full().flex().flex_col().gap(px(8.));
+            for (i, opt) in item.options.iter().enumerate() {
+                let idx = i as u32;
+                let chosen = picks.contains(&idx);
+                list = list.child(div().id(("exam-opt", i)).min_h(px(42.)).px(px(14.)).flex().items_center().gap(px(10.)).rounded(px(10.))
+                    .border_1().border_color(if chosen { Theme::primary() } else { Theme::line_border() })
+                    .bg(if chosen { theme::ca(0x2383e2, 0.10) } else { theme::raised(Theme::bg_body()) })
+                    .cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+                    .child(icon(if chosen { "check" } else { "circle-filled" }, if chosen { 16. } else { 9. },
+                        if chosen { Theme::primary() } else { Theme::text_placeholder() }))
+                    .child(div().flex_1().min_w_0().text_size(px(14.)).line_height(px(20.)).child(opt.clone()))
+                    .on_click(cx.listener(move |w, _, _, cx| w.exam_pick(idx, cx))));
+            }
+            panel = panel.child(list);
+        } else {
+            panel = panel.child(div().text_size(px(11.)).text_color(Theme::text_caption())
+                .child(tr("这道题需要自己作答，交卷后计为未答对。", "This one asks you to answer it yourself; it scores as not correct.")));
+        }
+        let last = e.at + 1 >= total;
+        let can_next = !item.kind.is_choice() || !picks.is_empty();
+        let next = div().w_full().flex().justify_end().child(
+            div().id("exam-next").h(px(36.)).px(px(22.)).flex().items_center().rounded(px(10.))
+                .when(can_next, |d| d.cursor_pointer().bg(Theme::primary()).text_color(gpui::white()).hover(|s| s.opacity(0.9)))
+                .when(!can_next, |d| d.bg(Theme::fill_hover_strong()).text_color(Theme::text_placeholder()))
+                .text_size(px(13.))
+                .child(if last { tr("交卷", "Submit paper") } else { tr("下一题", "Next") })
+                .on_click(cx.listener(|w, _, _, cx| w.exam_next(cx))));
+        div().flex_1().min_w_0().h_full().flex().flex_col().child(progress)
+            .child(div().id("rev-exam-scroll").flex_1().min_h_0().overflow_y_scroll().px(px(32.)).pt(px(72.)).pb(px(32.)).flex().flex_col().items_center()
+                .child(div().w_full().max_w(px(680.)).flex().flex_col().gap(px(16.)).child(panel).child(next)))
+            .into_any_element()
+    }
+
     fn review_editor(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(d) = &self.review.draft else { return div().into_any_element() };
         let _ = window;
@@ -522,10 +851,52 @@ impl Workspace {
         let staff = div().id("rev-editor-scroll").flex_1().min_w_0().h_full().overflow_y_scroll().px(px(28.)).py(px(24.)).flex().flex_col().items_center()
             .child(div().w_full().max_w(px(620.)).flex().flex_col().gap(px(12.))
                 .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(if d.id.is_some() { tr("编辑卡片", "Edit card") } else { tr("新建卡片", "New card") }))
-                .child(div().text_size(px(11.)).text_color(Theme::text_caption()).child(tr("正面", "Front")))
+                // 题型: the five shapes, and the fields below follow the choice.
+                .child(div().flex().items_center().gap(px(6.))
+                    .child(div().text_size(px(11.)).text_color(Theme::text_caption()).child(tr("题型", "Type")))
+                    .children(Kind::all().iter().enumerate().map(|(i, k)| {
+                        let on = d.kind == *k;
+                        let kind = *k;
+                        div().id(("rev-kind", i)).h(px(26.)).px(px(9.)).flex().items_center().rounded(px(7.)).cursor_pointer()
+                            .border_1().border_color(if on { Theme::primary() } else { Theme::line_border() })
+                            .bg(if on { theme::ca(0x2383e2, 0.10) } else { theme::raised(Theme::bg_body()) })
+                            .text_size(px(11.)).text_color(if on { Theme::primary() } else { Theme::text_caption() })
+                            .hover(|s| s.bg(Theme::fill_hover())).child(k.label())
+                            .on_click(cx.listener(move |w, _, window, cx| w.set_draft_kind(kind, window, cx)))
+                    })))
+                .child(div().text_size(px(11.)).text_color(Theme::text_caption())
+                    .child(match d.kind {
+                        Kind::Cloze => tr("题干用 ___ 标出要填的空。", "Mark the blank with ___ in the sentence."),
+                        Kind::Front => tr("正面", "Front"),
+                        _ => tr("题干", "Stem"),
+                    }))
                 .child(area(d.front.clone(), 96.))
-                .child(div().text_size(px(11.)).text_color(Theme::text_caption()).child(tr("背面", "Back")))
-                .child(area(d.back.clone(), 120.))
+                // 选择题: the choices, each with a tick for the right one.
+                .when(d.kind.is_choice(), |x| x
+                    .child(div().text_size(px(11.)).text_color(Theme::text_caption())
+                        .child(if d.kind == Kind::Multi { tr("选项（勾选所有正确项）", "Options (tick every right one)") } else { tr("选项（勾选正确项）", "Options (tick the right one)") }))
+                    .children(d.options.iter().enumerate().map(|(i, field)| {
+                        let idx = i as u32;
+                        let on = d.correct.contains(&idx);
+                        let single = d.kind != Kind::Multi;
+                        div().flex().items_center().gap(px(6.))
+                            .child(div().id(("rev-opt-check", i)).size(px(22.)).flex_none().flex().items_center().justify_center().rounded(px(5.)).cursor_pointer()
+                                .hover(|s| s.bg(Theme::fill_hover()))
+                                .child(if on { icon("todo-check", 15., theme::c(0x0f7b6c)) } else { icon("circle-filled", 9., Theme::text_placeholder()) })
+                                .on_click(cx.listener(move |w, _, _, cx| w.toggle_draft_correct(idx, single, cx))))
+                            .child(area(field.clone(), 40.))
+                            .when(d.options.len() > 2, |x| x.child(div().id(("rev-opt-del", i)).size(px(24.)).flex_none().flex().items_center().justify_center()
+                                .rounded(px(5.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+                                .child(icon("x", 12., Theme::icon()))
+                                .on_click(cx.listener(move |w, _, _, cx| w.remove_draft_option(idx, cx)))))
+                    }))
+                    .child(div().id("rev-opt-add").h(px(26.)).px(px(8.)).flex().items_center().gap(px(4.)).rounded(px(6.)).cursor_pointer()
+                        .text_size(px(11.)).text_color(Theme::text_caption()).hover(|s| s.bg(Theme::fill_hover()))
+                        .child(icon("plus", 12., Theme::icon())).child(tr("添加选项", "Add option"))
+                        .on_click(cx.listener(|w, _, _, cx| w.add_draft_option(cx)))))
+                .when(!d.kind.is_choice(), |x| x
+                    .child(div().text_size(px(11.)).text_color(Theme::text_caption()).child(tr("答案", "Answer")))
+                    .child(area(d.back.clone(), 120.)))
                 .children(d.error.clone().map(|e| div().text_size(px(11.)).text_color(Theme::danger()).child(e)))
                 .child(div().mt(px(4.)).flex().items_center().gap(px(8.))
                     .when(d.id.is_some(), |x| x.child(settings::link_button("rev-delete", if d.armed { tr("确认删除", "Confirm delete") } else { tr("删除", "Delete") })
@@ -607,6 +978,7 @@ impl Workspace {
         });
         self.review.ai = Some(AiPanel {
             docs, folders, selected_folders: Vec::new(), folder_menu: None, search: search.clone(), count: 5,
+            kinds: Kind::all().to_vec(),
             generating: false, error: None, results: Vec::new(), _search_sub: search_sub,
         });
         self.review.draft = None;
@@ -659,7 +1031,15 @@ impl Workspace {
                 .bg(theme::raised(Theme::bg_body())).flex().items_start().gap(px(8.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
                 .child(ui::checkbox(r.selected))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
-                    .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).child(r.front.clone()))
+                    .child(div().flex().items_center().gap(px(6.))
+                        .child(div().text_size(px(9.)).px(px(5.)).rounded(px(4.)).bg(Theme::fill_hover_strong())
+                            .text_color(Theme::text_caption()).child(r.kind.label()))
+                        .child(div().flex_1().min_w_0().text_size(px(12.)).font_weight(FontWeight::MEDIUM).truncate().child(r.front.clone())))
+                    .when(!r.options.is_empty(), |d| d.child(div().text_size(px(10.)).text_color(Theme::text_placeholder())
+                        .child(r.options.iter().enumerate().map(|(i, o)| {
+                            let right = r.correct.contains(&(i as u32));
+                            format!("{}{o}", if right { "✓" } else { "" })
+                        }).collect::<Vec<_>>().join("  "))))
                     .child(div().text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_caption()).child(r.back.clone())))
                 .on_click(cx.listener(move |w, _, _, cx| { if let Some(a) = &mut w.review.ai && let Some(r) = a.results.get_mut(i) { r.selected = !r.selected; } cx.notify(); })));
         }
@@ -692,6 +1072,28 @@ impl Workspace {
                             cx.notify();
                         })))))
             .child(doc_list)
+            .child(div().flex().items_center().gap(px(8.))
+                .child(label(tr("题型", "Types")))
+                .child(div().flex().flex_wrap().items_center().gap(px(4.))
+                    .children(Kind::all().iter().enumerate().map(|(i, k)| {
+                        let on = a.kinds.contains(k);
+                        let kind = *k;
+                        div().id(("ai-kind", i)).h(px(26.)).px(px(9.)).flex().items_center().rounded(px(7.)).cursor_pointer()
+                            .border_1().border_color(if on { Theme::primary() } else { Theme::line_border() })
+                            .bg(if on { theme::ca(0x2383e2, 0.10) } else { theme::raised(Theme::bg_body()) })
+                            .text_size(px(11.)).text_color(if on { Theme::primary() } else { Theme::text_caption() })
+                            .hover(|s| s.bg(Theme::fill_hover()))
+                            .child(k.label())
+                            .on_click(cx.listener(move |w, _, _, cx| {
+                                if let Some(a) = &mut w.review.ai {
+                                    match a.kinds.iter().position(|x| *x == kind) {
+                                        Some(j) => { a.kinds.remove(j); }
+                                        None => a.kinds.push(kind),
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                    }))))
             .child(div().flex().items_center().gap(px(8.))
                 .child(div().flex_1().text_size(px(11.)).text_color(Theme::text_caption()).child(crate::localized_format!("已选 {} 篇文档", "{} documents selected", chosen)))
                 .child(label(tr("卡片数量", "Cards")))
@@ -816,11 +1218,14 @@ impl Workspace {
             return cx.notify();
         }
         let source = parts.join("\n\n---\n\n");
-        self.review.ai.as_mut().unwrap().generating = true;
-        self.review.ai.as_mut().unwrap().error = None;
-        self.review.ai.as_mut().unwrap().results.clear();
+        let kinds = match &self.review.ai { Some(a) => a.kinds.clone(), None => Kind::all().to_vec() };
+        if let Some(a) = &mut self.review.ai {
+            a.generating = true;
+            a.error = None;
+            a.results.clear();
+        }
         cx.notify();
-        let work = cx.background_executor().spawn(async move { generate_ai(&base, &key, &model, &source, count) });
+        let work = cx.background_executor().spawn(async move { generate_ai(&base, &key, &model, &source, count, &kinds) });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |w, _, cx| {
@@ -828,7 +1233,7 @@ impl Workspace {
                     a.generating = false;
                     match result {
                         Ok(cards) if cards.is_empty() => a.error = Some(tr("没有生成可用的卡片，请补充材料或换一个模型", "No usable cards came back; add material or try another model").into()),
-                        Ok(cards) => a.results = cards.into_iter().take(count as usize).map(|(front, back)| AiDraft { front, back, selected: true }).collect(),
+                        Ok(cards) => a.results = cards.into_iter().take(count as usize).collect(),
                         Err(e) => a.error = Some(e.into()),
                     }
                 }
@@ -850,7 +1255,9 @@ impl Workspace {
             let (front, back) = (r.front.trim().to_string(), r.back.trim().to_string());
             if front.is_empty() || back.is_empty() { continue }
             self.review.cards.push(Card {
-                id: uuid::Uuid::new_v4().to_string(), front, back, created: at, due: at,
+                id: uuid::Uuid::new_v4().to_string(), front, back, kind: r.kind,
+                options: r.options, correct: r.correct,
+                created: at, due: at,
                 interval: 0, ease: 2.5, reps: 0, lapses: 0, state: State::New, last: 0,
             });
             added += 1;
@@ -886,12 +1293,58 @@ impl Workspace {
         let mut queue: Vec<String> = due.into_iter().map(|c| c.id).collect();
         queue.extend(new.into_iter().take(new_budget).map(|c| c.id));
         queue.truncate(review_room);
+        // 随机复习: one shuffle per session, seeded from the clock so two runs differ.
+        if self.review.order == Order::Random && queue.len() > 1 {
+            let mut rng = Rng::new(crate::time::now_ms() ^ (queue.len() as u64) << 17);
+            shuffle(&mut queue, &mut rng);
+        }
         if queue.is_empty() {
             self.show_toast(tr("现在没有需要复习的卡片", "Nothing is due right now"), cx);
             return;
         }
         self.review.draft = None;
-        self.review.session = Some(Session { queue, at: 0, revealed: false, completed: 0 });
+        self.review.exam = None;
+        self.review.session = Some(Session::new(queue));
+        cx.notify();
+    }
+
+    /// 单击一个选项: mark it, and for a single-answer card reveal at once.
+    fn pick_option(&mut self, index: u32, cx: &mut Context<Self>) {
+        let Some(s) = self.review.session.as_mut() else { return };
+        if s.revealed || s.scored { return }
+        let multi = s.queue.get(s.at)
+            .and_then(|id| self.review.cards.iter().find(|c| &c.id == id))
+            .is_some_and(|c| c.kind == Kind::Multi);
+        if multi {
+            match s.picks.iter().position(|p| *p == index) {
+                Some(i) => { s.picks.remove(i); }
+                None => s.picks.push(index),
+            }
+            cx.notify();
+        } else {
+            s.picks = vec![index];
+            s.revealed = true;
+            s.scored = true;
+            cx.notify();
+        }
+    }
+
+    /// 判断题's two buttons: pick an index and reveal together.
+    fn judge_answer(&mut self, index: u32, cx: &mut Context<Self>) {
+        let Some(s) = self.review.session.as_mut() else { return };
+        if s.revealed { return }
+        s.picks = vec![index];
+        s.revealed = true;
+        s.scored = true;
+        cx.notify();
+    }
+
+    /// 多选's submit: reveal and score the picks.
+    fn submit_picks(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.review.session.as_mut() else { return };
+        if s.revealed || s.picks.is_empty() { return }
+        s.revealed = true;
+        s.scored = true;
         cx.notify();
     }
 
@@ -910,6 +1363,8 @@ impl Workspace {
             s.completed += 1;
             s.at += 1;
             s.revealed = false;
+            s.picks.clear();
+            s.scored = false;
         }
         cx.notify();
     }
@@ -946,9 +1401,89 @@ impl Workspace {
             }));
         }
         front.update(cx, |f, cx| f.select_all_text(cx));
-        self.review.draft = Some(Draft { id: card.map(|c| c.id), front: front.clone(), back, armed: false, error: None });
+        // 选择题's existing choices, one field each; a fresh choice card opens
+        // with two blank rows so there is something to fill in.
+        let kind = card.as_ref().map(|c| c.kind).unwrap_or(Kind::Front);
+        let existing = card.as_ref().map(|c| c.options.clone()).unwrap_or_default();
+        let mut texts = existing.clone();
+        if kind.is_choice() && texts.len() < 2 { texts.resize(2, String::new()); }
+        let options: Vec<Entity<TextField>> = texts.iter().map(|t| {
+            let text = t.clone();
+            cx.new(move |cx| {
+                let mut f = TextField::new(tr("选项", "Option"), cx);
+                f.size = 13.;
+                f.line_height = 21.;
+                f.set_text(&text, cx);
+                f
+            })
+        }).collect();
+        let correct = card.as_ref().map(|c| c.correct.clone()).unwrap_or_default();
+        self.review.draft = Some(Draft { id: card.map(|c| c.id), front: front.clone(), back, kind, options, correct, armed: false, error: None });
         self.review._subs = subs;
         window.focus(&front.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Switch the draft's 题型. Choice cards open with two blank options so there
+    /// is something to fill in; 判断 opens with 正确 / 错误.
+    fn set_draft_kind(&mut self, kind: Kind, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.review.draft.as_mut() else { return };
+        if d.kind == kind { return }
+        d.kind = kind;
+        d.error = None;
+        if kind.is_choice() {
+            if d.options.len() < 2 {
+                let defaults = if kind == Kind::Judge {
+                    vec![tr("正确", "True").to_string(), tr("错误", "False").to_string()]
+                } else { vec![String::new(); 2] };
+                for text in defaults {
+                    d.options.push(cx.new(move |cx| {
+                        let mut f = TextField::new(tr("选项", "Option"), cx);
+                        f.size = 13.;
+                        f.line_height = 21.;
+                        f.set_text(&text, cx);
+                        f
+                    }));
+                }
+            }
+            if kind == Kind::Judge || d.correct.is_empty() { d.correct = vec![0] }
+        } else {
+            d.correct.clear();
+        }
+        cx.notify();
+    }
+
+    fn add_draft_option(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = self.review.draft.as_mut() else { return };
+        if d.options.len() >= 8 { return }
+        d.options.push(cx.new(|cx| {
+            let mut f = TextField::new(tr("选项", "Option"), cx);
+            f.size = 13.;
+            f.line_height = 21.;
+            f
+        }));
+        cx.notify();
+    }
+
+    fn remove_draft_option(&mut self, index: u32, cx: &mut Context<Self>) {
+        let Some(d) = self.review.draft.as_mut() else { return };
+        if d.options.len() <= 2 || index as usize >= d.options.len() { return }
+        d.options.remove(index as usize);
+        // Shift the key down past the removed row.
+        d.correct.retain(|c| *c != index);
+        for c in d.correct.iter_mut() { if *c > index { *c -= 1 } }
+        cx.notify();
+    }
+
+    fn toggle_draft_correct(&mut self, index: u32, single: bool, cx: &mut Context<Self>) {
+        let Some(d) = self.review.draft.as_mut() else { return };
+        if single {
+            d.correct = vec![index];
+        } else if let Some(i) = d.correct.iter().position(|c| *c == index) {
+            d.correct.remove(i);
+        } else {
+            d.correct.push(index);
+        }
         cx.notify();
     }
 
@@ -956,21 +1491,59 @@ impl Workspace {
         let Some(d) = &self.review.draft else { return };
         let front = d.front.read(cx).text.trim().to_string();
         let back = d.back.read(cx).text.trim().to_string();
-        if front.is_empty() || back.is_empty() {
-            self.review.draft.as_mut().unwrap().error = Some(tr("正面和背面都不能为空", "Front and back are both required").into());
+        let kind = d.kind;
+        let options: Vec<String> = d.options.iter().map(|f| f.read(cx).text.trim().to_string()).collect();
+        let mut correct = d.correct.clone();
+        // Validation per 题型, so a broken choice card never reaches the deck.
+        let error = if front.is_empty() {
+            Some(tr("题干不能为空", "The question cannot be empty").to_string())
+        } else if kind == Kind::Cloze && !front.contains("___") {
+            Some(tr("填空题的题干需要用 ___ 标出空格", "A cloze needs ___ to mark the blank").to_string())
+        } else if kind.is_choice() {
+            if options.iter().filter(|o| !o.is_empty()).count() < 2 {
+                Some(tr("至少要有两个选项", "At least two options are required").to_string())
+            } else if correct.is_empty() {
+                Some(tr("请勾选正确项", "Mark the correct option").to_string())
+            } else if kind != Kind::Multi && correct.len() > 1 {
+                Some(tr("单选题只能有一个正确项", "A single-choice card takes one right answer").to_string())
+            } else { None }
+        } else if back.is_empty() {
+            Some(tr("答案不能为空", "The answer cannot be empty").to_string())
+        } else { None };
+        if let Some(msg) = error {
+            self.review.draft.as_mut().unwrap().error = Some(msg.into());
             return cx.notify();
         }
+        // Keep only filled options and remap the key onto the surviving rows.
+        let (options, correct) = if kind.is_choice() {
+            correct.sort_unstable();
+            correct.dedup();
+            let mut remap = Vec::new();
+            let mut kept = Vec::new();
+            for (i, o) in options.iter().enumerate() {
+                if !o.is_empty() { remap.push((i as u32, kept.len() as u32)); kept.push(o.clone()); }
+            }
+            let key: Vec<u32> = correct.iter().filter_map(|c| remap.iter().find(|(from, _)| from == c).map(|(_, to)| *to)).collect();
+            (kept, key)
+        } else { (Vec::new(), Vec::new()) };
+        // A choice card's answer text is derived from the key, so the reveal reads right.
+        let back = if kind.is_choice() {
+            correct.iter().filter_map(|i| options.get(*i as usize)).cloned().collect::<Vec<_>>().join(tr("、", ", "))
+        } else { back };
         let at = now();
         match &d.id {
             Some(id) => {
                 if let Some(card) = self.review.cards.iter_mut().find(|c| &c.id == id) {
                     card.front = front;
                     card.back = back;
+                    card.kind = kind;
+                    card.options = options;
+                    card.correct = correct;
                 }
             }
             None => self.review.cards.push(Card {
-                id: uuid::Uuid::new_v4().to_string(), front, back, created: at, due: at,
-                interval: 0, ease: 2.5, reps: 0, lapses: 0, state: State::New, last: 0,
+                id: uuid::Uuid::new_v4().to_string(), front, back, kind, options, correct,
+                created: at, due: at, interval: 0, ease: 2.5, reps: 0, lapses: 0, state: State::New, last: 0,
             }),
         }
         self.review.cards.sort_by_key(|c| (c.state == State::New, c.due, c.front.clone()));
@@ -1004,6 +1577,109 @@ impl Workspace {
     pub(crate) fn change_review_max(&mut self, delta: i32, cx: &mut Context<Self>) {
         self.set_pref(|p| p.review_max_per_day = (p.review_max_per_day as i32 + delta * 25).clamp(25, 2000) as u32, cx);
     }
+
+    /// 设置 › 复习 › 试卷题量: 3–50 questions.
+    pub(crate) fn change_review_exam(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.set_pref(|p| p.review_exam_size = (p.review_exam_size as i32 + delta * 5).clamp(3, 50) as u32, cx);
+    }
+
+    /// 复习 › 随机复习: shuffle the next session's queue.
+    pub(crate) fn set_review_random(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.review.order = if on { Order::Random } else { Order::Sequential };
+        if self.review.session.is_some() {
+            // The order applies from the next session; the running one keeps its queue.
+        }
+        self.set_pref(move |p| p.review_random = on, cx);
+    }
+
+    // ---- 试卷
+
+    /// Build a sheet from every card, or only the cards this session would use.
+    pub(crate) fn start_exam(&mut self, only_due: bool, cx: &mut Context<Self>) {
+        let at = now();
+        let p = settings::prefs();
+        let mut pool: Vec<Card> = self.review.cards.iter()
+            .filter(|c| !only_due || c.state == State::New || c.due <= at)
+            .cloned().collect();
+        if pool.is_empty() {
+            self.show_toast(tr("还没有可出题的卡片", "No cards to make a paper from"), cx);
+            return;
+        }
+        let mut rng = Rng::new(crate::time::now_ms() ^ (pool.len() as u64) << 19);
+        shuffle(&mut pool, &mut rng);
+        // A paper of 10 answers is a reasonable sitting; shorter decks use what they have.
+        let take = pool.len().min(p.review_exam_size.max(3) as usize);
+        let items: Vec<ExamItem> = pool.into_iter().take(take).map(|c| ExamItem {
+            front: c.front, kind: c.kind, options: c.options, correct: c.correct,
+        }).collect();
+        let n = items.len();
+        self.review.session = None;
+        self.review.draft = None;
+        self.review.ai = None;
+        self.review.exam = Some(Exam { cards: items, at: 0, picks: vec![Vec::new(); n], score: None });
+        cx.notify();
+    }
+
+    /// 试卷 › 选择一个选项.
+    fn exam_pick(&mut self, index: u32, cx: &mut Context<Self>) {
+        let Some(e) = self.review.exam.as_mut() else { return };
+        if e.score.is_some() { return }
+        let Some(item) = e.cards.get(e.at) else { return };
+        let multi = item.kind == Kind::Multi;
+        let Some(row) = e.picks.get_mut(e.at) else { return };
+        if multi {
+            match row.iter().position(|p| *p == index) {
+                Some(i) => { row.remove(i); }
+                None => row.push(index),
+            }
+        } else {
+            *row = vec![index];
+        }
+        cx.notify();
+    }
+
+    /// 试卷 › 下一题 / 交卷: advance, and score when the last item is answered.
+    fn exam_next(&mut self, cx: &mut Context<Self>) {
+        let Some(e) = self.review.exam.as_mut() else { return };
+        if e.score.is_some() { return }
+        if e.picks.get(e.at).is_none_or(|p| p.is_empty()) {
+            // Nothing chosen: stay put rather than skip into an empty answer.
+            if e.cards.get(e.at).is_some_and(|c| !c.kind.is_choice()) { /* free-text: allowed */ } else { return }
+        }
+        if e.at + 1 < e.cards.len() {
+            e.at += 1;
+            return cx.notify();
+        }
+        // Last item: score the whole sheet.
+        let mut right = 0u32;
+        for (item, picks) in e.cards.iter().zip(e.picks.iter()) {
+            let ok = if item.kind.is_choice() {
+                let mut a = picks.clone(); a.sort_unstable(); a.dedup();
+                let mut b = item.correct.clone(); b.sort_unstable(); b.dedup();
+                !b.is_empty() && a == b
+            } else {
+                // Free-text has no answer key: count it as done, not right.
+                false
+            };
+            if ok { right += 1 }
+        }
+        let total = e.cards.len() as u32;
+        let percent = right.checked_mul(100).and_then(|n| n.checked_div(total)).unwrap_or(0);
+        e.score = Some(ExamScore { right, total, percent });
+        let record = ExamRecord { time: now(), right, total };
+        self.review.exams.push(record);
+        if self.review.exams.len() > 50 {
+            let drop = self.review.exams.len() - 50;
+            self.review.exams.drain(0..drop);
+        }
+        if let Err(err) = save_exams(&self.review.exams) {
+            self.show_toast_kind(ui::ToastKind::Error, &format!("{}{err}", tr("保存失败：", "Could not save: ")), cx);
+        }
+        cx.notify();
+    }
+
+    /// 试卷 › 重做 or 完成.
+    fn exam_finish(&mut self, cx: &mut Context<Self>) { self.review.exam = None; cx.notify(); }
 }
 
 fn ai_text_of(value: &serde_json::Value) -> String {
@@ -1014,7 +1690,7 @@ fn ai_text_of(value: &serde_json::Value) -> String {
     String::new()
 }
 
-fn ai_parse_cards(content: &str, limit: usize) -> Result<Vec<(String, String)>, String> {
+fn ai_parse_cards(content: &str, limit: usize, kinds: &[Kind]) -> Result<Vec<AiDraft>, String> {
     let mut text = content.trim().to_string();
     if let Some(i) = text.find("```") {
         let after = text[i + 3..].trim_start_matches("json").trim_start_matches("JSON");
@@ -1032,6 +1708,32 @@ fn ai_parse_cards(content: &str, limit: usize) -> Result<Vec<(String, String)>, 
     let cards = value.get("cards").and_then(|c| c.as_array()).or_else(|| value.as_array()).ok_or_else(|| "AI 返回中没有 cards".to_string())?;
     let mut out = Vec::new();
     for card in cards {
+        let raw_kind = card.get("kind").and_then(|v| v.as_str()).unwrap_or("front");
+        // The requested set wins: a type that was not asked for is folded back to
+        // 问答 so the sheet never mixes in a shape the reader did not choose.
+        let asked = match raw_kind.to_ascii_lowercase().as_str() {
+            "cloze" => Kind::Cloze,
+            "single" => Kind::Single,
+            "multi" => Kind::Multi,
+            "judge" => Kind::Judge,
+            _ => Kind::Front,
+        };
+        let mut kind = if kinds.is_empty() || kinds.contains(&asked) { asked } else { Kind::Front };
+        // Whether the model meant a choice card. A fold to 问答 still needs its
+        // answer, so this follows what was asked, not what survived.
+        let requested_choice = asked.is_choice();
+        let options: Vec<String> = card.get("options").and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|o| o.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        let mut correct: Vec<u32> = card.get("correct").and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|c| c.as_u64()).map(|n| n as u32).collect())
+            .unwrap_or_default();
+        // A choice card without usable options or a key is downgraded, never shown broken.
+        let mut downgraded = false;
+        if requested_choice && (options.len() < 2 || correct.iter().any(|c| *c as usize >= options.len()) || correct.is_empty()) {
+            downgraded = true;
+        }
+        if asked == Kind::Single || asked == Kind::Judge { correct.truncate(1); }
         let mut front = card.get("front").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let mut back = card.get("back").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if (front.is_empty() || back.is_empty()) && let Some(content) = card.get("content").and_then(|v| v.as_str())
@@ -1039,8 +1741,16 @@ fn ai_parse_cards(content: &str, limit: usize) -> Result<Vec<(String, String)>, 
             front = f.trim().to_string();
             back = b.trim().to_string();
         }
+        // Derive the answer text from the key while the card is still a choice
+        // card, so a downgrade below keeps something to show.
+        if requested_choice && back.is_empty() && !correct.is_empty() {
+            back = correct.iter().filter_map(|i| options.get(*i as usize)).cloned().collect::<Vec<_>>().join(tr("、", ", "));
+        }
+        if downgraded { kind = Kind::Front }
+        // 填空 needs a blank to fill; a sentence without one is a 问答 instead.
+        if kind == Kind::Cloze && !front.contains("___") { kind = Kind::Front }
         if front.is_empty() || back.is_empty() { continue }
-        out.push((front, back));
+        out.push(AiDraft { front, back, kind, options: if kind.is_choice() { options } else { Vec::new() }, correct: if kind.is_choice() { correct } else { Vec::new() }, selected: true });
         if out.len() >= limit { break }
     }
     if out.is_empty() { return Err("AI 没有返回可用的问答卡片".into()) }
@@ -1048,17 +1758,34 @@ fn ai_parse_cards(content: &str, limit: usize) -> Result<Vec<(String, String)>, 
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn generate_ai(base: &str, key: &str, model: &str, source: &str, count: u32) -> Result<Vec<(String, String)>, String> {
+fn generate_ai(base: &str, key: &str, model: &str, source: &str, count: u32, kinds: &[Kind]) -> Result<Vec<AiDraft>, String> {
     use std::io::Write;
     let base = base.trim().trim_end_matches('/');
     if base.is_empty() { return Err("接口地址为空".into()) }
     let url = if base.ends_with("/chat/completions") { base.to_string() } else { format!("{base}/chat/completions") };
+    let want: Vec<&str> = if kinds.is_empty() { Kind::all().iter().map(|k| k.label()).collect() }
+        else { kinds.iter().map(|k| k.label()).collect() };
+    let kinds_en = if kinds.is_empty() {
+        "front (question/answer), cloze, single, multi, judge".to_string()
+    } else {
+        kinds.iter().map(|k| match k {
+            Kind::Front => "front", Kind::Cloze => "cloze", Kind::Single => "single",
+            Kind::Multi => "multi", Kind::Judge => "judge",
+        }).collect::<Vec<_>>().join(", ")
+    };
     let system = format!(
-        "你是 QuietNext 的认知制卡引擎。把用户提供的笔记材料拆成适合间隔重复的原子问答卡片。\n\
-         规则：一张卡片只考一个事实；问题短而明确；答案简洁；优先核心定义、机制、易错点；不要编造材料中没有的事实；材料不足时少出卡。\n\
-         生成不超过 {count} 张卡片，使用材料本身的语言。\n\
-         只输出 JSON，不要 Markdown 代码块或解释：{{\"cards\":[{{\"front\":\"问题\",\"back\":\"答案\"}}]}}"
+        "你是 QuietNext 的认知制卡引擎。把用户提供的笔记材料拆成适合间隔重复的原子题目。\n\
+         规则：一题只考一个事实；题干短而明确；不要编造材料中没有的事实；材料不足时少出题。\n\
+         题型只用这三种：{kinds_en}。\n\
+         - cloze：front 是一句含 ___ 的原文，back 是填进去的词。\n\
+         - single：front 是题干，options 给 4 个选项，correct 是正确项下标（从 0 起，只有一个）。\n\
+         - multi：同上，但 correct 有 2 个或以上下标。\n\
+         - judge：front 是陈述句，options 固定为 [\"正确\",\"错误\"]，correct 只有一个下标。\n\
+         - front：front 是问题，back 是答案。\n\
+         生成不超过 {count} 道题，使用材料本身的语言。\n\
+         只输出 JSON，不要 Markdown 代码块或解释：{{\"cards\":[{{\"kind\":\"single\",\"front\":\"…\",\"options\":[\"…\",\"…\"],\"correct\":[0],\"back\":\"…\"}}]}}"
     );
+    let _ = want;
     let body = serde_json::json!({
         "model": model,
         "messages": [
@@ -1066,7 +1793,7 @@ fn generate_ai(base: &str, key: &str, model: &str, source: &str, count: u32) -> 
             {"role": "user", "content": format!("学习材料：\n\n{source}")}
         ],
         "temperature": 0.4,
-        "max_tokens": 1200 + count as i64 * 250
+        "max_tokens": 1200 + count as i64 * 320
     }).to_string();
     let header = fdl_core::vfs::temp_dir().join(format!("quiet-next-ai-{}.hdr", uuid::Uuid::new_v4()));
     fdl_core::vfs::write(&header, format!("Authorization: Bearer {key}\n")).map_err(|e| format!("写入请求头失败：{e}"))?;
@@ -1098,27 +1825,124 @@ fn generate_ai(base: &str, key: &str, model: &str, source: &str, count: u32) -> 
     if let Some(message) = value.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()) { return Err(message.to_string()) }
     let content = value.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("message"))
         .and_then(|m| m.get("content")).map(ai_text_of).unwrap_or_default();
-    ai_parse_cards(&content, count as usize)
+    ai_parse_cards(&content, count as usize, kinds)
 }
 
 #[cfg(target_family = "wasm")]
-fn generate_ai(_base: &str, _key: &str, _model: &str, _source: &str, _count: u32) -> Result<Vec<(String, String)>, String> {
+fn generate_ai(_base: &str, _key: &str, _model: &str, _source: &str, _count: u32, _kinds: &[Kind]) -> Result<Vec<AiDraft>, String> {
     Err("网页版暂不支持 AI 生成".into())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ai_parse_cards;
+    use super::{ai_parse_cards, Card, Kind, Rng, State};
+
+    fn fronts(drafts: &[super::AiDraft]) -> Vec<&str> { drafts.iter().map(|d| d.front.as_str()).collect() }
 
     #[test]
     fn parses_ai_cards() {
-        let plain = ai_parse_cards(r#"{"cards":[{"front":"问","back":"答"}]}"#, 5).unwrap();
-        assert_eq!(plain, vec![("问".to_string(), "答".to_string())]);
-        let fenced = ai_parse_cards("```json\n{\"cards\":[{\"content\":\"问题\\n\\n---div---\\n\\n答案\"}]}\n```", 5).unwrap();
-        assert_eq!(fenced, vec![("问题".to_string(), "答案".to_string())]);
-        let thinking = ai_parse_cards(" thinkinghidden</think>{\"cards\":[{\"front\":\"A\",\"back\":\"B\"},{\"front\":\"\",\"back\":\"x\"}]}", 5).unwrap();
+        let all = Kind::all();
+        let plain = ai_parse_cards(r#"{"cards":[{"front":"问","back":"答"}]}"#, 5, &all).unwrap();
+        assert_eq!(plain.len(), 1);
+        assert_eq!((plain[0].front.as_str(), plain[0].back.as_str()), ("问", "答"));
+        assert_eq!(plain[0].kind, Kind::Front);
+        let fenced = ai_parse_cards("```json\n{\"cards\":[{\"content\":\"问题\\n\\n---div---\\n\\n答案\"}]}\n```", 5, &all).unwrap();
+        assert_eq!(fenced[0].front, "问题");
+        assert_eq!(fenced[0].back, "答案");
+        let thinking = ai_parse_cards(" thinkinghidden</think>{\"cards\":[{\"front\":\"A\",\"back\":\"B\"},{\"front\":\"\",\"back\":\"x\"}]}", 5, &all).unwrap();
         assert_eq!(thinking.len(), 1);
-        assert!(ai_parse_cards("{}", 5).is_err());
+        assert!(ai_parse_cards("{}", 5, &all).is_err());
+    }
+
+    /// The four 题型 survive parsing, and a malformed choice card falls back to 问答.
+    #[test]
+    fn parses_the_four_card_kinds() {
+        let json = r#"{"cards":[
+            {"kind":"cloze","front":"地球是___的","back":"圆","options":[],"correct":[]},
+            {"kind":"single","front":"2+2?","options":["3","4","5"],"correct":[1],"back":""},
+            {"kind":"multi","front":"偶数?","options":["2","3","4"],"correct":[0,2],"back":""},
+            {"kind":"judge","front":"天是蓝的","options":["正确","错误"],"correct":[0],"back":""},
+            {"kind":"single","front":"坏题","options":["只有一个"],"correct":[5],"back":"x"},
+            {"kind":"cloze","front":"没有空格","back":"x"}
+        ]}"#;
+        let out = ai_parse_cards(json, 10, &Kind::all()).unwrap();
+        assert_eq!(out[0].kind, Kind::Cloze);
+        assert_eq!(out[1].kind, Kind::Single);
+        assert_eq!(out[1].correct, vec![1]);
+        // A single-choice card derives its answer text from the key.
+        assert_eq!(out[1].back, "4");
+        assert_eq!(out[2].kind, Kind::Multi);
+        assert_eq!(out[2].correct, vec![0, 2]);
+        assert_eq!(out[3].kind, Kind::Judge);
+        // Too few options / out-of-range key degrades to 问答 rather than breaking.
+        assert_eq!(out[4].kind, Kind::Front);
+        // A cloze without a blank is also 问答.
+        assert_eq!(out[5].kind, Kind::Front);
+    }
+
+    /// Only the requested 题型 come through; the rest fold back to 问答.
+    #[test]
+    fn the_requested_kinds_win() {
+        let json = r#"{"cards":[
+            {"kind":"single","front":"a","options":["x","y"],"correct":[0],"back":""},
+            {"kind":"cloze","front":"b ___","back":"y"}
+        ]}"#;
+        let out = ai_parse_cards(json, 10, &[Kind::Cloze]).unwrap();
+        // The single-choice card folds to 问答, keeping its derived answer text.
+        assert_eq!(out[0].kind, Kind::Front, "single was not requested");
+        assert_eq!(out[0].back, "x");
+        assert!(out[0].options.is_empty(), "a 问答 carries no options");
+        assert_eq!(out[1].kind, Kind::Cloze);
+    }
+
+    /// The four 题型 are stored and reloaded unchanged; old files default to 问答.
+    #[test]
+    fn card_kinds_round_trip() {
+        let card = Card {
+            id: "c".into(), front: "2+2?".into(), back: "4".into(), kind: Kind::Single,
+            options: vec!["3".into(), "4".into()], correct: vec![1],
+            created: 1, due: 1, interval: 0, ease: 2.5, reps: 0, lapses: 0, state: State::New, last: 0,
+        };
+        let json = serde_json::to_string(&card).unwrap();
+        let back: Card = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.kind, Kind::Single);
+        assert_eq!(back.correct, vec![1]);
+        // A pre-题型 file has none of the new fields.
+        let old: Card = serde_json::from_str(r#"{"id":"o","front":"q","back":"a"}"#).unwrap();
+        assert_eq!(old.kind, Kind::Front);
+        assert!(old.options.is_empty());
+    }
+
+    #[test]
+    fn a_choice_card_scores_by_exact_set() {
+        let card = Card {
+            id: "c".into(), front: "pick".into(), back: "".into(), kind: Kind::Multi,
+            options: vec!["a".into(), "b".into(), "c".into()], correct: vec![0, 2],
+            created: 0, due: 0, interval: 0, ease: 0., reps: 0, lapses: 0, state: State::New, last: 0,
+        };
+        assert!(card.is_right(&[2, 0]), "order does not matter");
+        assert!(!card.is_right(&[0]));
+        assert!(!card.is_right(&[0, 1, 2]));
+        assert!(card.answer_text().contains('a') && card.answer_text().contains('c'));
+    }
+
+    /// The shuffle is a permutation, and the same seed replays it.
+    #[test]
+    fn shuffle_permutes_and_replays() {
+        let mut a: Vec<u32> = (0..20).collect();
+        let mut rng = Rng::new(42);
+        super::shuffle(&mut a, &mut rng);
+        let mut sorted = a.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..20).collect::<Vec<u32>>(), "kept every element");
+        assert_ne!(a, (0..20).collect::<Vec<u32>>(), "actually moved something");
+        let mut b: Vec<u32> = (0..20).collect();
+        super::shuffle(&mut b, &mut Rng::new(42));
+        assert_eq!(a, b, "same seed, same order");
+        // An empty or one-item slice is left alone.
+        let mut empty: Vec<u32> = vec![];
+        super::shuffle(&mut empty, &mut Rng::new(1));
+        assert!(empty.is_empty());
     }
 
     #[test]
@@ -1138,8 +1962,9 @@ mod tests {
             let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             stream.write_all(response.as_bytes()).unwrap();
         });
-        let cards = super::generate_ai(&format!("http://127.0.0.1:{port}/v1"), "test-key", "test-model", "lesson", 2).unwrap();
-        assert_eq!(cards, vec![("Q".to_string(), "A".to_string())]);
+        let cards = super::generate_ai(&format!("http://127.0.0.1:{port}/v1"), "test-key", "test-model", "lesson", 2, &Kind::all()).unwrap();
+        assert_eq!(fronts(&cards), vec!["Q"]);
+        assert_eq!(cards[0].back, "A");
         server.join().unwrap();
     }
 }
