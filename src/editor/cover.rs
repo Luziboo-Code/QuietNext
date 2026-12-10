@@ -41,6 +41,10 @@ pub(super) struct OnlineUi {
     pub items: Vec<super::cover_online::Item>,
     /// Which page 换一批 has walked to; each source starts at 0.
     pub page: u32,
+    /// Unsplash's search box; Enter runs the search.
+    pub search: Option<Entity<crate::input::TextField>>,
+    /// The query the current list was fetched with.
+    pub query: String,
     /// Downloading the list (not the images).
     pub loading: bool,
     pub error: Option<SharedString>,
@@ -52,7 +56,8 @@ impl Default for OnlineUi {
     fn default() -> Self {
         Self {
             source: super::cover_online::load_prefs().source,
-            items: Vec::new(), page: 0, loading: false, error: None, applying: false,
+            items: Vec::new(), page: 0, search: None, query: String::new(),
+            loading: false, error: None, applying: false,
         }
     }
 }
@@ -267,8 +272,28 @@ impl Editor {
         self.menu = menu;
         self.menu_hovered = false;
         // The 在线 tab fetches when it is first shown, then keeps its list.
-        if online && self.cover_ui.online.items.is_empty() && !self.cover_ui.online.loading {
-            self.fetch_online(cx);
+        if online {
+            if self.cover_ui.online.search.is_none() {
+                let field = cx.new(|cx| {
+                    let mut f = crate::input::TextField::new(crate::settings::tr("搜索 Unsplash 图片", "Search Unsplash"), cx);
+                    f.size = 12.;
+                    f.line_height = 18.;
+                    f
+                });
+                cx.subscribe(&field, |e: &mut Editor, _, ev: &crate::input::TextFieldEvent, cx| {
+                    if *ev == crate::input::TextFieldEvent::Submit {
+                        let text = e.cover_ui.online.search.as_ref().map(|f| f.read(cx).text.trim().to_string()).unwrap_or_default();
+                        e.cover_ui.online.query = text;
+                        e.cover_ui.online.page = 0;
+                        e.cover_ui.online.items.clear();
+                        e.fetch_online(cx);
+                    }
+                }).detach();
+                self.cover_ui.online.search = Some(field);
+            }
+            if self.cover_ui.online.items.is_empty() && !self.cover_ui.online.loading {
+                self.fetch_online(cx);
+            }
         }
         cx.notify();
     }
@@ -277,12 +302,13 @@ impl Editor {
     fn fetch_online(&mut self, cx: &mut Context<Self>) {
         let source = self.cover_ui.online.source;
         let page = self.cover_ui.online.page;
+        let query = self.cover_ui.online.query.clone();
         let key = super::cover_online::load_key();
         self.cover_ui.online.loading = true;
         self.cover_ui.online.error = None;
         cx.notify();
         let work = cx.background_executor().spawn(async move {
-            let list = super::cover_online::fetch(source, &key, page)?;
+            let list = super::cover_online::fetch(source, &key, page, &query)?;
             // Preview tiles: each is cached to `.quiet/cover-cache` once. A failed
             // preview is skipped rather than failing the whole list.
             for item in &list { let _ = super::cover_online::fetch_thumb(&item.thumb); }
@@ -606,12 +632,39 @@ impl Editor {
                     .on_click(cx.listener(|e, _, _, cx| e.next_online_page(cx))),
             );
         col = col.child(sources);
-        // The Unsplash key lives in 设置 › 外观; point there when it is missing.
-        if source == Source::Unsplash && cover_online::load_key().trim().is_empty() {
-            col = col.child(
-                div().mt(px(8.)).px(px(16.)).text_size(px(11.)).line_height(px(17.)).text_color(Theme::text_caption())
-                    .child(crate::settings::text("在 设置 › 外观 中填写 Unsplash Access Key 后即可浏览。")),
-            );
+        // Unsplash: a search box (Enter searches), and a pointer to 设置 when the
+        // key is missing.
+        if source == Source::Unsplash {
+            let field = online.search.as_ref().map(|f| {
+                div().flex_1().min_w_0().h(px(28.)).px(px(8.)).flex().items_center().text_size(px(12.))
+                    .rounded(px(7.)).border_1().border_color(Theme::line_border()).bg(crate::theme::raised(Theme::bg_body()))
+                    .child(icon("search", 13., Theme::icon()).mr(px(6.)))
+                    .child(f.clone()).into_any_element()
+            });
+            let mut row = div().mt(px(8.)).px(px(16.)).flex().items_center().gap(px(8.));
+            if let Some(field) = field { row = row.child(div().flex_1().min_w_0().child(field)) }
+            if online.search.is_some() {
+                row = row.child(
+                    div().id("cover-online-search-go").h(px(28.)).px(px(10.)).flex().items_center().gap(px(4.))
+                        .rounded(px(7.)).cursor_pointer().text_size(px(12.)).text_color(Theme::text_caption())
+                        .bg(Theme::fill_hover()).hover(|s| s.bg(Theme::fill_hover_strong()))
+                        .child(crate::settings::text("搜索"))
+                        .on_click(cx.listener(|e, _, _, cx| {
+                            let text = e.cover_ui.online.search.as_ref().map(|f| f.read(cx).text.trim().to_string()).unwrap_or_default();
+                            e.cover_ui.online.query = text;
+                            e.cover_ui.online.page = 0;
+                            e.cover_ui.online.items.clear();
+                            e.fetch_online(cx);
+                        })),
+                );
+            }
+            col = col.child(row);
+            if cover_online::load_key().trim().is_empty() {
+                col = col.child(
+                    div().mt(px(6.)).px(px(16.)).text_size(px(11.)).line_height(px(17.)).text_color(Theme::text_caption())
+                        .child(crate::settings::text("在 设置 › 外观 中填写 Unsplash Access Key 后即可浏览。")),
+                );
+            }
         }
         // The results, or what is happening instead.
         let body = if online.loading {
@@ -659,9 +712,11 @@ impl Editor {
         // other tabs fill the room the window has.
         let h = if tab == CoverTab::Online {
             let rows = self.cover_ui.online.items.len().div_ceil(4).max(1);
-            let key_hint = if self.cover_ui.online.source == super::cover_online::Source::Unsplash
-                && super::cover_online::load_key().trim().is_empty() { 25. } else { 0. };
-            (44. + 10. + 26. + 8. + rows as f32 * 74. + key_hint + 8.).clamp(160., 520.)
+            // Unsplash adds a search row, and a hint when the key is missing.
+            let unsplash = self.cover_ui.online.source == super::cover_online::Source::Unsplash;
+            let extra = if unsplash { 36. } else { 0. }
+                + if unsplash && super::cover_online::load_key().trim().is_empty() { 23. } else { 0. };
+            (44. + 10. + 26. + 8. + rows as f32 * 74. + extra + 8.).clamp(160., 520.)
         } else {
             (f32::from(window.viewport_size().height - a.bottom()) - 17.).clamp(120., 520.)
         };

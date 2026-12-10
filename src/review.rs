@@ -1251,7 +1251,30 @@ impl Workspace {
             self.review.ai.as_mut().unwrap().error = Some(tr("所选文档没有可用的正文", "The selected documents have no body text").into());
             return cx.notify();
         }
-        let source = parts.join("\n\n---\n\n");
+        let mut parts: Vec<(String, String)> = Vec::new();
+        for id in &ids {
+            let loaded = if self.current.as_deref() == Some(id.as_str()) {
+                self.editor.as_ref().map(|ed| {
+                    let ed = ed.read(cx);
+                    (crate::settings::display_title(&ed.core.doc.title.text), ed.core.doc.plain_text())
+                })
+            } else {
+                self.store.load(id).ok().map(|d| (crate::settings::display_title(&d.title.text), d.plain_text()))
+            };
+            if let Some((title, body)) = loaded {
+                let body: String = body.chars().take(12_000).collect();
+                if !body.trim().is_empty() { parts.push((title, body)); }
+            }
+        }
+        if parts.is_empty() {
+            self.review.ai.as_mut().unwrap().error = Some(tr("所选文档没有可用的正文", "The selected documents have no body text").into());
+            return cx.notify();
+        }
+        let source = parts.iter().map(|(t, b)| format!("# {t}\n\n{b}")).collect::<Vec<_>>().join("\n\n---\n\n");
+        // 出处: when the model names none, find the document that actually holds
+        // the question's opening words. This is far better than listing every
+        // selected title.
+        let docs: Vec<(String, String)> = parts.clone();
         let kinds = match &self.review.ai { Some(a) => a.kinds.clone(), None => Kind::all().to_vec() };
         if let Some(a) = &mut self.review.ai {
             a.generating = true;
@@ -1260,6 +1283,7 @@ impl Workspace {
         }
         cx.notify();
         let work = cx.background_executor().spawn(async move { generate_ai(&base, &key, &model, &source, count, &kinds) });
+        let docs = docs.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |w, _, cx| {
@@ -1267,7 +1291,10 @@ impl Workspace {
                     a.generating = false;
                     match result {
                         Ok(cards) if cards.is_empty() => a.error = Some(tr("没有生成可用的卡片，请补充材料或换一个模型", "No usable cards came back; add material or try another model").into()),
-                        Ok(cards) => a.results = cards.into_iter().take(count as usize).collect(),
+                        Ok(cards) => a.results = cards.into_iter().take(count as usize).map(|mut c| {
+                            if c.source.trim().is_empty() { c.source = source_of(&c.front, &docs) }
+                            c
+                        }).collect(),
                         Err(e) => a.error = Some(e.into()),
                     }
                 }
@@ -1736,6 +1763,26 @@ impl Workspace {
     fn exam_finish(&mut self, cx: &mut Context<Self>) { self.review.exam = None; cx.notify(); }
 }
 
+/// The document that holds `front`'s opening words, when one clearly does.
+/// Only used when the model omitted 出处; it is a hint, never a guess between
+/// equally plausible documents.
+fn source_of(front: &str, docs: &[(String, String)]) -> String {
+    if docs.len() == 1 { return docs[0].0.clone() }
+    // Compare letters and digits only: a question strips or re-spaces the source
+    // text often enough that punctuation and casing must not decide the match.
+    let norm = |s: &str| -> String { s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect() };
+    let front = norm(front);
+    if front.chars().count() < 4 { return String::new() }
+    for take in [24usize, 12, 8] {
+        let probe: String = front.chars().take(take).collect();
+        if probe.chars().count() < 4 { continue }
+        for (title, body) in docs {
+            if norm(body).contains(&probe) { return title.clone() }
+        }
+    }
+    String::new()
+}
+
 fn ai_text_of(value: &serde_json::Value) -> String {
     if let Some(s) = value.as_str() { return s.trim().to_string() }
     if let Some(parts) = value.as_array() {
@@ -1955,6 +2002,20 @@ mod tests {
         // Both are optional and default to empty.
         let bare = ai_parse_cards(r#"{"cards":[{"front":"q","back":"a"}]}"#, 5, &Kind::all()).unwrap();
         assert!(bare[0].source.is_empty() && bare[0].explain.is_empty());
+    }
+
+    /// 出处 falls back to the document that really holds the question.
+    #[test]
+    fn finds_the_source_document() {
+        let docs = vec![
+            ("甲".to_string(), "size:1mb..10mb 表达的含义是 k 到 m 之间。".to_string()),
+            ("乙".to_string(), "完全无关的内容".to_string()),
+        ];
+        assert_eq!(super::source_of("size:1mb..10mb 表达的含义是?", &docs), "甲");
+        // Only one document selected: it is the source by definition.
+        assert_eq!(super::source_of("别的问题", &docs[..1]), "甲");
+        // Nothing matches: leave it empty rather than lie.
+        assert_eq!(super::source_of("毫不相干的问题", &docs), "");
     }
 
     /// Only the requested 题型 come through; the rest fold back to 问答.

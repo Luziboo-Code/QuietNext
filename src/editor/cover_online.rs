@@ -85,18 +85,18 @@ pub fn fetch_full(item: &Item) -> Result<Vec<u8>, String> {
         .and_then(|b| if b.is_empty() { Err(crate::settings::tr("下载图片失败", "Could not download the image").to_string()) } else { Ok(b) })
 }
 
-/// The two lists, fetched on a background thread. `page` walks the archive:
-/// Bing keeps ~16 days (two windows), Unsplash pages through newest first.
+/// The two lists, fetched on a background thread. `page` walks the archive;
+/// `query` searches Unsplash and is ignored by Bing.
 #[cfg(not(target_family = "wasm"))]
-pub fn fetch(source: Source, key: &str, page: u32) -> Result<Vec<Item>, String> {
+pub fn fetch(source: Source, key: &str, page: u32, query: &str) -> Result<Vec<Item>, String> {
     match source {
         Source::Bing => bing(page),
-        Source::Unsplash => unsplash(key, page),
+        Source::Unsplash => unsplash(key, page, query),
     }
 }
 
 #[cfg(target_family = "wasm")]
-pub fn fetch(_source: Source, _key: &str, _page: u32) -> Result<Vec<Item>, String> {
+pub fn fetch(_source: Source, _key: &str, _page: u32, _query: &str) -> Result<Vec<Item>, String> {
     Err(crate::settings::tr("网页版暂不支持在线图库", "The web build has no online gallery").to_string())
 }
 
@@ -152,13 +152,23 @@ fn items_from_bing(bytes: &[u8]) -> Result<Vec<Item>, String> {
     Ok(items)
 }
 
-/// Unsplash: the official `/photos` endpoint, newest first.
+/// Unsplash: the official API. With a `query` it searches, otherwise it lists
+/// the newest photos; both walk `page`.
 #[cfg(not(target_family = "wasm"))]
-fn unsplash(key: &str, page: u32) -> Result<Vec<Item>, String> {
+fn unsplash(key: &str, page: u32, query: &str) -> Result<Vec<Item>, String> {
     if key.trim().is_empty() {
         return Err(crate::settings::tr("请先在 设置 › 外观 中填写 Unsplash Access Key", "Add an Unsplash Access Key in Settings › Appearance first").to_string());
     }
-    let url = format!("https://api.unsplash.com/photos?per_page=24&order_by=latest&page={}", page + 1);
+    let query = query.trim();
+    let url = if query.is_empty() {
+        format!("https://api.unsplash.com/photos?per_page=24&order_by=latest&page={}", page + 1)
+    } else {
+        format!(
+            "https://api.unsplash.com/search/photos?per_page=24&page={}&query={}",
+            page + 1,
+            url_encode(query),
+        )
+    };
     use std::io::Read as _;
     let mut bytes = Vec::new();
     let mut last = String::new();
@@ -188,11 +198,27 @@ fn unsplash(key: &str, page: u32) -> Result<Vec<Item>, String> {
     items_from_unsplash(&bytes)
 }
 
-/// Unsplash's photo array as items; split out for offline tests.
+/// Percent-encode a search query for the URL's `query=` parameter.
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Unsplash's photo array as items; split out for offline tests. A search reply
+/// wraps the same array in `results`.
 fn items_from_unsplash(bytes: &[u8]) -> Result<Vec<Item>, String> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|e| crate::localized_format!("Unsplash 返回无法解析：{}", "Unsplash returned something unreadable: {}", e))?;
-    let photos = value.as_array().cloned().unwrap_or_default();
+    let photos = value.as_array().cloned()
+        .or_else(|| value.get("results").and_then(|v| v.as_array()).cloned())
+        .unwrap_or_default();
     let items: Vec<Item> = photos.iter().filter_map(|p| {
         let urls = p.get("urls")?;
         let full = urls.get("regular").or_else(|| urls.get("full")).and_then(|v| v.as_str())?;
@@ -262,7 +288,7 @@ pub fn save_key(key: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{hash, items_from_bing, items_from_unsplash, Item, Prefs, Source};
+    use super::{hash, items_from_bing, items_from_unsplash, url_encode, Item, Prefs, Source};
 
     #[test]
     fn sources_have_stable_keys() {
@@ -324,5 +350,28 @@ mod tests {
         assert_eq!(items[1].thumb, "https://img/full.jpg");
         assert_eq!(items[1].credit, "only full");
         assert!(items_from_unsplash(b"[]").is_err(), "an empty list is an error");
+    }
+
+    /// A search reply wraps the same array in `results`; a bare array still works.
+    #[test]
+    fn reads_unsplash_search_results() {
+        let json = r#"{"total":2,"results":[
+            {"urls":{"regular":"https://img/a.jpg","small":"https://img/as.jpg"},"user":{"name":"Bo"}},
+            {"urls":{"regular":"https://img/b.jpg"},"user":{"name":"Cy"}}
+        ]}"#;
+        let items = items_from_unsplash(json.as_bytes()).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].credit, "Bo");
+        assert_eq!(items[1].full, "https://img/b.jpg");
+        assert!(items_from_unsplash(br#"{"total":0,"results":[]}"#).is_err());
+    }
+
+    /// A query is percent-encoded for the URL, spaces as `+`.
+    #[test]
+    fn the_query_is_url_encoded() {
+        assert_eq!(url_encode("cat"), "cat");
+        assert_eq!(url_encode("mountain lake"), "mountain+lake");
+        assert_eq!(url_encode("猫"), "%E7%8C%AB");
+        assert_eq!(url_encode("a&b=c"), "a%26b%3Dc");
     }
 }

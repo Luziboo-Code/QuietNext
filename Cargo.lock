@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "fdl_core"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "base64",
@@ -4396,7 +4396,7 @@ dependencies = [
 
 [[package]]
 name = "quietnext"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aes-gcm",
  "anyhow",
