@@ -35,15 +35,15 @@ pub struct CoverUi {
     online: OnlineUi,
 }
 
-/// 在线图库: the chosen source, what it returned, and the Unsplash key field.
+/// 在线图库: the chosen source, what it returned, and which page of it.
 pub(super) struct OnlineUi {
     pub source: super::cover_online::Source,
     pub items: Vec<super::cover_online::Item>,
+    /// Which page 换一批 has walked to; each source starts at 0.
+    pub page: u32,
     /// Downloading the list (not the images).
     pub loading: bool,
     pub error: Option<SharedString>,
-    /// The Unsplash Access Key, edited in place.
-    pub key: Option<Entity<crate::input::TextField>>,
     /// A full-size image is downloading for the chosen item.
     pub applying: bool,
 }
@@ -52,7 +52,7 @@ impl Default for OnlineUi {
     fn default() -> Self {
         Self {
             source: super::cover_online::load_prefs().source,
-            items: Vec::new(), loading: false, error: None, key: None, applying: false,
+            items: Vec::new(), page: 0, loading: false, error: None, applying: false,
         }
     }
 }
@@ -266,42 +266,23 @@ impl Editor {
         let online = matches!(menu, Some(Menu::CoverPick(CoverTab::Online)));
         self.menu = menu;
         self.menu_hovered = false;
-        // The 在线 tab fetches on open (once); a key field is made the first time.
-        if online {
-            if self.cover_ui.online.key.is_none() {
-                let key = super::cover_online::load_key();
-                let field = cx.new(move |cx| {
-                    let mut f = crate::input::TextField::new(crate::settings::tr("Unsplash Access Key", "Unsplash Access Key"), cx);
-                    f.size = 12.;
-                    f.line_height = 18.;
-                    f.set_text(&key, cx);
-                    f
-                });
-                cx.subscribe(&field, |e: &mut Editor, _, ev: &crate::input::TextFieldEvent, cx| {
-                    if *ev == crate::input::TextFieldEvent::Submit {
-                        let text = e.cover_ui.online.key.as_ref().map(|f| f.read(cx).text.trim().to_string()).unwrap_or_default();
-                        let _ = super::cover_online::save_key(&text);
-                        e.fetch_online(cx);
-                    }
-                }).detach();
-                self.cover_ui.online.key = Some(field);
-            }
-            if self.cover_ui.online.items.is_empty() && !self.cover_ui.online.loading {
-                self.fetch_online(cx);
-            }
+        // The 在线 tab fetches when it is first shown, then keeps its list.
+        if online && self.cover_ui.online.items.is_empty() && !self.cover_ui.online.loading {
+            self.fetch_online(cx);
         }
         cx.notify();
     }
 
-    /// 在线图库: ask the chosen source for its list, then cache the previews.
+    /// 在线图库: ask the chosen source for its current page, then cache the previews.
     fn fetch_online(&mut self, cx: &mut Context<Self>) {
         let source = self.cover_ui.online.source;
+        let page = self.cover_ui.online.page;
         let key = super::cover_online::load_key();
         self.cover_ui.online.loading = true;
         self.cover_ui.online.error = None;
         cx.notify();
         let work = cx.background_executor().spawn(async move {
-            let list = super::cover_online::fetch(source, &key)?;
+            let list = super::cover_online::fetch(source, &key, page)?;
             // Preview tiles: each is cached to `.quiet/cover-cache` once. A failed
             // preview is skipped rather than failing the whole list.
             for item in &list { let _ = super::cover_online::fetch_thumb(&item.thumb); }
@@ -320,10 +301,18 @@ impl Editor {
         }).detach();
     }
 
-    /// A source tab: switch, clear the old list and fetch the new one.
+    /// 换一批: walk to the next page (Bing alternates its two windows).
+    fn next_online_page(&mut self, cx: &mut Context<Self>) {
+        self.cover_ui.online.page = self.cover_ui.online.page.wrapping_add(1);
+        self.cover_ui.online.items.clear();
+        self.fetch_online(cx);
+    }
+
+    /// A source tab: switch, clear the old list and fetch its first page.
     fn set_online_source(&mut self, source: super::cover_online::Source, cx: &mut Context<Self>) {
         if self.cover_ui.online.source == source { return }
         self.cover_ui.online.source = source;
+        self.cover_ui.online.page = 0;
         self.cover_ui.online.items.clear();
         self.cover_ui.online.error = None;
         // Remember the choice for the next time the panel opens.
@@ -614,26 +603,14 @@ impl Editor {
                     .cursor_pointer().text_size(px(12.)).text_color(Theme::text_caption())
                     .hover(|s| s.bg(Theme::fill_hover_strong()).text_color(Theme::text()))
                     .child(icon("restore", 14., Theme::icon())).child(crate::settings::text("换一批"))
-                    .on_click(cx.listener(|e, _, _, cx| {
-                        e.cover_ui.online.items.clear();
-                        e.fetch_online(cx);
-                    })),
+                    .on_click(cx.listener(|e, _, _, cx| e.next_online_page(cx))),
             );
         col = col.child(sources);
-        // Unsplash's key: one line, saved on Enter, kept on this computer.
-        if source == Source::Unsplash {
-            let field = if let Some(f) = &online.key {
-                div().flex_1().min_w_0().h(px(26.)).px(px(7.)).flex().items_center().text_size(px(12.))
-                    .rounded(px(7.)).border_1().border_color(Theme::line_border()).bg(crate::theme::raised(Theme::bg_body()))
-                    .child(f.clone()).into_any_element()
-            } else {
-                div().into_any_element()
-            };
+        // The Unsplash key lives in 设置 › 外观; point there when it is missing.
+        if source == Source::Unsplash && cover_online::load_key().trim().is_empty() {
             col = col.child(
-                div().mt(px(8.)).px(px(16.)).flex().items_center().gap(px(8.))
-                    .child(div().text_size(px(11.)).text_color(Theme::text_caption())
-                        .child(crate::settings::text("Access Key（在 Unsplash 开发者页面免费申请）")))
-                    .child(div().w(px(240.)).child(field)),
+                div().mt(px(8.)).px(px(16.)).text_size(px(11.)).line_height(px(17.)).text_color(Theme::text_caption())
+                    .child(crate::settings::text("在 设置 › 外观 中填写 Unsplash Access Key 后即可浏览。")),
             );
         }
         // The results, or what is happening instead.
@@ -678,7 +655,16 @@ impl Editor {
     /// 选择图片: 官方图库 / 本地上传 / 在线图库, with 随机 and 移除 on the right.
     pub(super) fn cover_panel(&self, tab: CoverTab, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let a = self.cover_ui.edit_bounds.get()?;
-        let h = (f32::from(window.viewport_size().height - a.bottom()) - 17.).clamp(120., 520.);
+        // 在线图库 hugs its rows, so a short list leaves no large blank; the
+        // other tabs fill the room the window has.
+        let h = if tab == CoverTab::Online {
+            let rows = self.cover_ui.online.items.len().div_ceil(4).max(1);
+            let key_hint = if self.cover_ui.online.source == super::cover_online::Source::Unsplash
+                && super::cover_online::load_key().trim().is_empty() { 25. } else { 0. };
+            (44. + 10. + 26. + 8. + rows as f32 * 74. + key_hint + 8.).clamp(160., 520.)
+        } else {
+            (f32::from(window.viewport_size().height - a.bottom()) - 17.).clamp(120., 520.)
+        };
         let upload = tab == CoverTab::Upload;
         // Tabs: the chosen one semibold in the accent over a 2pt accent bar.
         let tab_el = |id: &'static str, label: &'static str, on: bool, to: CoverTab| {

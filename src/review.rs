@@ -81,6 +81,12 @@ pub struct Card {
     /// Indexes into `options` that are right.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub correct: Vec<u32>,
+    /// 出处: the document the card was made from, when there is one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// 解析: why the answer is right; shown when the reader answers wrong.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub explain: String,
     #[serde(default)]
     pub created: i64,
     /// Unix seconds.
@@ -211,6 +217,8 @@ pub struct Draft {
     id: Option<String>,
     front: Entity<TextField>,
     back: Entity<TextField>,
+    /// 解析: an optional explanation shown with the answer.
+    explain: Entity<TextField>,
     /// 题型 of the card being written.
     kind: Kind,
     /// 选择题's choices, as one field each; edited in place.
@@ -229,6 +237,8 @@ pub struct AiDraft {
     kind: Kind,
     options: Vec<String>,
     correct: Vec<u32>,
+    source: String,
+    explain: String,
     selected: bool,
 }
 
@@ -686,7 +696,13 @@ impl Workspace {
                 .child(div().text_size(px(10.)).text_color(Theme::text_placeholder()).child(state)))
             // The prompt: a question, a cloze sentence, or a choice stem.
             .child(div().flex_1().flex().items_center()
-                .child(div().w_full().text_size(px(23.)).line_height(px(36.)).child(card.front.clone())));
+                .child(div().w_full().text_size(px(23.)).line_height(px(36.)).child(card.front.clone())))
+            // 出处: which document the card was made from, when it is known.
+            .when(!card.source.is_empty(), |d| d.child(
+                div().flex().items_center().gap(px(5.)).text_size(px(11.)).text_color(Theme::text_caption())
+                    .child(icon("doc", 12., Theme::text_placeholder()))
+                    .child(crate::localized_format!("出自《{}》", "From “{}”", card.source.clone())),
+            ));
 
         // 选择题: the options as rows the reader clicks. Single and 判断 reveal on
         // the click; 多选 waits for 提交 so several can be marked.
@@ -726,6 +742,21 @@ impl Workspace {
                 .child(div().p(px(16.)).rounded(px(12.)).bg(Theme::fill_hover()).flex().flex_col().gap(px(6.))
                     .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_placeholder()).child(tr("答案", "Answer")))
                     .child(div().text_size(px(18.)).line_height(px(28.)).child(card.answer_text())));
+        }
+        // 解析: why the answer holds. Shown once the card is revealed, and set
+        // apart when a choice card was answered wrong.
+        if s.revealed && !card.explain.is_empty() {
+            let wrong = card.kind.is_choice() && !right;
+            panel = panel.child(
+                div().mt(px(4.)).p(px(14.)).rounded(px(10.))
+                    .border_1().border_color(if wrong { theme::ca(0xd14345, 0.25) } else { Theme::line_border() })
+                    .bg(if wrong { theme::ca(0xd14345, 0.05) } else { Theme::bg_overlay() })
+                    .flex().flex_col().gap(px(5.))
+                    .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if wrong { theme::c(0xd14345) } else { Theme::text_placeholder() })
+                        .child(if wrong { tr("解析 · 答错了", "Explanation · wrong") } else { tr("解析", "Explanation") }))
+                    .child(div().text_size(px(13.)).line_height(px(20.)).text_color(Theme::text()).child(card.explain.clone())),
+            );
         }
 
         let actions = if s.revealed {
@@ -897,6 +928,9 @@ impl Workspace {
                 .when(!d.kind.is_choice(), |x| x
                     .child(div().text_size(px(11.)).text_color(Theme::text_caption()).child(tr("答案", "Answer")))
                     .child(area(d.back.clone(), 120.)))
+                .child(div().text_size(px(11.)).text_color(Theme::text_caption())
+                    .child(tr("解析（可选，答错时显示）", "Explanation (optional, shown when wrong)")))
+                .child(area(d.explain.clone(), 72.))
                 .children(d.error.clone().map(|e| div().text_size(px(11.)).text_color(Theme::danger()).child(e)))
                 .child(div().mt(px(4.)).flex().items_center().gap(px(8.))
                     .when(d.id.is_some(), |x| x.child(settings::link_button("rev-delete", if d.armed { tr("确认删除", "Confirm delete") } else { tr("删除", "Delete") })
@@ -1249,14 +1283,21 @@ impl Workspace {
             self.show_toast(tr("没有选中的卡片", "No cards selected"), cx);
             return;
         }
+        // When the model left 出处 out, name the documents the cards came from.
+        let chosen: Vec<String> = a.docs.iter().filter(|d| d.selected).map(|d| d.title.clone()).collect();
+        let fallback = if chosen.is_empty() { String::new() }
+            else if chosen.len() <= 2 { chosen.join(tr("、", ", ")) }
+            else { crate::localized_format!("{} 等 {} 篇", "{} and {} more", chosen[0].clone(), chosen.len() - 1) };
         let at = now();
         let mut added = 0;
         for r in picked {
             let (front, back) = (r.front.trim().to_string(), r.back.trim().to_string());
             if front.is_empty() || back.is_empty() { continue }
+            let source = if r.source.trim().is_empty() { fallback.clone() } else { r.source.clone() };
             self.review.cards.push(Card {
                 id: uuid::Uuid::new_v4().to_string(), front, back, kind: r.kind,
                 options: r.options, correct: r.correct,
+                source, explain: r.explain,
                 created: at, due: at,
                 interval: 0, ease: 2.5, reps: 0, lapses: 0, state: State::New, last: 0,
             });
@@ -1373,6 +1414,7 @@ impl Workspace {
         let card = id.as_ref().and_then(|id| self.review.cards.iter().find(|c| &c.id == id)).cloned();
         let front_text = card.as_ref().map(|c| c.front.clone()).unwrap_or_default();
         let back_text = card.as_ref().map(|c| c.back.clone()).unwrap_or_default();
+        let explain_text = card.as_ref().map(|c| c.explain.clone()).unwrap_or_default();
         let front = cx.new(|cx| {
             let mut f = TextField::new(tr("问题", "Question"), cx);
             f.size = 14.;
@@ -1392,7 +1434,16 @@ impl Workspace {
             f
         });
         let mut subs = Vec::new();
-        for field in [&front, &back] {
+        let explain = cx.new(|cx| {
+            let mut f = TextField::new(tr("解析（可选）", "Explanation (optional)"), cx);
+            f.size = 13.;
+            f.line_height = 21.;
+            f.multiline = true;
+            f.wrap = true;
+            f.set_text(&explain_text, cx);
+            f
+        });
+        for field in [&front, &back, &explain] {
             subs.push(cx.subscribe(field, |w: &mut Workspace, _, ev: &TextFieldEvent, cx| {
                 if *ev == TextFieldEvent::Cancel {
                     w.review.draft = None;
@@ -1418,7 +1469,7 @@ impl Workspace {
             })
         }).collect();
         let correct = card.as_ref().map(|c| c.correct.clone()).unwrap_or_default();
-        self.review.draft = Some(Draft { id: card.map(|c| c.id), front: front.clone(), back, kind, options, correct, armed: false, error: None });
+        self.review.draft = Some(Draft { id: card.map(|c| c.id), front: front.clone(), back, explain, kind, options, correct, armed: false, error: None });
         self.review._subs = subs;
         window.focus(&front.focus_handle(cx), cx);
         cx.notify();
@@ -1491,6 +1542,7 @@ impl Workspace {
         let Some(d) = &self.review.draft else { return };
         let front = d.front.read(cx).text.trim().to_string();
         let back = d.back.read(cx).text.trim().to_string();
+        let explain = d.explain.read(cx).text.trim().to_string();
         let kind = d.kind;
         let options: Vec<String> = d.options.iter().map(|f| f.read(cx).text.trim().to_string()).collect();
         let mut correct = d.correct.clone();
@@ -1539,10 +1591,12 @@ impl Workspace {
                     card.kind = kind;
                     card.options = options;
                     card.correct = correct;
+                    card.explain = explain;
                 }
             }
             None => self.review.cards.push(Card {
                 id: uuid::Uuid::new_v4().to_string(), front, back, kind, options, correct,
+                source: String::new(), explain,
                 created: at, due: at, interval: 0, ease: 2.5, reps: 0, lapses: 0, state: State::New, last: 0,
             }),
         }
@@ -1750,7 +1804,16 @@ fn ai_parse_cards(content: &str, limit: usize, kinds: &[Kind]) -> Result<Vec<AiD
         // 填空 needs a blank to fill; a sentence without one is a 问答 instead.
         if kind == Kind::Cloze && !front.contains("___") { kind = Kind::Front }
         if front.is_empty() || back.is_empty() { continue }
-        out.push(AiDraft { front, back, kind, options: if kind.is_choice() { options } else { Vec::new() }, correct: if kind.is_choice() { correct } else { Vec::new() }, selected: true });
+        // 出处: the model names the document it drew from; the caller passes the
+        // selected titles as a fallback when the model leaves it out.
+        let source = card.get("source").and_then(|v| v.as_str()).unwrap_or("").trim().chars().take(80).collect::<String>();
+        let explain = card.get("explain").and_then(|v| v.as_str()).unwrap_or("").trim().chars().take(600).collect::<String>();
+        out.push(AiDraft {
+            front, back, kind,
+            options: if kind.is_choice() { options } else { Vec::new() },
+            correct: if kind.is_choice() { correct } else { Vec::new() },
+            source, explain, selected: true,
+        });
         if out.len() >= limit { break }
     }
     if out.is_empty() { return Err("AI 没有返回可用的问答卡片".into()) }
@@ -1782,8 +1845,9 @@ fn generate_ai(base: &str, key: &str, model: &str, source: &str, count: u32, kin
          - multi：同上，但 correct 有 2 个或以上下标。\n\
          - judge：front 是陈述句，options 固定为 [\"正确\",\"错误\"]，correct 只有一个下标。\n\
          - front：front 是问题，back 是答案。\n\
+         每道题都要带 explain（一两句解析：为什么这个答案对，错项错在哪）和 source（该题出自材料的哪篇文档标题）。\n\
          生成不超过 {count} 道题，使用材料本身的语言。\n\
-         只输出 JSON，不要 Markdown 代码块或解释：{{\"cards\":[{{\"kind\":\"single\",\"front\":\"…\",\"options\":[\"…\",\"…\"],\"correct\":[0],\"back\":\"…\"}}]}}"
+         只输出 JSON，不要 Markdown 代码块或解释：{{\"cards\":[{{\"kind\":\"single\",\"front\":\"…\",\"options\":[\"…\",\"…\"],\"correct\":[0],\"back\":\"…\",\"explain\":\"…\",\"source\":\"文档标题\"}}]}}"
     );
     let _ = want;
     let body = serde_json::json!({
@@ -1880,6 +1944,19 @@ mod tests {
         assert_eq!(out[5].kind, Kind::Front);
     }
 
+    /// 出处 and 解析 ride along with each card.
+    #[test]
+    fn reads_source_and_explanation() {
+        let json = r#"{"cards":[{"kind":"single","front":"q","options":["a","b"],"correct":[1],
+            "back":"b","explain":"因为 b 正确，a 与题干无关。","source":"临时记录"}]}"#;
+        let out = ai_parse_cards(json, 5, &Kind::all()).unwrap();
+        assert_eq!(out[0].source, "临时记录");
+        assert!(out[0].explain.contains("b 正确"));
+        // Both are optional and default to empty.
+        let bare = ai_parse_cards(r#"{"cards":[{"front":"q","back":"a"}]}"#, 5, &Kind::all()).unwrap();
+        assert!(bare[0].source.is_empty() && bare[0].explain.is_empty());
+    }
+
     /// Only the requested 题型 come through; the rest fold back to 问答.
     #[test]
     fn the_requested_kinds_win() {
@@ -1901,6 +1978,7 @@ mod tests {
         let card = Card {
             id: "c".into(), front: "2+2?".into(), back: "4".into(), kind: Kind::Single,
             options: vec!["3".into(), "4".into()], correct: vec![1],
+            source: "笔记".into(), explain: "2+2 是 4。".into(),
             created: 1, due: 1, interval: 0, ease: 2.5, reps: 0, lapses: 0, state: State::New, last: 0,
         };
         let json = serde_json::to_string(&card).unwrap();
@@ -1918,6 +1996,7 @@ mod tests {
         let card = Card {
             id: "c".into(), front: "pick".into(), back: "".into(), kind: Kind::Multi,
             options: vec!["a".into(), "b".into(), "c".into()], correct: vec![0, 2],
+            source: String::new(), explain: String::new(),
             created: 0, due: 0, interval: 0, ease: 0., reps: 0, lapses: 0, state: State::New, last: 0,
         };
         assert!(card.is_right(&[2, 0]), "order does not matter");

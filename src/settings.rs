@@ -1458,6 +1458,14 @@ impl Workspace {
                     // body text and headings (code keeps the theme's).
                     self.font_row(FontTarget::Doc, tr("文档字体", "Document font"),
                         tr("用于正文与标题；代码沿用主题的等宽字体。", "Used by body text and headings; code keeps the theme's monospace face."), cx).into_any_element(),
+                    // 在线图库: the Unsplash key, kept on this computer only.
+                    row(tr("Unsplash Access Key", "Unsplash Access Key"),
+                        desc(tr("「添加封面 › 在线图库」用它浏览 Unsplash，密钥只保存在本机。", "Lets 添加封面 › 在线图库 browse Unsplash; the key stays on this computer.")),
+                        div().flex().items_center().gap(px(8.))
+                            .child(div().w(px(260.)).h(px(30.)).px(px(8.)).flex().items_center().rounded(px(8.)).bg(Theme::fill_hover())
+                                .child(self.cover_key_field.clone()))
+                            .child(button("save-cover-key", tr("保存", "Save"))
+                                .on_click(cx.listener(|w, _, _, cx| w.save_cover_key(cx))))).into_any_element(),
                     sample.into_any_element(),
                 ].into_iter().chain(THEME_CSS.then(|| {
                     row(tr("主题 CSS", "Theme CSS"), Some(where_),
@@ -1809,6 +1817,18 @@ impl Workspace {
                 cx.notify();
             });
         }).detach();
+    }
+
+    /// 设置 › 外观 › Unsplash Access Key: stored machine-local, whitespace stripped
+    /// because a pasted key can carry a newline.
+    pub(crate) fn save_cover_key(&mut self, cx: &mut Context<Self>) {
+        let key: String = self.cover_key_field.read(cx).text.split_whitespace().collect();
+        if let Err(e) = crate::editor::set_cover_online_key(&key) {
+            self.show_toast_kind(ui::ToastKind::Error, &format!("{}{e}", tr("密钥保存失败：", "Could not save the key: ")), cx);
+            return;
+        }
+        self.cover_key_field.update(cx, |f, cx| f.set_text(&key, cx));
+        self.show_toast(tr("Unsplash 密钥已保存", "Unsplash key saved"), cx);
     }
 
     pub(crate) fn save_ai_settings(&mut self, cx: &mut Context<Self>) {
@@ -2196,6 +2216,8 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "Access Key（在 Unsplash 开发者页面免费申请）" => "Access Key (free from Unsplash's developer page)",
         "没有可选的图片" => "No images to choose",
         "正在获取图片…" => "Fetching images…",
+        "在 设置 › 外观 中填写 Unsplash Access Key 后即可浏览。" => "Add an Unsplash Access Key in Settings › Appearance to browse.",
+        "Unsplash Access Key" => "Unsplash Access Key",
         "没有符合当前筛选的评分文档" => "No rated documents match this filter",
         "按评分筛选" => "Filter by rating",
         "设置" => "Settings",

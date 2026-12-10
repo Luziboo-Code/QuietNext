@@ -396,6 +396,8 @@ pub struct Workspace {
     pub ai_base_field: Entity<TextField>,
     pub ai_model_field: Entity<TextField>,
     pub ai_key_field: Entity<TextField>,
+    /// 设置 › 外观 › Unsplash Access Key: the 在线图库 key, machine-local.
+    pub cover_key_field: Entity<TextField>,
     /// 设置 › 同步: the saved configuration and its form fields.
     pub sync_config: crate::sync::Config,
     pub sync_running: bool,
@@ -800,6 +802,13 @@ impl Workspace {
             f.set_text(&crate::review::ai_key(), cx);
             f
         });
+        let cover_key_field = cx.new(|cx| {
+            let mut f = TextField::new(crate::settings::tr("未填写", "Not set"), cx);
+            f.size = 12.;
+            f.line_height = 18.;
+            f.set_text(&crate::editor::cover_online_key(), cx);
+            f
+        });
         let sync_config = crate::sync::config(&crate::store::Store::root_dir());
         fn sync_field(cx: &mut Context<Workspace>, placeholder: &str, value: &str) -> Entity<TextField> {
             let value = value.to_string();
@@ -1036,6 +1045,7 @@ impl Workspace {
             ai_base_field,
             ai_model_field,
             ai_key_field,
+            cover_key_field,
             sync_config,
             sync_running: false,
             sync_status,

@@ -85,17 +85,18 @@ pub fn fetch_full(item: &Item) -> Result<Vec<u8>, String> {
         .and_then(|b| if b.is_empty() { Err(crate::settings::tr("下载图片失败", "Could not download the image").to_string()) } else { Ok(b) })
 }
 
-/// The two lists, fetched on a background thread.
+/// The two lists, fetched on a background thread. `page` walks the archive:
+/// Bing keeps ~16 days (two windows), Unsplash pages through newest first.
 #[cfg(not(target_family = "wasm"))]
-pub fn fetch(source: Source, key: &str) -> Result<Vec<Item>, String> {
+pub fn fetch(source: Source, key: &str, page: u32) -> Result<Vec<Item>, String> {
     match source {
-        Source::Bing => bing(),
-        Source::Unsplash => unsplash(key),
+        Source::Bing => bing(page),
+        Source::Unsplash => unsplash(key, page),
     }
 }
 
 #[cfg(target_family = "wasm")]
-pub fn fetch(_source: Source, _key: &str) -> Result<Vec<Item>, String> {
+pub fn fetch(_source: Source, _key: &str, _page: u32) -> Result<Vec<Item>, String> {
     Err(crate::settings::tr("网页版暂不支持在线图库", "The web build has no online gallery").to_string())
 }
 
@@ -122,11 +123,13 @@ fn get(url: &str) -> Option<Vec<u8>> {
     None
 }
 
-/// 微软壁纸: Bing's daily archive. `n` is how many days back to take.
+/// 微软壁纸: Bing's daily archive. Only about sixteen days exist, served as two
+/// eight-day windows, so `page` alternates between them.
 #[cfg(not(target_family = "wasm"))]
-fn bing() -> Result<Vec<Item>, String> {
-    let url = "https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=12&mkt=zh-CN";
-    let bytes = get(url).ok_or_else(|| crate::settings::tr("连接微软壁纸失败", "Could not reach Microsoft wallpapers").to_string())?;
+fn bing(page: u32) -> Result<Vec<Item>, String> {
+    let idx = (page % 2) * 8;
+    let url = format!("https://www.bing.com/HPImageArchive.aspx?format=js&idx={idx}&n=8&mkt=zh-CN");
+    let bytes = get(&url).ok_or_else(|| crate::settings::tr("连接微软壁纸失败", "Could not reach Microsoft wallpapers").to_string())?;
     items_from_bing(&bytes)
 }
 
@@ -151,11 +154,11 @@ fn items_from_bing(bytes: &[u8]) -> Result<Vec<Item>, String> {
 
 /// Unsplash: the official `/photos` endpoint, newest first.
 #[cfg(not(target_family = "wasm"))]
-fn unsplash(key: &str) -> Result<Vec<Item>, String> {
+fn unsplash(key: &str, page: u32) -> Result<Vec<Item>, String> {
     if key.trim().is_empty() {
-        return Err(crate::settings::tr("请先填写 Unsplash Access Key", "Add an Unsplash Access Key first").to_string());
+        return Err(crate::settings::tr("请先在 设置 › 外观 中填写 Unsplash Access Key", "Add an Unsplash Access Key in Settings › Appearance first").to_string());
     }
-    let url = "https://api.unsplash.com/photos?per_page=12&order_by=latest";
+    let url = format!("https://api.unsplash.com/photos?per_page=24&order_by=latest&page={}", page + 1);
     use std::io::Read as _;
     let mut bytes = Vec::new();
     let mut last = String::new();
@@ -164,7 +167,7 @@ fn unsplash(key: &str) -> Result<Vec<Item>, String> {
             .timeout_connect(std::time::Duration::from_secs(6))
             .timeout_read(std::time::Duration::from_secs(20));
         if !from_env { agent = agent.try_proxy_from_env(false); }
-        let resp = agent.build().get(url)
+        let resp = agent.build().get(&url)
             .set("User-Agent", "QuietNext/0.1")
             .set("Authorization", &format!("Client-ID {}", key.trim()))
             .call();
@@ -251,7 +254,8 @@ pub fn save_prefs(p: &Prefs) -> std::io::Result<()> {
 /// The Access Key alone, for callers that only read it.
 pub fn load_key() -> String { load_prefs().unsplash_key }
 
-/// Save the Access Key, keeping the remembered source.
+/// Save the Access Key, keeping the remembered source. Exposed through
+/// `editor::set_cover_online_key` for 设置 › 外观.
 pub fn save_key(key: &str) -> std::io::Result<()> {
     save_prefs(&Prefs { unsplash_key: key.to_string(), ..load_prefs() })
 }
