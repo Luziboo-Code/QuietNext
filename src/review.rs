@@ -805,11 +805,14 @@ impl Workspace {
         };
         div().flex_1().min_w_0().h_full().flex().flex_col()
             .child(div().id("rev-session-scroll").flex_1().min_h_0().overflow_y_scroll()
-                // Centred while the card fits, and growable once it does not.
-                .child(div().min_h(relative(1.)).px(px(32.)).py(px(48.))
-                    .flex().flex_col().items_center().justify_center()
+                // Sits a quarter of the way down, not dead centre: the eye expects
+                // the card higher than the middle, and the plate keeps its column.
+                .child(div().min_h(relative(1.)).px(px(32.)).py(px(24.))
+                    .flex().flex_col().items_center()
+                    .child(div().flex_grow(1.))
                     .child(div().w_full().max_w(px(720.)).flex().flex_col().gap(px(16.))
-                        .child(progress).child(panel).child(actions))))
+                        .child(progress).child(panel).child(actions))
+                    .child(div().flex_grow(3.))))
             .into_any_element()
     }
 
@@ -890,10 +893,12 @@ impl Workspace {
                 .on_click(cx.listener(|w, _, _, cx| w.exam_next(cx))));
         div().flex_1().min_w_0().h_full().flex().flex_col()
             .child(div().id("rev-exam-scroll").flex_1().min_h_0().overflow_y_scroll()
-                .child(div().min_h(relative(1.)).px(px(32.)).py(px(48.))
-                    .flex().flex_col().items_center().justify_center()
+                .child(div().min_h(relative(1.)).px(px(32.)).py(px(24.))
+                    .flex().flex_col().items_center()
+                    .child(div().flex_grow(1.))
                     .child(div().w_full().max_w(px(720.)).flex().flex_col().gap(px(16.))
-                        .child(progress).child(panel).child(next))))
+                        .child(progress).child(panel).child(next))
+                    .child(div().flex_grow(3.))))
             .into_any_element()
     }
 
