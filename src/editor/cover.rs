@@ -6,7 +6,7 @@
 use super::emoji;
 use super::emoji_picker::EmojiTarget;
 use super::overlays::at;
-use super::view::{Editor, EditorEvent, Menu};
+use super::view::{CoverTab, Editor, EditorEvent, Menu};
 use crate::model::Cover;
 use crate::editor_theme::{self as theme, Theme, craft};
 use crate::editor_ui::{ROW_RADIUS, TipExt, icon, menu, menu_glyph, menu_row, panel};
@@ -31,6 +31,30 @@ pub struct CoverUi {
     pub drag: Option<CoverDrag>,
     gallery_scroll: ScrollHandle,
     task: Option<Task<()>>,
+    /// 在线图库's state, kept while the panel is closed so reopening is instant.
+    online: OnlineUi,
+}
+
+/// 在线图库: the chosen source, what it returned, and the Unsplash key field.
+pub(super) struct OnlineUi {
+    pub source: super::cover_online::Source,
+    pub items: Vec<super::cover_online::Item>,
+    /// Downloading the list (not the images).
+    pub loading: bool,
+    pub error: Option<SharedString>,
+    /// The Unsplash Access Key, edited in place.
+    pub key: Option<Entity<crate::input::TextField>>,
+    /// A full-size image is downloading for the chosen item.
+    pub applying: bool,
+}
+
+impl Default for OnlineUi {
+    fn default() -> Self {
+        Self {
+            source: super::cover_online::load_prefs().source,
+            items: Vec::new(), loading: false, error: None, key: None, applying: false,
+        }
+    }
 }
 
 impl CoverUi {
@@ -42,6 +66,7 @@ impl CoverUi {
             drag: None,
             gallery_scroll: ScrollHandle::new(),
             task: None,
+            online: OnlineUi::default(),
         }
     }
 }
@@ -215,7 +240,7 @@ impl Editor {
     }
 
     fn add_cover(&mut self, cx: &mut Context<Self>) {
-        self.open_cover_menu(Some(Menu::CoverPick { upload: false }), cx);
+        self.open_cover_menu(Some(Menu::CoverPick(CoverTab::Gallery)), cx);
     }
 
     fn upload_cover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -238,9 +263,103 @@ impl Editor {
     }
 
     fn open_cover_menu(&mut self, menu: Option<Menu>, cx: &mut Context<Self>) {
+        let online = matches!(menu, Some(Menu::CoverPick(CoverTab::Online)));
         self.menu = menu;
         self.menu_hovered = false;
+        // The 在线 tab fetches on open (once); a key field is made the first time.
+        if online {
+            if self.cover_ui.online.key.is_none() {
+                let key = super::cover_online::load_key();
+                let field = cx.new(move |cx| {
+                    let mut f = crate::input::TextField::new(crate::settings::tr("Unsplash Access Key", "Unsplash Access Key"), cx);
+                    f.size = 12.;
+                    f.line_height = 18.;
+                    f.set_text(&key, cx);
+                    f
+                });
+                cx.subscribe(&field, |e: &mut Editor, _, ev: &crate::input::TextFieldEvent, cx| {
+                    if *ev == crate::input::TextFieldEvent::Submit {
+                        let text = e.cover_ui.online.key.as_ref().map(|f| f.read(cx).text.trim().to_string()).unwrap_or_default();
+                        let _ = super::cover_online::save_key(&text);
+                        e.fetch_online(cx);
+                    }
+                }).detach();
+                self.cover_ui.online.key = Some(field);
+            }
+            if self.cover_ui.online.items.is_empty() && !self.cover_ui.online.loading {
+                self.fetch_online(cx);
+            }
+        }
         cx.notify();
+    }
+
+    /// 在线图库: ask the chosen source for its list, then cache the previews.
+    fn fetch_online(&mut self, cx: &mut Context<Self>) {
+        let source = self.cover_ui.online.source;
+        let key = super::cover_online::load_key();
+        self.cover_ui.online.loading = true;
+        self.cover_ui.online.error = None;
+        cx.notify();
+        let work = cx.background_executor().spawn(async move {
+            let list = super::cover_online::fetch(source, &key)?;
+            // Preview tiles: each is cached to `.quiet/cover-cache` once. A failed
+            // preview is skipped rather than failing the whole list.
+            for item in &list { let _ = super::cover_online::fetch_thumb(&item.thumb); }
+            Ok::<_, String>(list)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |e, cx| {
+                e.cover_ui.online.loading = false;
+                match result {
+                    Ok(items) => e.cover_ui.online.items = items,
+                    Err(msg) => { e.cover_ui.online.items.clear(); e.cover_ui.online.error = Some(msg.into()); }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// A source tab: switch, clear the old list and fetch the new one.
+    fn set_online_source(&mut self, source: super::cover_online::Source, cx: &mut Context<Self>) {
+        if self.cover_ui.online.source == source { return }
+        self.cover_ui.online.source = source;
+        self.cover_ui.online.items.clear();
+        self.cover_ui.online.error = None;
+        // Remember the choice for the next time the panel opens.
+        let prefs = super::cover_online::Prefs { source, ..super::cover_online::load_prefs() };
+        let _ = super::cover_online::save_prefs(&prefs);
+        self.fetch_online(cx);
+    }
+
+    /// Choose an online image: download the full file, store it in the library,
+    /// and set it as the cover.
+    fn apply_online(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cover_ui.online.applying { return }
+        let Some(item) = self.cover_ui.online.items.get(index).cloned() else { return };
+        self.cover_ui.online.applying = true;
+        cx.notify();
+        let work = cx.background_executor().spawn(async move { super::cover_online::fetch_full(&item) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |e, _, cx| {
+                e.cover_ui.online.applying = false;
+                match result {
+                    Ok(bytes) => {
+                        // The extension only names the file; the decoder checks the bytes.
+                        match super::image::store_image(&bytes, "jpg") {
+                            Ok(p) => {
+                                e.menu = None;
+                                e.set_cover(Some(Cover { src: p.to_string_lossy().to_string(), x: 0., y: 0. }), cx);
+                            }
+                            Err(msg) => e.toast(msg, cx),
+                        }
+                    }
+                    Err(msg) => e.toast(&msg, cx),
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn start_cover_drag(&mut self, cx: &mut Context<Self>) {
@@ -368,7 +487,7 @@ impl Editor {
             let g = geometry(iw, ih, cw, ch, rx, ry);
             picture(&p, g.w.max(g.h)).absolute().left(px(g.ml)).top(px(g.mt)).w(px(g.w)).h(px(g.h)).object_fit(ObjectFit::Fill)
         });
-        let menu_open = matches!(self.menu, Some(Menu::CoverEdit | Menu::CoverPick { .. }));
+        let menu_open = matches!(self.menu, Some(Menu::CoverEdit | Menu::CoverPick(_)));
         let record = self.cover_ui.edit_bounds.clone();
         let toolbar = div()
             .absolute()
@@ -458,7 +577,7 @@ impl Editor {
             .occlude()
             .py(px(crate::editor_ui::MENU_PAD_Y))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(item("cover-pick", "image", crate::settings::text("选择图片")).on_click(cx.listener(|e, _, _, cx| e.open_cover_menu(Some(Menu::CoverPick { upload: false }), cx))))
+            .child(item("cover-pick", "image", crate::settings::text("选择图片")).on_click(cx.listener(|e, _, _, cx| e.open_cover_menu(Some(Menu::CoverPick(CoverTab::Gallery)), cx))))
             .when(loaded, |d| d.child(item("cover-move", "move", crate::settings::text("调整图片位置")).on_click(cx.listener(|e, _, _, cx| e.start_cover_drag(cx)))))
             .child(item("cover-remove", "trash-2", crate::settings::text("移除封面")).on_click(cx.listener(|e, _, _, cx| {
                 e.menu = None;
@@ -467,12 +586,102 @@ impl Editor {
         self.cover_popover_at(el)
     }
 
-    /// 选择图片: 官方图库 / 本地上传, with 随机 and 移除 on the right.
-    pub(super) fn cover_panel(&self, upload: bool, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// 在线图库: source tabs, the Unsplash key when it is needed, and the grid.
+    fn online_gallery(&self, cx: &mut Context<Self>) -> AnyElement {
+        use super::cover_online::{self, Source};
+        let online = &self.cover_ui.online;
+        let source = online.source;
+        let mut col = div().flex_1().min_h_0().flex().flex_col().pt(px(10.));
+        // Source: 微软壁纸 needs no key, Unsplash does.
+        let mut sources = div().px(px(16.)).flex().items_center().gap(px(6.));
+        for (i, s) in Source::all().iter().enumerate() {
+            let on = *s == source;
+            let pick = *s;
+            sources = sources.child(
+                div().id(("cover-src", i)).h(px(26.)).px(px(10.)).flex().items_center().rounded(px(7.)).cursor_pointer()
+                    .border_1().border_color(if on { Theme::primary() } else { Theme::line_border() })
+                    .bg(if on { theme::ca(0x2383e2, 0.10) } else { crate::theme::raised(Theme::bg_body()) })
+                    .text_size(px(12.)).text_color(if on { Theme::primary() } else { Theme::text_caption() })
+                    .hover(|s| s.bg(Theme::fill_hover()))
+                    .child(s.label())
+                    .on_click(cx.listener(move |e, _, _, cx| e.set_online_source(pick, cx))),
+            );
+        }
+        sources = sources
+            .child(div().flex_1())
+            .child(
+                div().id("cover-online-refresh").h(px(26.)).px(px(6.)).flex().items_center().gap(px(4.)).rounded(px(ROW_RADIUS))
+                    .cursor_pointer().text_size(px(12.)).text_color(Theme::text_caption())
+                    .hover(|s| s.bg(Theme::fill_hover_strong()).text_color(Theme::text()))
+                    .child(icon("restore", 14., Theme::icon())).child(crate::settings::text("换一批"))
+                    .on_click(cx.listener(|e, _, _, cx| {
+                        e.cover_ui.online.items.clear();
+                        e.fetch_online(cx);
+                    })),
+            );
+        col = col.child(sources);
+        // Unsplash's key: one line, saved on Enter, kept on this computer.
+        if source == Source::Unsplash {
+            let field = if let Some(f) = &online.key {
+                div().flex_1().min_w_0().h(px(26.)).px(px(7.)).flex().items_center().text_size(px(12.))
+                    .rounded(px(7.)).border_1().border_color(Theme::line_border()).bg(crate::theme::raised(Theme::bg_body()))
+                    .child(f.clone()).into_any_element()
+            } else {
+                div().into_any_element()
+            };
+            col = col.child(
+                div().mt(px(8.)).px(px(16.)).flex().items_center().gap(px(8.))
+                    .child(div().text_size(px(11.)).text_color(Theme::text_caption())
+                        .child(crate::settings::text("Access Key（在 Unsplash 开发者页面免费申请）")))
+                    .child(div().w(px(240.)).child(field)),
+            );
+        }
+        // The results, or what is happening instead.
+        let body = if online.loading {
+            div().flex_1().flex().items_center().justify_center().gap(px(8.)).text_size(px(12.)).text_color(Theme::text_caption())
+                .child(icon("restore", 14., Theme::icon())).child(crate::settings::text("正在获取图片…"))
+                .into_any_element()
+        } else if let Some(err) = &online.error {
+            div().flex_1().flex().items_center().justify_center().px(px(32.)).text_center()
+                .child(div().text_size(px(12.)).line_height(px(18.)).text_color(Theme::danger()).child(err.clone()))
+                .into_any_element()
+        } else if online.items.is_empty() {
+            div().flex_1().flex().items_center().justify_center().text_size(px(12.)).text_color(Theme::text_placeholder())
+                .child(crate::settings::text("没有可选的图片"))
+                .into_any_element()
+        } else {
+            let mut grid = div().flex().flex_wrap().pl(px(10.));
+            for (i, item) in online.items.iter().enumerate() {
+                // The preview is downloaded once and cached under the library;
+                // until it arrives the tile shows the quiet fill.
+                let thumb = cover_online::cached_thumb(&item.thumb);
+                let credit = item.credit.clone();
+                let tile = div().id(("cover-online", i)).relative().w(px(118.)).h(px(64.)).mx(px(6.)).mb(px(10.))
+                    .rounded(px(6.)).overflow_hidden().cursor_pointer().bg(Theme::fill_hover())
+                    .child(match &thumb {
+                        Some(p) => picture(p, 236.).size_full().object_fit(ObjectFit::Cover).into_any_element(),
+                        None => div().into_any_element(),
+                    })
+                    .child(div().id(("cover-online-mask", i)).absolute().inset_0().rounded(px(6.))
+                        .border_1().border_color(Theme::swatch_border())
+                        .hover(|s| s.bg(theme::ca(craft::N1000, 0.15)))
+                        .active(|s| s.bg(theme::ca(craft::N1000, 0.2))))
+                    .on_click(cx.listener(move |e, _, window, cx| e.apply_online(i, window, cx)));
+                let tile = if credit.is_empty() { tile } else { tile.tip(credit.as_str(), None) };
+                grid = grid.child(tile);
+            }
+            div().id("cover-online-grid").flex_1().min_h_0().mt(px(8.)).overflow_y_scroll().child(grid).into_any_element()
+        };
+        col.child(body).into_any_element()
+    }
+
+    /// 选择图片: 官方图库 / 本地上传 / 在线图库, with 随机 and 移除 on the right.
+    pub(super) fn cover_panel(&self, tab: CoverTab, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let a = self.cover_ui.edit_bounds.get()?;
         let h = (f32::from(window.viewport_size().height - a.bottom()) - 17.).clamp(120., 520.);
+        let upload = tab == CoverTab::Upload;
         // Tabs: the chosen one semibold in the accent over a 2pt accent bar.
-        let tab = |id: &'static str, label: &'static str, on: bool, to_upload: bool| {
+        let tab_el = |id: &'static str, label: &'static str, on: bool, to: CoverTab| {
             div()
                 .id(id)
                 .relative()
@@ -488,7 +697,7 @@ impl Editor {
                 })
                 .when(!on, |d| d.text_color(Theme::text_caption()).hover(|s| s.text_color(Theme::text())))
                 .child(label)
-                .on_click(cx.listener(move |e, _, _, cx| e.open_cover_menu(Some(Menu::CoverPick { upload: to_upload }), cx)))
+                .on_click(cx.listener(move |e, _, _, cx| e.open_cover_menu(Some(Menu::CoverPick(to)), cx)))
         };
         let action = |id: &'static str| {
             div()
@@ -512,14 +721,17 @@ impl Editor {
             .border_color(Theme::line_divider())
             .text_size(px(13.))
             .text_color(Theme::text())
-            .child(div().h_full().flex().child(tab("cover-tab-gallery", crate::settings::text("官方图库"), !upload, false)).child(tab("cover-tab-upload", crate::settings::text("本地上传"), upload, true)))
+            .child(div().h_full().flex()
+                .child(tab_el("cover-tab-gallery", crate::settings::text("官方图库"), tab == CoverTab::Gallery, CoverTab::Gallery))
+                .child(tab_el("cover-tab-online", crate::settings::text("在线图库"), tab == CoverTab::Online, CoverTab::Online))
+                .child(tab_el("cover-tab-upload", crate::settings::text("本地上传"), upload, CoverTab::Upload)))
             .child(
                 div()
                     .h_full()
                     .flex()
                     .items_center()
                     .text_color(Theme::text_caption())
-                    .when(!upload, |d| {
+                    .when(tab == CoverTab::Gallery, |d| {
                         d.child(
                             action("cover-random")
                                 .child(div().mr(px(4.)).child(icon("shuffle", 16., Theme::icon())))
@@ -533,8 +745,8 @@ impl Editor {
                         e.set_cover(None, cx);
                     }))),
             );
-        let body = if upload {
-            div()
+        let body = match tab {
+            CoverTab::Upload => div()
                 .flex_1()
                 .flex()
                 .flex_col()
@@ -573,8 +785,9 @@ impl Editor {
                         .text_color(Theme::text_caption())
                         .child(crate::settings::text("推荐使用尺寸为 2,000 × 400 的图片，显示效果最佳")),
                 )
-                .into_any_element()
-        } else {
+                .into_any_element(),
+            CoverTab::Online => self.online_gallery(cx),
+            CoverTab::Gallery => {
             let mut list = div().pb(px(2.));
             for (si, (title, prefix, n)) in SERIES.iter().enumerate() {
                 let mut thumbs = div().flex().flex_wrap().pl(px(10.));
@@ -618,6 +831,7 @@ impl Editor {
                 .track_scroll(&self.cover_ui.gallery_scroll)
                 .child(list)
                 .into_any_element()
+            }
         };
         // The second-level panel: white, hairline, radius 12, the panel drop.
         let el = panel()

@@ -76,6 +76,17 @@ pub enum BlockSub {
     Add(usize),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CoverTab {
+    /// 官方图库: the bundled set.
+    #[default]
+    Gallery,
+    /// 本地上传: a file from this computer.
+    Upload,
+    /// 在线图库: Microsoft wallpapers or Unsplash.
+    Online,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Menu {
     /// "+" on an empty line: slash items without a trigger.
@@ -100,9 +111,9 @@ pub enum Menu {
     CellBg,
     /// The LaTeX editor of the equation at `offset`.
     Equation { block: BlockId, offset: usize },
-    /// 编辑封面 and its 选择图片 panel (官方图库 / 本地上传).
+    /// 编辑封面 and its 选择图片 panel (官方图库 / 本地上传 / 在线图库).
     CoverEdit,
-    CoverPick { upload: bool },
+    CoverPick(CoverTab),
     /// The info row's handle: 选择要展示的文档信息.
     /// 按钮设置 of the button at `offset`.
     Button { block: BlockId, offset: usize },

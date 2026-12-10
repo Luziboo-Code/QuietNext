@@ -7,6 +7,7 @@ mod catalogue;
 mod bookmark;
 mod countdown;
 mod cover;
+mod cover_online;
 pub use fdl_core::editor::core;
 mod drag;
 pub mod emoji;
