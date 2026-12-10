@@ -598,32 +598,32 @@ impl Workspace {
                     .child(label)
                     .on_click(cx.listener(move |w, _, _, cx| { w.review.filter = f; cx.notify(); }))
             }));
-        let mut list = div().id("rev-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(1.));
+        let mut list = div().id("rev-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.));
         if cards.is_empty() {
-            list = list.child(div().px(px(6.)).py(px(12.)).text_size(px(11.)).text_color(Theme::text_placeholder()).child(tr("暂无卡片", "No cards")));
+            list = list.child(div().px(px(8.)).py(px(14.)).text_size(px(11.)).text_color(Theme::text_placeholder()).child(tr("暂无卡片", "No cards")));
         }
         for c in &cards {
             let id = c.id.clone();
             let sub = format!("{} · {}", status(c.state), due_label(c, at));
-            list = list.child(div().id(SharedString::from(format!("rev-row-{}", id))).min_h(px(40.)).px(px(7.)).py(px(4.)).flex().items_center().gap(px(7.)).rounded(px(6.))
+            list = list.child(div().id(SharedString::from(format!("rev-row-{}", id))).min_h(px(46.)).px(px(8.)).py(px(6.)).flex().items_center().gap(px(9.)).rounded(px(8.))
                 .cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
-                .child(div().w(px(3.)).h(px(24.)).rounded(px(2.)).bg(match c.state { State::New => theme::c(0x2383e2), State::Learning | State::Relearning => theme::c(0xd9730d), State::Review => theme::c(0x0f7b6c) }))
-                .child(div().flex_1().min_w_0().flex().flex_col()
-                    .child(div().text_size(px(11.)).truncate().child(c.front.clone()))
-                    .child(div().text_size(px(9.)).text_color(Theme::text_placeholder()).child(sub)))
+                .child(div().w(px(3.)).h(px(20.)).rounded(px(2.)).bg(match c.state { State::New => theme::c(0x2383e2), State::Learning | State::Relearning => theme::c(0xd9730d), State::Review => theme::c(0x0f7b6c) }))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
+                    .child(div().text_size(px(12.)).line_height(px(17.)).truncate().child(c.front.clone()))
+                    .child(div().text_size(px(10.)).text_color(Theme::text_placeholder()).child(sub)))
                 .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.open_card(Some(id.clone()), window, cx); })));
         }
-        let root = div().flex_none().h_full().flex().flex_col().px(px(14.)).py(px(10.)).overflow_hidden();
+        let root = div().flex_none().h_full().flex().flex_col().px(px(14.)).py(px(14.)).overflow_hidden();
         let root = if self.narrow { root.w_full().border_b_1() } else { root.w(px(PANEL_W)).border_r_1() };
         root.border_color(Theme::line_divider())
-            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_caption()).child(tr("牌组", "Deck")))
-            .child(div().id("rev-deck").mt(px(6.)).h(px(30.)).px(px(6.)).flex().items_center().gap(px(8.)).rounded(px(7.)).bg(Theme::fill_hover())
-                .child(icon("review", 14., Theme::primary()))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).child(tr("全部卡片", "All cards")))
+            .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_caption()).child(tr("牌组", "Deck")))
+            .child(div().id("rev-deck").mt(px(8.)).h(px(34.)).px(px(9.)).flex().items_center().gap(px(8.)).rounded(px(8.)).bg(Theme::fill_hover())
+                .child(icon("review", 15., Theme::primary()))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).font_weight(FontWeight::MEDIUM).child(tr("全部卡片", "All cards")))
                 .child(div().text_size(px(11.)).text_color(Theme::text_placeholder()).child(self.review.cards.len().to_string())))
-            .child(div().mt(px(16.)).mb(px(6.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_caption()).child(tr("筛选", "Filter")))
-            .child(tabs).child(div().mt(px(8.)).child(list))
-            .child(div().pt(px(8.)).px(px(4.)).text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_placeholder())
+            .child(div().mt(px(20.)).mb(px(8.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_caption()).child(tr("筛选", "Filter")))
+            .child(tabs).child(div().mt(px(10.)).child(list))
+            .child(div().pt(px(10.)).px(px(4.)).text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_placeholder())
                 .child(tr("卡片保存在文档库中", "Cards are saved in the library")))
     }
 
@@ -668,18 +668,14 @@ impl Workspace {
         let total = s.queue.len();
         let done = s.at >= total;
         let card = s.queue.get(s.at).and_then(|id| self.review.cards.iter().find(|c| &c.id == id)).cloned();
-        let progress = div().flex_none().px(px(32.)).pt(px(20.)).flex().items_center().gap(px(14.))
-            .child(div().flex_1().h(px(6.)).rounded(px(3.)).bg(Theme::fill_hover_strong())
-                .child(div().h_full().rounded(px(3.)).bg(Theme::primary()).w(relative(if total == 0 { 0. } else { s.at as f32 / total as f32 }))))
-            .child(div().text_size(px(11.)).text_color(Theme::text_caption()).child(format!("{} / {total}", s.at.min(total))));
         if done || card.is_none() {
-            return div().flex_1().min_w_0().h_full().flex().flex_col().child(progress)
+            return div().flex_1().min_w_0().h_full().flex().flex_col()
                 .child(div().flex_1().flex().flex_col().items_center().justify_center().gap(px(12.))
                     .child(div().size(px(64.)).rounded(px(20.)).bg(theme::ca(0x0f7b6c, 0.12)).shadow(theme::shadow_card())
                         .flex().items_center().justify_center().child(icon("todo-check", 30., theme::c(0x0f7b6c))))
                     .child(div().mt(px(4.)).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(tr("今天的复习完成了", "All caught up")))
                     .child(div().text_size(px(12.)).text_color(Theme::text_caption()).child(crate::localized_format!("复习了 {} 张卡片", "Reviewed {} cards", s.completed)))
-                    .child(div().id("rev-done").mt(px(8.)).h(px(32.)).px(px(18.)).flex().items_center().rounded(px(9.)).cursor_pointer()
+                    .child(div().id("rev-done").mt(px(8.)).h(px(34.)).px(px(20.)).flex().items_center().rounded(px(10.)).cursor_pointer()
                         .bg(Theme::primary()).text_color(gpui::white()).text_size(px(12.)).hover(|s| s.opacity(0.9)).child(tr("完成", "Done"))
                         .on_click(cx.listener(|w, _, _, cx| { w.review.session = None; cx.notify(); }))))
                 .into_any_element();
@@ -687,60 +683,72 @@ impl Workspace {
         let card = card.unwrap();
         let state = status(card.state);
         let right = s.scored && card.is_right(&s.picks);
-        let mut panel = div().w_full().min_h(px(320.)).p(px(36.)).rounded(px(18.))
+        // 进度: one thin bar inside the reading column, so it belongs to the card
+        // instead of floating at the window's edge.
+        let progress = div().flex().items_center().gap(px(12.))
+            .child(div().flex_none().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(Theme::text_caption())
+                .child(crate::localized_format!("第 {} / {} 张", "Card {} of {}", s.at.min(total) + 1, total)))
+            .child(div().flex_1().h(px(4.)).rounded(px(2.)).bg(Theme::fill_hover_strong())
+                .child(div().h_full().rounded(px(2.)).bg(Theme::primary()).w(relative(if total == 0 { 0. } else { s.at as f32 / total as f32 }))));
+        let mut panel = div().w_full().p(px(32.)).rounded(px(16.))
             .border_1().border_color(Theme::line_border()).bg(theme::raised(Theme::bg_body())).shadow(theme::shadow_card())
             .flex().flex_col().gap(px(18.))
-            .child(div().flex().items_center().justify_between()
-                .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_placeholder())
-                    .child(format!("{} · {}", card.kind.label(), tr("问题", "Question"))))
-                .child(div().text_size(px(10.)).text_color(Theme::text_placeholder()).child(state)))
+            .child(div().flex().items_center().gap(px(10.))
+                .child(div().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.))
+                    .bg(theme::ca(0x2383e2, 0.10)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Theme::primary()).child(card.kind.label()))
+                .child(div().flex_1())
+                .child(div().text_size(px(11.)).text_color(Theme::text_placeholder()).child(state)))
             // The prompt: a question, a cloze sentence, or a choice stem.
-            .child(div().flex_1().flex().items_center()
-                .child(div().w_full().text_size(px(23.)).line_height(px(36.)).child(card.front.clone())))
+            .child(div().w_full().text_size(px(24.)).line_height(px(34.)).font_weight(FontWeight::MEDIUM)
+                .child(card.front.clone()))
             // 出处: which document the card was made from, when it is known.
             .when(!card.source.is_empty(), |d| d.child(
-                div().flex().items_center().gap(px(5.)).text_size(px(11.)).text_color(Theme::text_caption())
-                    .child(icon("doc", 12., Theme::text_placeholder()))
+                div().flex().items_center().gap(px(6.)).text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption())
+                    .child(icon("doc", 13., Theme::text_placeholder()))
                     .child(crate::localized_format!("出自《{}》", "From “{}”", card.source.clone())),
             ));
 
         // 选择题: the options as rows the reader clicks. Single and 判断 reveal on
         // the click; 多选 waits for 提交 so several can be marked.
         if card.kind.is_choice() && !card.options.is_empty() {
-            let mut list = div().w_full().flex().flex_col().gap(px(8.));
+            let mut list = div().w_full().flex().flex_col().gap(px(6.));
             for (i, opt) in card.options.iter().enumerate() {
                 let idx = i as u32;
                 let chosen = s.picks.contains(&idx);
                 let correct = card.correct.contains(&idx);
                 // Before scoring, a pick just shows as chosen. After, right answers
-                // go green and wrong picks red, so the reveal teaches.
+                // take the accent and wrong picks the danger colour, so the reveal
+                // teaches without a third palette colour.
                 let (border, bg, ink) = if !s.revealed {
-                    if chosen { (Theme::primary(), theme::ca(0x2383e2, 0.10), Theme::text()) }
+                    if chosen { (Theme::primary(), theme::ca(0x2383e2, 0.08), Theme::text()) }
                     else { (Theme::line_border(), theme::raised(Theme::bg_body()), Theme::text()) }
                 } else if correct {
-                    (theme::c(0x0f7b6c), theme::ca(0x0f7b6c, 0.12), theme::c(0x0f7b6c))
+                    (Theme::primary(), theme::ca(0x2383e2, 0.08), Theme::primary())
                 } else if chosen {
-                    (theme::c(0xd14345), theme::ca(0xd14345, 0.12), theme::c(0xd14345))
+                    (theme::c(0xd14345), theme::ca(0xd14345, 0.06), theme::c(0xd14345))
                 } else {
                     (Theme::line_border(), theme::raised(Theme::bg_body()), Theme::text_caption())
                 };
-                let marker = if chosen || (s.revealed && correct) { "check" } else { "circle-filled" };
-                list = list.child(div().id(("rev-opt", i)).min_h(px(44.)).px(px(14.)).flex().items_center().gap(px(10.)).rounded(px(10.))
+                let marked = chosen || (s.revealed && correct);
+                list = list.child(div().id(("rev-opt", i)).min_h(px(50.)).px(px(16.)).flex().items_center().gap(px(12.)).rounded(px(10.))
                     .border_1().border_color(border).bg(bg)
                     .when(!s.revealed, |d| d.cursor_pointer().hover(|s| s.bg(Theme::fill_hover())))
-                    .child(icon(marker, if chosen || (s.revealed && correct) { 16. } else { 9. },
-                        if chosen || (s.revealed && correct) { ink } else { Theme::text_placeholder() }))
-                    .child(div().flex_1().min_w_0().text_size(px(14.)).line_height(px(20.)).text_color(ink).child(opt.clone()))
+                    // A radio: a ring that gains a dot when marked.
+                    .child(div().flex_none().size(px(18.)).rounded(px(9.)).border_1()
+                        .border_color(if marked { ink } else { Theme::line_border() })
+                        .flex().items_center().justify_center()
+                        .when(marked, |d| d.child(div().size(px(8.)).rounded(px(4.)).bg(ink))))
+                    .child(div().flex_1().min_w_0().text_size(px(14.)).line_height(px(21.)).text_color(ink).child(opt.clone()))
                     .on_click(cx.listener(move |w, _, _, cx| {
                         if card.kind == Kind::Judge { w.judge_answer(idx, cx) } else { w.pick_option(idx, cx) }
                     })));
             }
             panel = panel.child(list);
         } else if s.revealed {
-            panel = panel
-                .child(div().h(px(1.)).bg(Theme::line_divider()))
-                .child(div().p(px(16.)).rounded(px(12.)).bg(Theme::fill_hover()).flex().flex_col().gap(px(6.))
-                    .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_placeholder()).child(tr("答案", "Answer")))
+            panel = panel.child(
+                div().p(px(18.)).rounded(px(12.)).bg(Theme::bg_overlay()).flex().flex_col().gap(px(6.))
+                    .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(Theme::text_placeholder()).child(tr("答案", "Answer")))
                     .child(div().text_size(px(18.)).line_height(px(28.)).child(card.answer_text())));
         }
         // 解析: why the answer holds. Shown once the card is revealed, and set
@@ -748,40 +756,42 @@ impl Workspace {
         if s.revealed && !card.explain.is_empty() {
             let wrong = card.kind.is_choice() && !right;
             panel = panel.child(
-                div().mt(px(4.)).p(px(14.)).rounded(px(10.))
-                    .border_1().border_color(if wrong { theme::ca(0xd14345, 0.25) } else { Theme::line_border() })
-                    .bg(if wrong { theme::ca(0xd14345, 0.05) } else { Theme::bg_overlay() })
+                div().p(px(16.)).rounded(px(12.))
+                    .border_1().border_color(if wrong { theme::ca(0xd14345, 0.2) } else { Theme::line_border() })
+                    .bg(if wrong { theme::ca(0xd14345, 0.04) } else { Theme::bg_overlay() })
                     .flex().flex_col().gap(px(5.))
-                    .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD)
+                    .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM)
                         .text_color(if wrong { theme::c(0xd14345) } else { Theme::text_placeholder() })
                         .child(if wrong { tr("解析 · 答错了", "Explanation · wrong") } else { tr("解析", "Explanation") }))
-                    .child(div().text_size(px(13.)).line_height(px(20.)).text_color(Theme::text()).child(card.explain.clone())),
+                    .child(div().text_size(px(13.)).line_height(px(21.)).text_color(Theme::text()).child(card.explain.clone())),
             );
         }
 
         let actions = if s.revealed {
             // A choice card that was answered right or wrong still asks the usual
             // four grades; the schedule is the reader's call, the score is the truth.
-            let colors = [(Rating::Again, tr("重来", "Again"), 0xd14345), (Rating::Hard, tr("困难", "Hard"), 0xd9730d), (Rating::Good, tr("良好", "Good"), 0x2383e2), (Rating::Easy, tr("简单", "Easy"), 0x0f7b6c)];
-            div().w_full().flex().flex_col().gap(px(10.))
+            let grades = [(Rating::Again, tr("重来", "Again")), (Rating::Hard, tr("困难", "Hard")),
+                (Rating::Good, tr("良好", "Good")), (Rating::Easy, tr("简单", "Easy"))];
+            div().w_full().flex().flex_col().gap(px(12.))
                 .when(card.kind.is_choice(), |d| d.child(
                     div().w_full().flex().items_center().justify_center().gap(px(6.)).text_size(px(12.))
-                        .text_color(if right { theme::c(0x0f7b6c) } else { theme::c(0xd14345) })
-                        .child(icon(if right { "todo-check" } else { "x" }, 14., if right { theme::c(0x0f7b6c) } else { theme::c(0xd14345) }))
+                        .text_color(if right { Theme::primary() } else { theme::c(0xd14345) })
+                        .child(icon(if right { "todo-check" } else { "x" }, 14., if right { Theme::primary() } else { theme::c(0xd14345) }))
                         .child(if right { tr("回答正确", "Correct") } else { tr("回答错误", "Wrong") })))
-                .child(div().w_full().flex().gap(px(10.)).children(colors.map(|(rating, label, color)| {
-                    div().id(("rev-rate", rating as usize)).flex_1().h(px(62.)).rounded(px(12.)).cursor_pointer()
-                        .bg(theme::ca(color, 0.12)).border_1().border_color(theme::ca(color, 0.2)).hover(|s| s.bg(theme::ca(color, 0.2)))
+                .child(div().w_full().flex().gap(px(8.)).children(grades.map(|(rating, label)| {
+                    div().id(("rev-rate", rating as usize)).flex_1().h(px(56.)).rounded(px(10.)).cursor_pointer()
+                        .bg(theme::raised(Theme::bg_body())).border_1().border_color(Theme::line_border())
+                        .hover(|s| s.bg(Theme::fill_hover()))
                         .flex().flex_col().items_center().justify_center().gap(px(2.))
-                        .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(theme::c(color)).child(label))
-                        .child(div().text_size(px(10.)).text_color(Theme::text_caption()).child(preview(&card, rating)))
+                        .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(label))
+                        .child(div().text_size(px(10.)).text_color(Theme::text_placeholder()).child(preview(&card, rating)))
                         .on_click(cx.listener(move |w, _, _, cx| w.rate_review(rating, cx)))
                 })))
         } else if card.kind == Kind::Multi {
             // 多选 needs an explicit submit once at least one option is marked.
             div().w_full().flex().justify_center().child(
-                div().id("rev-submit").h(px(38.)).px(px(26.)).flex().items_center().rounded(px(10.))
-                    .cursor_pointer().shadow(theme::shadow_button()).text_size(px(13.))
+                div().id("rev-submit").h(px(40.)).px(px(28.)).flex().items_center().rounded(px(10.))
+                    .cursor_pointer().text_size(px(13.))
                     .bg(if s.picks.is_empty() { Theme::fill_hover_strong() } else { Theme::primary() })
                     .text_color(if s.picks.is_empty() { Theme::text_placeholder() } else { gpui::white() })
                     .when(!s.picks.is_empty(), |d| d.hover(|s| s.opacity(0.9)))
@@ -789,13 +799,17 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, _, cx| w.submit_picks(cx))))
         } else {
             div().w_full().flex().justify_center().child(
-                div().id("rev-reveal").h(px(38.)).px(px(26.)).flex().items_center().rounded(px(10.)).cursor_pointer()
-                    .bg(Theme::primary()).text_color(gpui::white()).text_size(px(13.)).shadow(theme::shadow_button()).hover(|s| s.opacity(0.9)).child(tr("显示答案", "Show answer"))
+                div().id("rev-reveal").h(px(40.)).px(px(28.)).flex().items_center().rounded(px(10.)).cursor_pointer()
+                    .bg(Theme::primary()).text_color(gpui::white()).text_size(px(13.)).hover(|s| s.opacity(0.9)).child(tr("显示答案", "Show answer"))
                     .on_click(cx.listener(|w, _, _, cx| { if let Some(s) = &mut w.review.session { s.revealed = true; } cx.notify(); })))
         };
-        div().flex_1().min_w_0().h_full().flex().flex_col().child(progress)
-            .child(div().id("rev-session-scroll").flex_1().min_h_0().overflow_y_scroll().px(px(32.)).pt(px(120.)).pb(px(32.)).flex().flex_col().items_center()
-                .child(div().w_full().max_w(px(680.)).flex().flex_col().gap(px(18.)).child(panel).child(actions)))
+        div().flex_1().min_w_0().h_full().flex().flex_col()
+            .child(div().id("rev-session-scroll").flex_1().min_h_0().overflow_y_scroll()
+                // Centred while the card fits, and growable once it does not.
+                .child(div().min_h(relative(1.)).px(px(32.)).py(px(48.))
+                    .flex().flex_col().items_center().justify_center()
+                    .child(div().w_full().max_w(px(720.)).flex().flex_col().gap(px(16.))
+                        .child(progress).child(panel).child(actions))))
             .into_any_element()
     }
 
@@ -803,16 +817,17 @@ impl Workspace {
     fn review_exam(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(e) = &self.review.exam else { return div().into_any_element() };
         let total = e.cards.len();
-        let progress = div().flex_none().px(px(32.)).pt(px(20.)).flex().items_center().gap(px(14.))
-            .child(div().flex_1().h(px(6.)).rounded(px(3.)).bg(Theme::fill_hover_strong())
-                .child(div().h_full().rounded(px(3.)).bg(Theme::primary())
-                    .w(relative(if total == 0 { 0. } else { e.at as f32 / total as f32 }))))
-            .child(div().text_size(px(11.)).text_color(Theme::text_caption()).child(format!("{} / {total}", (e.at + 1).min(total))));
+        let progress = div().flex().items_center().gap(px(12.))
+            .child(div().flex_none().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(Theme::text_caption())
+                .child(crate::localized_format!("第 {} / {} 题", "Question {} of {}", (e.at + 1).min(total), total)))
+            .child(div().flex_1().h(px(4.)).rounded(px(2.)).bg(Theme::fill_hover_strong())
+                .child(div().h_full().rounded(px(2.)).bg(Theme::primary())
+                    .w(relative(if total == 0 { 0. } else { e.at as f32 / total as f32 }))));
 
         if let Some(score) = e.score {
             let pct = score.percent;
             let color = if pct >= 80 { 0x0f7b6c } else if pct >= 60 { 0xd9730d } else { 0xd14345 };
-            return div().flex_1().min_w_0().h_full().flex().flex_col().child(progress)
+            return div().flex_1().min_w_0().h_full().flex().flex_col()
                 .child(div().flex_1().flex().flex_col().items_center().justify_center().gap(px(10.))
                     .child(div().size(px(72.)).rounded(px(22.)).bg(theme::ca(color, 0.12)).shadow(theme::shadow_card())
                         .flex().items_center().justify_center()
@@ -821,11 +836,11 @@ impl Workspace {
                     .child(div().text_size(px(12.)).text_color(Theme::text_caption())
                         .child(crate::localized_format!("答对 {} / {} 题", "{} of {} correct", score.right, score.total)))
                     .child(div().mt(px(10.)).flex().gap(px(8.))
-                        .child(div().id("exam-again").h(px(32.)).px(px(16.)).flex().items_center().rounded(px(9.)).cursor_pointer()
-                            .bg(theme::raised(Theme::bg_body())).border_1().border_color(Theme::button_border()).text_size(px(12.))
+                        .child(div().id("exam-again").h(px(34.)).px(px(18.)).flex().items_center().rounded(px(10.)).cursor_pointer()
+                            .bg(theme::raised(Theme::bg_body())).border_1().border_color(Theme::line_border()).text_size(px(12.))
                             .hover(|s| s.bg(Theme::fill_hover())).child(tr("再做一套", "Another paper"))
                             .on_click(cx.listener(|w, _, _, cx| w.start_exam(false, cx))))
-                        .child(div().id("exam-done").h(px(32.)).px(px(16.)).flex().items_center().rounded(px(9.)).cursor_pointer()
+                        .child(div().id("exam-done").h(px(34.)).px(px(18.)).flex().items_center().rounded(px(10.)).cursor_pointer()
                             .bg(Theme::primary()).text_color(gpui::white()).text_size(px(12.)).hover(|s| s.opacity(0.9))
                             .child(tr("完成", "Done"))
                             .on_click(cx.listener(|w, _, _, cx| w.exam_finish(cx))))))
@@ -834,24 +849,29 @@ impl Workspace {
 
         let Some(item) = e.cards.get(e.at) else { return div().into_any_element() };
         let picks = e.picks.get(e.at).cloned().unwrap_or_default();
-        let mut panel = div().w_full().min_h(px(300.)).p(px(36.)).rounded(px(18.))
+        let mut panel = div().w_full().p(px(32.)).rounded(px(16.))
             .border_1().border_color(Theme::line_border()).bg(theme::raised(Theme::bg_body())).shadow(theme::shadow_card())
             .flex().flex_col().gap(px(18.))
-            .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_placeholder())
-                .child(format!("{} · {}", item.kind.label(), tr("试题", "Question"))))
-            .child(div().text_size(px(22.)).line_height(px(34.)).child(item.front.clone()));
+            .child(div().flex().items_center().gap(px(10.))
+                .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_placeholder())
+                    .child(item.kind.label()))
+                .child(div().flex_1())
+                .child(div().text_size(px(11.)).text_color(Theme::text_placeholder()).child(tr("试题", "Question"))))
+            .child(div().text_size(px(24.)).line_height(px(34.)).font_weight(FontWeight::MEDIUM).child(item.front.clone()));
         if item.kind.is_choice() && !item.options.is_empty() {
-            let mut list = div().w_full().flex().flex_col().gap(px(8.));
+            let mut list = div().w_full().flex().flex_col().gap(px(6.));
             for (i, opt) in item.options.iter().enumerate() {
                 let idx = i as u32;
                 let chosen = picks.contains(&idx);
-                list = list.child(div().id(("exam-opt", i)).min_h(px(42.)).px(px(14.)).flex().items_center().gap(px(10.)).rounded(px(10.))
+                list = list.child(div().id(("exam-opt", i)).min_h(px(50.)).px(px(16.)).flex().items_center().gap(px(12.)).rounded(px(10.))
                     .border_1().border_color(if chosen { Theme::primary() } else { Theme::line_border() })
-                    .bg(if chosen { theme::ca(0x2383e2, 0.10) } else { theme::raised(Theme::bg_body()) })
+                    .bg(if chosen { theme::ca(0x2383e2, 0.08) } else { theme::raised(Theme::bg_body()) })
                     .cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
-                    .child(icon(if chosen { "check" } else { "circle-filled" }, if chosen { 16. } else { 9. },
-                        if chosen { Theme::primary() } else { Theme::text_placeholder() }))
-                    .child(div().flex_1().min_w_0().text_size(px(14.)).line_height(px(20.)).child(opt.clone()))
+                    .child(div().flex_none().size(px(18.)).rounded(px(9.)).border_1()
+                        .border_color(if chosen { Theme::primary() } else { Theme::line_border() })
+                        .flex().items_center().justify_center()
+                        .when(chosen, |d| d.child(div().size(px(8.)).rounded(px(4.)).bg(Theme::primary()))))
+                    .child(div().flex_1().min_w_0().text_size(px(14.)).line_height(px(21.)).child(opt.clone()))
                     .on_click(cx.listener(move |w, _, _, cx| w.exam_pick(idx, cx))));
             }
             panel = panel.child(list);
@@ -862,15 +882,18 @@ impl Workspace {
         let last = e.at + 1 >= total;
         let can_next = !item.kind.is_choice() || !picks.is_empty();
         let next = div().w_full().flex().justify_end().child(
-            div().id("exam-next").h(px(36.)).px(px(22.)).flex().items_center().rounded(px(10.))
+            div().id("exam-next").h(px(40.)).px(px(24.)).flex().items_center().rounded(px(10.))
                 .when(can_next, |d| d.cursor_pointer().bg(Theme::primary()).text_color(gpui::white()).hover(|s| s.opacity(0.9)))
                 .when(!can_next, |d| d.bg(Theme::fill_hover_strong()).text_color(Theme::text_placeholder()))
                 .text_size(px(13.))
                 .child(if last { tr("交卷", "Submit paper") } else { tr("下一题", "Next") })
                 .on_click(cx.listener(|w, _, _, cx| w.exam_next(cx))));
-        div().flex_1().min_w_0().h_full().flex().flex_col().child(progress)
-            .child(div().id("rev-exam-scroll").flex_1().min_h_0().overflow_y_scroll().px(px(32.)).pt(px(72.)).pb(px(32.)).flex().flex_col().items_center()
-                .child(div().w_full().max_w(px(680.)).flex().flex_col().gap(px(16.)).child(panel).child(next)))
+        div().flex_1().min_w_0().h_full().flex().flex_col()
+            .child(div().id("rev-exam-scroll").flex_1().min_h_0().overflow_y_scroll()
+                .child(div().min_h(relative(1.)).px(px(32.)).py(px(48.))
+                    .flex().flex_col().items_center().justify_center()
+                    .child(div().w_full().max_w(px(720.)).flex().flex_col().gap(px(16.))
+                        .child(progress).child(panel).child(next))))
             .into_any_element()
     }
 
