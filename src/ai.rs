@@ -35,6 +35,26 @@ pub struct Skill {
     pub body: String,
 }
 
+/// Remember a chosen skill at the front of 最近使用, without duplicates.
+fn remember_skill(name: &str) {
+    let mut p = crate::settings::prefs();
+    push_recent(&mut p.ai_recent_skills, name);
+    let _ = crate::settings::save(&p);
+}
+
+/// The 最近使用 list after choosing `name`: newest first, no repeats, capped.
+fn push_recent(list: &mut Vec<String>, name: &str) {
+    list.retain(|n| n != name);
+    list.insert(0, name.to_string());
+    list.truncate(6);
+}
+
+/// Whether a skill matches the search box: its name or its description.
+fn skill_matches(skill: &Skill, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty() || skill.name.to_lowercase().contains(&query) || skill.desc.to_lowercase().contains(&query)
+}
+
 /// The small inline menu above the composer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Sheet {
@@ -368,6 +388,40 @@ impl Workspace {
         }).detach();
     }
 
+    /// One skill in the sheet: a monogram tile, its name over its description,
+    /// and a check when it is the chosen one.
+    fn skill_row(&self, skill: &Skill, key: usize, chosen: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
+        let on = chosen == Some(skill.name.as_str());
+        let picked = skill.clone();
+        // Modern stand-in for the old dot: the skill's initial in a rounded tile.
+        let initial = skill.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+        let tile = div().flex_none().size(px(22.)).rounded(px(7.)).flex().items_center().justify_center()
+            .bg(if on { theme::ca(0x2383e2, 0.12) } else { Theme::fill_hover() })
+            .child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD)
+                .text_color(if on { Theme::primary() } else { Theme::text_caption() }).child(initial));
+        let mut row = div().id(("ai-skill", key)).w_full().px(px(8.)).py(px(6.)).rounded(px(7.))
+            .flex().items_center().gap(px(9.)).cursor_pointer()
+            .when(on, |d| d.bg(Theme::fill_hover_strong()))
+            .when(!on, |d| d.hover(|s| s.bg(Theme::fill_hover())))
+            .child(tile)
+            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.))
+                .child(div().text_size(px(12.)).line_height(px(16.))
+                    .when(on, |d| d.font_weight(FontWeight::MEDIUM)).text_color(Theme::text())
+                    .truncate().child(skill.name.clone()))
+                .when(!skill.desc.is_empty(), |d| d.child(div().text_size(px(11.)).line_height(px(14.))
+                    .text_color(Theme::text_caption()).truncate().child(skill.desc.clone()))))
+            .when(on, |d| d.child(icon("check", 13., Theme::primary())))
+            .on_click(cx.listener(move |w, _, _, cx| {
+                // A second click on the chosen skill lets it go.
+                w.ai_skill = if on { None } else { Some(picked.clone()) };
+                if !on { remember_skill(&picked.name) }
+                w.ai_menu = None;
+                cx.notify();
+            }));
+        if !skill.desc.is_empty() { row = row.tip(skill.desc.as_str(), None) }
+        row.into_any_element()
+    }
+
     fn render_ai_sheet(&self, sheet: Sheet, cx: &mut Context<Self>) -> AnyElement {
         let panel = || div().w_full().rounded(px(10.)).border_1().border_color(Theme::line_border())
             .bg(theme::raised(Theme::popover_bg())).flex().flex_col().overflow_hidden();
@@ -390,6 +444,7 @@ impl Workspace {
             Sheet::Skills => {
                 let skills = self.ai_skills.clone().unwrap_or_default();
                 let chosen = self.ai_skill.as_ref().map(|s| s.name.clone());
+                let query = self.ai_skill_filter.read(cx).text.trim().to_lowercase();
                 // A short header names the sheet and the count, so the list below
                 // stays plain rows rather than a heading repeated per item.
                 let mut list = panel();
@@ -404,35 +459,37 @@ impl Workspace {
                         .child(div().text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_placeholder())
                             .child(tr("把 SKILL.md 放进 ~/.agents/skills，或文档库的 .quiet/skills。", "Put a SKILL.md in ~/.agents/skills or the library's .quiet/skills."))));
                 }
-                // One line per skill at 12pt over its 11pt description, in a
-                // scroller, so a dozen skills fit without crowding the note.
                 if !skills.is_empty() {
-                    let mut rows = div().id("ai-skills").max_h(px(228.)).overflow_y_scroll().px(px(4.)).py(px(4.)).flex().flex_col();
-                    for (i, skill) in skills.iter().enumerate() {
-                        let on = chosen.as_deref() == Some(skill.name.as_str());
-                        let picked = skill.clone();
-                        let check = div().size(px(14.)).flex_none().flex().items_center().justify_center()
-                            .child(icon(if on { "check" } else { "circle-filled" }, if on { 12. } else { 7. },
-                                if on { Theme::primary() } else { Theme::text_placeholder().opacity(0.55) }));
-                        let mut row = div().id(("ai-skill", i)).w_full().px(px(8.)).py(px(6.)).rounded(px(6.))
-                            .flex().items_center().gap(px(8.)).cursor_pointer()
-                            .when(on, |d| d.bg(Theme::fill_hover_strong()))
-                            .when(!on, |d| d.hover(|s| s.bg(Theme::fill_hover())))
-                            .child(check)
-                            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.))
-                                .child(div().text_size(px(12.)).line_height(px(16.))
-                                    .when(on, |d| d.font_weight(FontWeight::MEDIUM)).text_color(Theme::text())
-                                    .truncate().child(skill.name.clone()))
-                                .when(!skill.desc.is_empty(), |d| d.child(div().text_size(px(11.)).line_height(px(14.))
-                                    .text_color(Theme::text_caption()).truncate().child(skill.desc.clone()))))
-                            .on_click(cx.listener(move |w, _, _, cx| {
-                                // A second click on the chosen skill lets it go.
-                                w.ai_skill = if on { None } else { Some(picked.clone()) };
-                                w.ai_menu = None;
-                                cx.notify();
-                            }));
-                        if !skill.desc.is_empty() { row = row.tip(skill.desc.as_str(), None) }
-                        rows = rows.child(row);
+                    // 搜索: filters by name and description as it is typed.
+                    list = list.child(div().flex_none().h(px(32.)).px(px(10.)).flex().items_center().gap(px(6.))
+                        .border_b_1().border_color(Theme::line_divider())
+                        .child(icon("search", 13., Theme::text_placeholder()))
+                        .child(div().flex_1().min_w_0().child(self.ai_skill_filter.clone())));
+                    // 最近使用: the skills chosen before, while the box is empty.
+                    let recent: Vec<Skill> = if query.is_empty() {
+                        crate::settings::prefs().ai_recent_skills.iter()
+                            .filter_map(|n| skills.iter().find(|s| &s.name == n).cloned())
+                            .take(4).collect()
+                    } else { Vec::new() };
+                    let matched: Vec<Skill> = skills.iter().filter(|s| skill_matches(s, &query)).cloned().collect();
+                    let mut rows = div().id("ai-skills").max_h(px(250.)).overflow_y_scroll().px(px(4.)).py(px(4.)).flex().flex_col();
+                    if !recent.is_empty() {
+                        rows = rows.child(div().px(px(9.)).pt(px(6.)).pb(px(3.)).text_size(px(10.5)).line_height(px(14.))
+                            .font_weight(FontWeight::MEDIUM).text_color(Theme::text_placeholder()).child(tr("最近使用", "Recent")));
+                        for (i, skill) in recent.iter().enumerate() {
+                            rows = rows.child(self.skill_row(skill, 900 + i, chosen.as_deref(), cx));
+                        }
+                        rows = rows
+                            .child(div().mx(px(9.)).my(px(4.)).h(px(1.)).bg(Theme::line_divider()))
+                            .child(div().px(px(9.)).pt(px(4.)).pb(px(3.)).text_size(px(10.5)).line_height(px(14.))
+                                .font_weight(FontWeight::MEDIUM).text_color(Theme::text_placeholder()).child(tr("全部技能", "All skills")));
+                    }
+                    if matched.is_empty() {
+                        rows = rows.child(div().px(px(9.)).py(px(14.)).text_size(px(11.5)).text_color(Theme::text_caption())
+                            .child(tr("没有匹配的技能", "No skills match")));
+                    }
+                    for (i, skill) in matched.iter().enumerate() {
+                        rows = rows.child(self.skill_row(skill, i, chosen.as_deref(), cx));
                     }
                     list = list.child(rows);
                     list = list.child(div().flex_none().h(px(26.)).px(px(12.)).flex().items_center()
@@ -560,6 +617,8 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, _, cx| {
                         w.ai_menu = if w.ai_menu == Some(Sheet::Skills) { None } else { Some(Sheet::Skills) };
                         w.ai_skills = Some(load_skills());
+                        // Each opening starts from the full list, not the last search.
+                        if w.ai_menu.is_some() { w.ai_skill_filter.update(cx, |f, cx| f.set_text("", cx)); }
                         cx.notify();
                     })))
                 .child(div().flex_1())
@@ -580,7 +639,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{front_field, skill_at, content_text};
+    use super::{front_field, skill_at, content_text, push_recent, skill_matches, Skill};
 
     #[test]
     fn reads_names_and_descriptions_from_front_matter() {
@@ -611,6 +670,31 @@ mod tests {
         assert_eq!(skill.desc, "A demo skill.");
         assert!(skill.body.contains("Do the thing."));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 最近使用 keeps the newest first, without repeats, capped at six.
+    #[test]
+    fn recents_stay_newest_first_and_unique() {
+        let mut list: Vec<String> = Vec::new();
+        for name in ["a", "b", "c"] { push_recent(&mut list, name) }
+        assert_eq!(list, ["c", "b", "a"]);
+        // Choosing an old skill moves it back to the front.
+        push_recent(&mut list, "a");
+        assert_eq!(list, ["a", "c", "b"]);
+        for i in 0..10 { push_recent(&mut list, &format!("n{i}")) }
+        assert_eq!(list.len(), 6);
+        assert_eq!(list[0], "n9");
+    }
+
+    /// 搜索 matches the name or the description, ignoring case and padding.
+    #[test]
+    fn search_covers_name_and_description() {
+        let skill = Skill { name: "app-icon-design".into(), desc: "为 iOS、Android 绘制图标".into(), body: String::new() };
+        assert!(skill_matches(&skill, ""));
+        assert!(skill_matches(&skill, "  "));
+        assert!(skill_matches(&skill, "ICON"));
+        assert!(skill_matches(&skill, "android"));
+        assert!(!skill_matches(&skill, "unsplash"));
     }
 
     // Mirrors review.rs's loopback test: the request goes through curl to a

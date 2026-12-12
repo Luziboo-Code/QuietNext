@@ -396,6 +396,8 @@ pub struct Workspace {
     pub ai_base_field: Entity<TextField>,
     pub ai_model_field: Entity<TextField>,
     pub ai_key_field: Entity<TextField>,
+    /// 技能: the sheet's search box, filtering by name and description.
+    pub ai_skill_filter: Entity<TextField>,
     /// 设置 › 外观 › Unsplash Access Key: the 在线图库 key, machine-local.
     pub cover_key_field: Entity<TextField>,
     /// 设置 › 同步: the saved configuration and its form fields.
@@ -802,6 +804,12 @@ impl Workspace {
             f.set_text(&crate::review::ai_key(), cx);
             f
         });
+        let ai_skill_filter = cx.new(|cx| {
+            let mut f = TextField::new(crate::settings::tr("搜索技能", "Search skills"), cx);
+            f.size = 12.;
+            f.line_height = 18.;
+            f
+        });
         let cover_key_field = cx.new(|cx| {
             let mut f = TextField::new(crate::settings::tr("未填写", "Not set"), cx);
             f.size = 12.;
@@ -880,6 +888,12 @@ impl Workspace {
         let mut subs = vec![
             cx.subscribe(&settings_filter, |_, _, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { cx.notify(); }),
             cx.subscribe(&random_filter, |_, _, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { cx.notify(); }),
+            cx.subscribe(&ai_skill_filter, |w, _, ev: &TextFieldEvent, cx| match ev {
+                TextFieldEvent::Changed => cx.notify(),
+                // Escape in the search box closes the sheet rather than the panel.
+                TextFieldEvent::Cancel => { w.ai_menu = None; cx.notify(); }
+                _ => {}
+            }),
             cx.subscribe_in(&comment_field, window, |this, _, ev: &TextFieldEvent, _, cx| {
                 if matches!(ev, TextFieldEvent::Submit | TextFieldEvent::Cancel) { this.finish_comment(cx); }
             }),
@@ -1045,6 +1059,7 @@ impl Workspace {
             ai_base_field,
             ai_model_field,
             ai_key_field,
+            ai_skill_filter,
             cover_key_field,
             sync_config,
             sync_running: false,
