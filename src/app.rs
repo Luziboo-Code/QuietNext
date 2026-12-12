@@ -422,6 +422,8 @@ pub struct Workspace {
     pub comment_field: Entity<TextField>,
     /// 摘录: the marked sentences of the open document, gathered on opening.
     pub excerpt_open: bool,
+    /// 摘录 分屏: the panel takes half the pane instead of a 300pt sidebar.
+    pub excerpt_split: bool,
     pub excerpts: Vec<fdl_core::excerpt::Excerpt>,
     /// AI 助手: whether the panel is open, the conversation, the composer, the
     /// open inline sheet, the skills found on disk and the ones in use, and
@@ -1079,6 +1081,7 @@ impl Workspace {
             comments: Vec::new(),
             comments_open: false,
             excerpt_open: false,
+            excerpt_split: false,
             excerpts: Vec::new(),
             comment_editing: None,
             comment_selected: HashSet::new(),
