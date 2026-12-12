@@ -1,7 +1,7 @@
-//! 批注: annotations attached to selected text. They live beside the library in
+//! 评论: annotations attached to selected text. They live beside the library in
 //! `.quiet/comments/<document-id>.json`, so they sync with the library and do
 //! not change the document's DocxXML. The right-hand panel edits and deletes
-//! them; the selection toolbar creates them.
+//! them; the selection toolbar creates them, and the "…" menu opens the panel.
 
 use crate::app::Workspace;
 use crate::theme::Theme;
@@ -56,6 +56,10 @@ impl Workspace {
     pub(crate) fn load_comments(&mut self, id: &str, cx: &mut Context<Self>) {
         self.comments = load_at(&crate::store::Store::internal_dir(), id);
         self.comments_open = !self.comments.is_empty();
+        // The excerpt panel follows the document it was opened for.
+        if self.excerpt_open {
+            self.excerpts = self.store.load(id).ok().map(|d| fdl_core::excerpt::marked_sentences(&d)).unwrap_or_default();
+        }
         self.comment_editing = None;
         self.comment_selected.clear();
         self.comment_managing = false;
@@ -66,7 +70,7 @@ impl Workspace {
     fn save_comments(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.current.as_deref() else { return };
         if let Err(e) = save_at(&crate::store::Store::internal_dir(), id, &self.comments) {
-            self.show_toast_kind(ui::ToastKind::Error, &format!("{}{e}", crate::settings::tr("批注保存失败：", "Could not save the comment: ")), cx);
+            self.show_toast_kind(ui::ToastKind::Error, &format!("{}{e}", crate::settings::tr("评论保存失败：", "Could not save the comment: ")), cx);
         }
     }
 
@@ -151,7 +155,7 @@ impl Workspace {
         let selected = self.comment_selected.len();
         let list = if self.comments.is_empty() {
             div().flex_1().px(px(14.)).py(px(24.)).text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption())
-                .child(crate::settings::tr("还没有批注。选择文字后点击工具栏上的批注按钮。", "No comments yet. Select text and use the comment button in the toolbar."))
+                .child(crate::settings::tr("还没有评论。选中文字后用工具栏的评论按钮添加，或用「…」菜单打开评论。", "No comments yet. Select text and use the comment button in the toolbar, or open comments from the “…” menu."))
                 .into_any_element()
         } else {
             let mut list = div().id("comments-list").flex_1().min_h_0().overflow_y_scroll().px(px(12.)).py(px(12.)).flex().flex_col().gap(px(10.));
@@ -162,7 +166,7 @@ impl Workspace {
                 let body = if editing {
                     div().h(px(30.)).px(px(7.)).flex().items_center().rounded(px(7.)).bg(Theme::fill_hover()).child(self.comment_field.clone()).into_any_element()
                 } else {
-                    let text: SharedString = if c.text.trim().is_empty() { crate::settings::tr("点击添加批注", "Click to add a comment").into() } else { c.text.clone().into() };
+                    let text: SharedString = if c.text.trim().is_empty() { crate::settings::tr("点击添加评论", "Click to add a comment").into() } else { c.text.clone().into() };
                     let color = if c.text.trim().is_empty() { Theme::text_placeholder() } else { Theme::text() };
                     div().id(("comment-text", i)).text_size(px(12.)).line_height(px(18.)).text_color(color).child(text)
                         .on_click(cx.listener(move |w, _, window, cx| w.edit_comment(i, window, cx)))
@@ -182,7 +186,7 @@ impl Workspace {
         };
         let header = div().h(px(48.)).px(px(14.)).flex_none().flex().items_center().justify_between().border_b_1().border_color(Theme::line_border())
             .child(div().flex().items_center().gap(px(6.))
-                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(crate::settings::tr("批注", "Comments")))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(crate::settings::tr("评论", "Comments")))
                 .child(div().text_size(px(11.)).text_color(Theme::text_caption()).child(self.comments.len().to_string())))
             .child(div().flex().items_center().gap(px(8.))
                 .child(div().id("comments-manage").h(px(24.)).px(px(8.)).flex().items_center().gap(px(4.)).rounded(px(6.)).cursor_pointer()

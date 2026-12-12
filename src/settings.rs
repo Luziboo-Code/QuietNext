@@ -2385,6 +2385,8 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "在行首输入 Markdown 标记即可套用格式，例如 # 加空格生成一级标题。" => "Type a Markdown marker at the start of a line to format it, for example # then Space for a heading.",
         "页宽设置" => "Page width",
         "查找和替换" => "Find and replace",
+        "评论" => "Comments",
+        "摘录" => "Excerpts",
         "从“置顶”移除" => "Unpin",
         "添加到“置顶”" => "Pin",
         "下载为" => "Download as",

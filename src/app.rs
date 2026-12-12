@@ -298,7 +298,7 @@ pub struct PaneState {
     dirty_since: Option<Instant>,
     save_task: Option<Task<()>>,
     pub status: SaveStatus,
-    /// 批注 of this pane's document.
+    /// 评论 of this pane's document.
     pub comments: Vec<crate::comments::Comment>,
     pub comments_open: bool,
     pub comment_editing: Option<usize>,
@@ -413,13 +413,16 @@ pub struct Workspace {
     pub sync_s3_prefix_field: Entity<TextField>,
     pub sync_s3_access_field: Entity<TextField>,
     pub sync_s3_secret_field: Entity<TextField>,
-    /// 批注: the current document's comments, the edit field and the panel state.
+    /// 评论: the current document's comments, the edit field and the panel state.
     pub comments: Vec<crate::comments::Comment>,
     pub comments_open: bool,
     pub comment_editing: Option<usize>,
     pub comment_selected: HashSet<String>,
     pub comment_managing: bool,
     pub comment_field: Entity<TextField>,
+    /// 摘录: the marked sentences of the open document, gathered on opening.
+    pub excerpt_open: bool,
+    pub excerpts: Vec<fdl_core::excerpt::Excerpt>,
     /// AI 助手: whether the panel is open, the conversation, the composer, the
     /// open inline sheet, the skills found on disk and the ones in use, and
     /// the error of the last request.
@@ -840,7 +843,7 @@ impl Workspace {
         let sync_s3_secret_field = sync_field(cx, "Secret Key", &sync_config.s3_secret_key);
         let sync_status = (!sync_config.last_status.is_empty()).then(|| SharedString::from(sync_config.last_status.clone()));
         let comment_field = cx.new(|cx| {
-            let mut f = TextField::new(crate::settings::tr("添加批注…", "Add a comment…"), cx);
+            let mut f = TextField::new(crate::settings::tr("添加评论…", "Add a comment…"), cx);
             f.size = 12.;
             f.line_height = 18.;
             f.max_len = Some(2000);
@@ -1075,6 +1078,8 @@ impl Workspace {
             sync_s3_secret_field,
             comments: Vec::new(),
             comments_open: false,
+            excerpt_open: false,
+            excerpts: Vec::new(),
             comment_editing: None,
             comment_selected: HashSet::new(),
             comment_managing: false,
@@ -2615,6 +2620,7 @@ impl Workspace {
                     .capture_any_mouse_down(cx.listener(move |w, _, _, cx| w.set_active_pane(second, cx)))
                     .child(div().relative().flex_1().min_w_0().h_full().children(self.editor.clone()))
                     .when(drawer && self.comments_open && !self.ai_open, |d| d.child(self.render_comments(window, cx)))
+                    .when(drawer && self.excerpt_open && !self.ai_open, |d| d.child(self.render_excerpt(window, cx)))
                     .when(drawer && self.ai_open, |d| d.child(self.render_ai(window, cx)))
                     .when(drawer, |d| d.children(self.render_shortcuts(cx))),
             )
@@ -2749,6 +2755,7 @@ impl Render for Workspace {
                                 .children(self.editor.clone()),
                         )
                         .when(self.comments_open && !self.ai_open, |d| d.child(self.render_comments(window, cx)))
+                        .when(self.excerpt_open && !self.ai_open, |d| d.child(self.render_excerpt(window, cx)))
                         .when(self.ai_open, |d| d.child(self.render_ai(window, cx)))
                         .children(self.render_shortcuts(cx)),
                 )

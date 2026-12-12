@@ -1561,7 +1561,7 @@ impl Editor {
             .child(
                 btn("tb-comment")
                     .w(px(24.))
-                    .tip_above(crate::settings::tr("批注", "Comment"), None)
+                    .tip_above(crate::settings::tr("评论", "Comment"), None)
                     .child(icon("message-square", 18., Theme::icon()))
                     .on_mouse_down(
                         MouseButton::Left,

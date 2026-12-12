@@ -11,7 +11,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::path::PathBuf;
 
-/// The panel's width, a little wider than 批注 for chat bubbles.
+/// The panel's width, a little wider than 评论 for chat bubbles.
 const AI_W: f32 = 320.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -258,6 +258,7 @@ impl Workspace {
         self.ai_open = !self.ai_open;
         if self.ai_open {
             self.comments_open = false;
+            self.excerpt_open = false;
             self.ai_menu = None;
             if self.ai_skills.is_none() { self.ai_skills = Some(load_skills()); }
             let focus = self.ai_input.focus_handle(cx);

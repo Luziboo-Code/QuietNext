@@ -9,6 +9,7 @@ pub mod diff;
 pub mod docxml;
 pub mod editor;
 pub mod emoji;
+pub mod excerpt;
 pub mod lang;
 pub mod markdown;
 pub mod model;

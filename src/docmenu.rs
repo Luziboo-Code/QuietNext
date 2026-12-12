@@ -51,7 +51,7 @@ fn divider() -> Div {
 }
 
 impl Workspace {
-    fn close_doc_menu(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_doc_menu(&mut self, cx: &mut Context<Self>) {
         self.doc_menu = false;
         self.doc_sub = None;
         cx.notify();
@@ -231,6 +231,17 @@ impl Workspace {
                     .on_hover(hover_sub(None))
                     .on_click(cx.listener(|w, _, window, cx| w.find_in_doc(false, window, cx))),
             )
+            // 评论 and 摘录: the two reading panels, one click from the note.
+            .child(
+                menu_item("dm-comments", "message-square", crate::settings::text("评论"), false, false)
+                    .on_hover(hover_sub(None))
+                    .on_click(cx.listener(|w, _, _, cx| w.toggle_comments(cx))),
+            )
+            .child(
+                menu_item("dm-excerpt", "quote", crate::settings::text("摘录"), false, false)
+                    .on_hover(hover_sub(None))
+                    .on_click(cx.listener(|w, _, _, cx| w.open_excerpt(cx))),
+            )
             .child(
                 menu_item("dm-random", "restore", crate::settings::text("随机打开文档"), false, false)
                     .on_hover(hover_sub(None))
@@ -374,7 +385,7 @@ impl Workspace {
             )),
             // Level the submenu's first item with 下载为.
             Some(DocSub::Download) => Some((
-                item_top(9 + shift_items - hidden.0, 3 + shift_items - hidden.1) - 1. - PAD,
+                item_top(11 + shift_items - hidden.0, 3 + shift_items - hidden.1) - 1. - PAD,
                 {
                     let pdf = id.clone();
                     let md = id.clone();
@@ -395,7 +406,7 @@ impl Workspace {
                 },
             )),
             Some(DocSub::More) => Some((
-                if crate::printing::SUPPORTED { item_top(11 + shift_items - hidden.0, 6 + shift_items - hidden.1) } else { item_top(10 + shift_items - hidden.0, 5 + shift_items - hidden.1) } - 1. - PAD,
+                if crate::printing::SUPPORTED { item_top(13 + shift_items - hidden.0, 6 + shift_items - hidden.1) } else { item_top(12 + shift_items - hidden.0, 5 + shift_items - hidden.1) } - 1. - PAD,
                 popover()
                     .id(SharedString::from(format!("dm-more-menu{sfx}")))
                     .occlude()

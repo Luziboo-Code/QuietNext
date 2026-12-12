@@ -38,7 +38,7 @@ pub enum EditorEvent {
     Mode(bool),
     /// 选择要展示的文档信息 / 隐藏文档信息 changed the info row.
     Info(crate::store::InfoRow),
-    /// The toolbar's 批注 button: annotate this selected text.
+    /// The toolbar's 评论 button: annotate this selected text.
     Comment(String),
     /// The editor showed a toast (the workspace drops its own).
     Toast,
