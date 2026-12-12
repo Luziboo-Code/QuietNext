@@ -151,6 +151,44 @@ fn lone_url(text: &str) -> Option<String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScrollIntent { RevealCaret, PreserveViewport }
 
+/// The character formatting the toolbar's 沿用上次格式 replays: the marks the
+/// last formatted text carried, without links or inline objects.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Format {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub text: Option<ColorName>,
+    pub bg: Option<ColorName>,
+}
+
+impl Format {
+    fn of(m: &Marks) -> Self {
+        Format {
+            bold: m.bold, italic: m.italic, underline: m.underline, strike: m.strike, code: m.code,
+            text: m.text_color.clone(), bg: m.bg_color.clone(),
+        }
+    }
+
+    /// No mark at all: remembering it would only strip formatting later.
+    pub fn is_empty(&self) -> bool {
+        !self.bold && !self.italic && !self.underline && !self.strike && !self.code && self.text.is_none() && self.bg.is_none()
+    }
+
+    /// Set exactly these marks, leaving links and inline objects alone.
+    fn apply(&self, m: &mut Marks) {
+        m.bold = self.bold;
+        m.italic = self.italic;
+        m.underline = self.underline;
+        m.strike = self.strike;
+        m.code = self.code;
+        m.text_color = self.text.clone();
+        m.bg_color = self.bg.clone();
+    }
+}
+
 pub struct Editor {
     pub core: Core,
     pub focus: FocusHandle,
@@ -220,6 +258,8 @@ pub struct Editor {
     pub autoscroll: bool,
     /// Last applied (text color, background) from the color panel.
     pub last_color: (Option<ColorName>, Option<ColorName>),
+    /// 沿用上次格式: the marks the last formatted text carried.
+    pub repeat: Option<Format>,
     pub last_lang: String,
     pub link_field: Entity<TextField>,
     pub link_text_field: Entity<TextField>,
@@ -473,6 +513,7 @@ impl Editor {
             pointer_hidden: false,
             autoscroll: false,
             last_color: (None, Some(ColorName("light-yellow".into()))),
+            repeat: None,
             last_lang: "Plain Text".into(),
             link_field,
             link_text_field,
@@ -1305,6 +1346,7 @@ impl Editor {
             Some(ids) => self.core.apply_marks_to_blocks(&ids, f),
             None => self.core.apply_marks(f),
         }
+        self.remember_format();
         self.changed(window, cx);
     }
 
@@ -1383,6 +1425,45 @@ impl Editor {
             }
         } else {
             self.core.toggle_mark(get, set);
+        }
+        self.remember_format();
+        self.changed(window, cx);
+    }
+
+    /// 沿用上次格式: the marks at the caret after the last change, or the marks
+    /// of the first selected character. Only a non-empty combination is kept, so
+    /// the button never means "clear everything".
+    fn remember_format(&mut self) {
+        let at = self.whole_blocks().and_then(|ids| ids.first().map(|id| Pos::new(*id, 0)))
+            .or_else(|| Some(self.core.ordered().0));
+        let Some(at) = at else { return };
+        // Pending marks describe a caret only; with a selection they can be a
+        // leftover from an earlier caret toggle and would record the wrong thing.
+        let pending = if self.core.sel.is_collapsed() { self.core.pending_marks.clone() } else { None };
+        let marks = pending.or_else(|| self.core.text_of(at.block).and_then(|t| {
+            t.spans().find(|(r, _)| r.start <= at.offset && at.offset < r.end).map(|(_, m)| m.clone())
+        }));
+        let Some(marks) = marks else { return };
+        let format = Format::of(&marks);
+        if !format.is_empty() { self.repeat = Some(format) }
+    }
+
+    /// 沿用上次格式: apply the remembered combination in one click.
+    pub fn repeat_format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(format) = self.repeat.clone() else { return };
+        let format = &format;
+        // A caret takes the marks for what is typed next; a selection is restyled.
+        if self.core.sel.is_collapsed() {
+            let at = self.core.sel.head;
+            let mut marks = self.core.pending_marks.clone().unwrap_or_else(|| {
+                self.core.text_of(at.block).map(|t| t.marks_at(at.offset)).unwrap_or_default()
+            });
+            format.apply(&mut marks);
+            self.core.pending_marks = Some(marks);
+        } else if let Some(ids) = self.whole_blocks() {
+            self.core.apply_marks_to_blocks(&ids, move |m| format.apply(m));
+        } else {
+            self.core.apply_marks(move |m| format.apply(m));
         }
         self.changed(window, cx);
     }
@@ -3158,3 +3239,34 @@ fn new_table_file() -> Option<String> {
 }
 #[cfg(target_family = "wasm")]
 fn new_table_file() -> Option<String> { None }
+
+#[cfg(test)]
+mod format_tests {
+    use super::Format;
+    use crate::model::{ColorName, Marks};
+
+    /// 沿用上次格式 keeps the six marks and leaves links and inline objects be.
+    #[test]
+    fn a_format_round_trips_through_marks() {
+        let marks = Marks {
+            bold: true, underline: true, italic: false, strike: false, code: false,
+            link: Some("https://example.com".into()),
+            text_color: Some(ColorName("red".into())),
+            bg_color: Some(ColorName("light-yellow".into())),
+            inline: None,
+        };
+        let format = Format::of(&marks);
+        assert!(!format.is_empty());
+        let mut target = Marks { italic: true, ..Marks::default() };
+        format.apply(&mut target);
+        assert!(target.bold && target.underline);
+        assert!(!target.italic, "marks the format lacks are switched off");
+        assert_eq!(target.bg_color, Some(ColorName("light-yellow".into())));
+        assert_eq!(target.link, None, "a link is not part of the format");
+    }
+
+    #[test]
+    fn no_marks_is_the_empty_format() {
+        assert!(Format::of(&Marks::default()).is_empty());
+    }
+}

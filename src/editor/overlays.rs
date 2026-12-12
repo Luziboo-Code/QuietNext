@@ -21,7 +21,7 @@ const MENU_W: f32 = 247.;
 /// Table handle: 44.5 left of the grid, centred on the column-dot row 16.5 above it.
 const TABLE_HANDLE_DX: f32 = 44.5;
 const TABLE_HANDLE_DY: f32 = 16.5 + 13.;
-const TOOLBAR_W: f32 = 1. + 8. + 44. + 17. + 44. + 17. + 6. * 32. + 44. + 25. + 24. + 24. + 8. + 1.;
+const TOOLBAR_W: f32 = 1. + 8. + 44. + 17. + 44. + 17. + 6. * 32. + 44. + 25. + 32. + 24. + 24. + 8. + 1.;
 /// Callout hover bar: one 24px palette button in 10px padding, 1px border;
 /// it floats 9px above the callout, centred on it.
 const CALLOUT_BAR_W: f32 = 10. + 24. + 10. + 2.;
@@ -237,6 +237,30 @@ pub enum Probe {
 }
 
 impl Editor {
+    /// The button's tooltip: what it will apply, when it knows.
+    fn repeat_title(&self) -> String {
+        let base = crate::settings::tr("沿用上次格式", "Repeat last format");
+        match self.repeat_desc() {
+            Some(desc) => format!("{base} · {desc}"),
+            None => base.to_string(),
+        }
+    }
+
+    /// What 沿用上次格式 will apply, in order: "加粗 + 下划线 + 背景色".
+    fn repeat_desc(&self) -> Option<String> {
+        let f = self.repeat.as_ref()?;
+        let mut parts: Vec<&'static str> = Vec::new();
+        if f.bold { parts.push(crate::settings::tr("加粗", "Bold")) }
+        if f.italic { parts.push(crate::settings::tr("斜体", "Italic")) }
+        if f.underline { parts.push(crate::settings::tr("下划线", "Underline")) }
+        if f.strike { parts.push(crate::settings::tr("删除线", "Strikethrough")) }
+        if f.code { parts.push(crate::settings::tr("代码", "Code")) }
+        if f.text.is_some() { parts.push(crate::settings::tr("文字颜色", "Text colour")) }
+        if f.bg.is_some() { parts.push(crate::settings::tr("背景色", "Background colour")) }
+        if parts.is_empty() { return None }
+        Some(parts.join(" + "))
+    }
+
     pub(super) fn probe(&self, p: Probe) -> Option<Bounds<Pixels>> {
         match p {
             Probe::Point(pos) => {
@@ -1504,6 +1528,7 @@ impl Editor {
             Align::Right => "align-right",
         };
         let color_btn = self.color_split("tb-color", matches!(dropdown, Some(Menu::Color)), cx);
+        let repeat_tip = self.repeat_title();
 
         // x offsets of the dropdown buttons (padding 8, gap 8, separators 1).
         let x_turn = 8.;
@@ -1558,6 +1583,22 @@ impl Editor {
             )
             .child(mark_btn("tb-code", "code", crate::settings::text("代码"), crate::shortcuts::hint("editor::InlineCode", "⌘ + Control + C"), Some(crate::settings::text("`代码`")), Mark::Code, |m| m.code))
             .child(color_btn)
+            // 沿用上次格式: the last combination (bold + underline + a colour,
+            // say) in one click, instead of pressing each button again.
+            .child(
+                btn("tb-repeat")
+                    .w(px(24.))
+                    .when(self.repeat.is_none(), |d| d.opacity(0.35))
+                    .tip_above(&repeat_tip, None)
+                    .child(icon("format-repeat", 18., if self.repeat.is_some() { Theme::icon() } else { Theme::text_placeholder() }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|e, _, window, cx| {
+                            cx.stop_propagation();
+                            e.repeat_format(window, cx);
+                        }),
+                    ),
+            )
             .child(
                 btn("tb-comment")
                     .w(px(24.))
