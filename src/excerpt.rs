@@ -5,8 +5,7 @@
 use crate::app::Workspace;
 use crate::settings::tr;
 use crate::theme::Theme;
-use crate::ui::icon;
-use fdl_core::excerpt::Mark;
+use crate::ui::{icon, TipExt};
 use gpui::*;
 
 impl Workspace {
@@ -40,18 +39,6 @@ impl Workspace {
     }
 
     pub(crate) fn render_excerpt(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let chip = |mark: Mark| {
-            let label: SharedString = match mark {
-                Mark::Bold => tr("加粗", "Bold").into(),
-                Mark::Italic => tr("斜体", "Italic").into(),
-                Mark::Underline => tr("下划线", "Underline").into(),
-                Mark::Strike => tr("删除线", "Strikethrough").into(),
-                Mark::Highlight => tr("高亮", "Highlight").into(),
-                Mark::Color => tr("文字颜色", "Text colour").into(),
-            };
-            div().h(px(18.)).px(px(6.)).flex().items_center().rounded(px(4.))
-                .bg(Theme::fill_hover_strong()).text_size(px(10.)).text_color(Theme::text_caption()).child(label)
-        };
         let list = if self.excerpts.is_empty() {
             div().flex_1().px(px(14.)).py(px(24.)).flex().flex_col().gap(px(6.))
                 .child(div().text_size(px(12.)).line_height(px(19.)).text_color(Theme::text_caption())
@@ -61,16 +48,21 @@ impl Workspace {
                         "Mark a sentence bold, italic, underlined, struck through, highlighted or coloured and it gathers here.")))
                 .into_any_element()
         } else {
-            let mut list = div().id("excerpt-list").flex_1().min_h_0().overflow_y_scroll().px(px(12.)).py(px(10.))
-                .flex().flex_col().gap(px(8.));
+            let mut list = div().id("excerpt-list").flex_1().min_h_0().overflow_y_scroll().px(px(10.)).py(px(8.))
+                .flex().flex_col().gap(px(2.));
             for (i, e) in self.excerpts.iter().enumerate() {
-                let mut chips = div().flex().flex_wrap().gap(px(4.));
-                for mark in &e.marks { chips = chips.child(chip(*mark)); }
+                let (block, range) = (e.block, e.range.clone());
+                // The sentence itself only; clicking it jumps to that spot.
                 list = list.child(
-                    div().id(("excerpt", i)).p(px(10.)).rounded(px(8.)).bg(Theme::fill_hover())
-                        .flex().flex_col().gap(px(6.))
-                        .child(div().text_size(px(12.5)).line_height(px(20.)).child(e.text.clone()))
-                        .child(chips),
+                    div().id(("excerpt", i)).px(px(9.)).py(px(8.)).rounded(px(7.)).cursor_pointer()
+                        .hover(|s| s.bg(Theme::fill_hover()))
+                        .text_size(px(12.5)).line_height(px(19.)).child(e.text.clone())
+                        .tip(tr("跳到正文中这句话", "Jump to this sentence"), None)
+                        .on_click(cx.listener(move |w, _, window, cx| {
+                            if let Some(ed) = w.editor.clone() {
+                                ed.update(cx, |ed, cx| ed.jump_to_range(block, range.clone(), window, cx));
+                            }
+                        })),
                 );
             }
             list.into_any_element()

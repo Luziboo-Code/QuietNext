@@ -233,12 +233,12 @@ impl Workspace {
             )
             // 评论 and 摘录: the two reading panels, one click from the note.
             .child(
-                menu_item("dm-comments", "message-square", crate::settings::text("评论"), false, false)
+                menu_item("dm-comments", "comment", crate::settings::text("评论"), false, false)
                     .on_hover(hover_sub(None))
                     .on_click(cx.listener(|w, _, _, cx| w.toggle_comments(cx))),
             )
             .child(
-                menu_item("dm-excerpt", "quote", crate::settings::text("摘录"), false, false)
+                menu_item("dm-excerpt", "excerpt", crate::settings::text("摘录"), false, false)
                     .on_hover(hover_sub(None))
                     .on_click(cx.listener(|w, _, _, cx| w.open_excerpt(cx))),
             )
