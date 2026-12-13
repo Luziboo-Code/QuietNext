@@ -58,7 +58,7 @@ impl Workspace {
         self.comments_open = !self.comments.is_empty();
         // The excerpt panel follows the document it was opened for.
         if self.excerpt_open {
-            self.excerpts = self.store.load(id).ok().map(|d| fdl_core::excerpt::marked_sentences(&d)).unwrap_or_default();
+            self.excerpts = self.store.load(id).ok().map(|d| fdl_core::excerpt::marked_regions(&d)).unwrap_or_default();
             self.excerpt_doc = Some(id.to_string());
         }
         self.comment_editing = None;

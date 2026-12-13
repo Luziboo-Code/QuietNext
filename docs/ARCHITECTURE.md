@@ -101,7 +101,7 @@ This approach copies the entire document at each history step. A historical benc
 | `store.rs` | Library I/O, index recovery, trash, settings and `image_path` |
 | `paste.rs` | HTML and Markdown to blocks, shared by paste and import |
 | `markdown.rs` | Markdown export |
-| `excerpt.rs` | 摘录: the sentences carrying 加粗, 斜体, 下划线, 删除线, 高亮 or a text colour, split at sentence marks |
+| `excerpt.rs` | 摘录: the contiguous stretches carrying 加粗, 斜体, 下划线, 删除线, 高亮 or a text colour, one entry per marked passage |
 | `lang.rs` | Code language table |
 | `palette.rs` | RGBA text, background and callout palettes independent of GPUI. `theme.rs` converts them to GPUI colors. |
 | `time.rs` | Date conversion, local timezone and current time |

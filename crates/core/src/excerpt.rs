@@ -52,9 +52,11 @@ fn marks_of(bits: u8) -> Vec<Mark> {
         .collect()
 }
 
-/// Every marked sentence in the document, in reading order, without repeats of
-/// the same sentence in a row (a heading echoed in a paragraph, say).
-pub fn marked_sentences(doc: &Document) -> Vec<Excerpt> {
+/// Every marked region in the document, in reading order: one entry per
+/// contiguous stretch of marked text, so a highlighted passage is a single
+/// excerpt however many sentences it contains. Repeats of the same region in a
+/// row (a heading echoed in a paragraph, say) collapse.
+pub fn marked_regions(doc: &Document) -> Vec<Excerpt> {
     let mut out = Vec::new();
     walk(&doc.blocks, &mut out);
     out.dedup();
@@ -63,49 +65,40 @@ pub fn marked_sentences(doc: &Document) -> Vec<Excerpt> {
 
 fn walk(blocks: &[Block], out: &mut Vec<Excerpt>) {
     for block in blocks {
-        sentences(&block.text, block.id, out);
+        regions(&block.text, block.id, out);
         walk(&block.children, out);
     }
 }
 
-/// A sentence ends at CJK and western stop marks, and at a line break.
-fn ends_sentence(c: char, next: Option<char>) -> bool {
-    match c {
-        '。' | '！' | '？' | '…' | '!' | '?' | '\n' => true,
-        // A dot only ends a sentence when a space or the end follows, so
-        // "size:1mb..10mb" and "1.5" stay whole.
-        '.' => next.is_none_or(|n| n.is_whitespace()),
-        _ => false,
-    }
-}
-
-fn sentences(text: &RichText, block: BlockId, out: &mut Vec<Excerpt>) {
-    // One stream of (byte offset, char, marks), so a sentence that straddles
-    // two runs keeps its opening words and takes the union of their marks.
-    let mut chars: Vec<(usize, char, u8)> = Vec::new();
-    for (range, marks) in text.spans() {
-        let mark = bits_of(marks);
-        for (i, c) in text.text[range.clone()].char_indices() {
-            chars.push((range.start + i, c, mark));
-        }
-    }
+/// The marked stretches of one block's text: a run starts at the first marked
+/// character and ends at the last one before unmarked text. Punctuation and line
+/// breaks inside it are ordinary characters, not separators.
+fn regions(text: &RichText, block: BlockId, out: &mut Vec<Excerpt>) {
     let mut buf = String::new();
     let mut bits = 0u8;
     let mut start = 0usize;
-    let mut i = 0;
-    while i < chars.len() {
-        let (off, c, mark) = chars[i];
-        i += 1;
-        // An inline object is one U+FFFC; it is not prose.
-        if c == '\u{fffc}' { continue }
-        if buf.is_empty() { start = off }
-        buf.push(c);
-        bits |= mark;
-        if ends_sentence(c, chars.get(i).map(|(_, n, _)| *n)) {
-            flush(&mut buf, &mut bits, (start, off + c.len_utf8()), block, out);
+    let mut end = 0usize;
+    for (range, marks) in text.spans() {
+        let mark = bits_of(marks);
+        for (i, c) in text.text[range.clone()].char_indices() {
+            let off = range.start + i;
+            if mark == 0 {
+                flush(&mut buf, &mut bits, (start, end), block, out);
+                continue;
+            }
+            // An inline object is one U+FFFC: it holds a place in the run but
+            // contributes no prose.
+            if c == '\u{fffc}' {
+                if !buf.is_empty() { end = off + c.len_utf8() }
+                continue;
+            }
+            if buf.is_empty() { start = off }
+            buf.push(c);
+            bits |= mark;
+            end = off + c.len_utf8();
         }
     }
-    flush(&mut buf, &mut bits, (start, text.text.len()), block, out);
+    flush(&mut buf, &mut bits, (start, end), block, out);
 }
 
 fn flush(buf: &mut String, bits: &mut u8, at: (usize, usize), block: BlockId, out: &mut Vec<Excerpt>) {
@@ -119,7 +112,7 @@ fn flush(buf: &mut String, bits: &mut u8, at: (usize, usize), block: BlockId, ou
 
 #[cfg(test)]
 mod tests {
-    use super::{marked_sentences, Mark};
+    use super::{marked_regions, Mark};
     use crate::model::{Block, BlockKind, Document, Marks, RichText, Run};
 
     fn doc_with(paragraphs: &[(&str, Marks)]) -> Document {
@@ -132,70 +125,82 @@ mod tests {
         doc
     }
 
+    fn block_of(runs: &[(&str, Marks)]) -> Document {
+        let text: String = runs.iter().map(|(t, _)| *t).collect();
+        let mut doc = Document::default();
+        doc.blocks = vec![Block::new(BlockKind::Text, RichText {
+            text,
+            runs: runs.iter().map(|(t, m)| Run { len: t.len(), marks: m.clone() }).collect(),
+        })];
+        doc
+    }
+
     fn bold() -> Marks { Marks { bold: true, ..Marks::default() } }
 
+    /// A marked passage is one excerpt, however many sentences it holds.
     #[test]
-    fn keeps_marked_sentences_only() {
+    fn keeps_marked_regions_only() {
         let doc = doc_with(&[
             ("普通的一句话。", Marks::default()),
             ("加粗的一句话。另一句。", bold()),
         ]);
-        let out = marked_sentences(&doc);
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0].text, "加粗的一句话。");
+        let out = marked_regions(&doc);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].text, "加粗的一句话。另一句。");
         assert_eq!(out[0].marks, vec![Mark::Bold]);
-        assert_eq!(out[1].text, "另一句。", "the mark carries to the next sentence");
     }
 
     #[test]
-    fn one_sentence_can_carry_several_marks() {
+    fn a_region_can_carry_several_marks() {
         let marks = Marks { italic: true, underline: true, bg_color: Some(crate::model::ColorName("yellow".into())), ..Marks::default() };
-        let out = marked_sentences(&doc_with(&[("重点在这里！", marks)]));
+        let out = marked_regions(&doc_with(&[("重点在这里！", marks)]));
         assert_eq!(out[0].marks, vec![Mark::Italic, Mark::Underline, Mark::Highlight]);
     }
 
+    /// Unmarked text between two marked stretches separates them.
     #[test]
-    fn a_mark_inside_a_sentence_marks_the_whole_sentence() {
-        // 第一段前半句普通，后半句加粗：整句仍算摘录。
-        let plain = RichText { text: "前半句，后半句。".into(), runs: vec![
-            Run { len: "前半句，".len(), marks: Marks::default() },
-            Run { len: "后半句。".len(), marks: bold() },
-        ] };
-        let mut doc = Document::default();
-        doc.blocks = vec![Block::new(BlockKind::Text, plain)];
-        let out = marked_sentences(&doc);
+    fn unmarked_text_splits_regions() {
+        let doc = block_of(&[
+            ("普通", Marks::default()), ("重点", bold()), ("普通", Marks::default()),
+        ]);
+        let out = marked_regions(&doc);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].text, "前半句，后半句。");
-        assert_eq!(out[0].marks, vec![Mark::Bold]);
+        assert_eq!(out[0].text, "重点");
+        assert_eq!(out[0].range, "普通".len().."普通重点".len());
     }
 
+    /// Punctuation and line breaks are ordinary characters inside a region.
     #[test]
-    fn decimals_and_dotted_words_stay_together() {
-        let out = marked_sentences(&doc_with(&[("size:1mb..10mb 表示区间。", bold())]));
+    fn punctuation_and_line_breaks_stay_inside() {
+        let out = marked_regions(&doc_with(&[("第一行\n第二行。结束。", bold())]));
+        assert_eq!(out.len(), 1, "one region, not three sentences");
+        assert_eq!(out[0].text, "第一行\n第二行。结束。");
+        // Dotted tokens do not split either.
+        let out = marked_regions(&doc_with(&[("size:1mb..10mb 表示区间。", bold())]));
         assert_eq!(out[0].text, "size:1mb..10mb 表示区间。");
     }
 
-    #[test]
-    fn a_line_break_ends_a_sentence() {
-        let out = marked_sentences(&doc_with(&[("第一行\n第二行", bold())]));
-        assert_eq!(out.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["第一行", "第二行"]);
-    }
-
-    /// Each excerpt carries the block and the byte range of its sentence, so the
+    /// Each excerpt carries the block and the byte range of its region, so the
     /// panel can select it again.
     #[test]
-    fn each_excerpt_points_at_its_sentence() {
-        let text = "前一句。加粗这一句！";
-        let rt = RichText { text: text.into(), runs: vec![
-            Run { len: "前一句。".len(), marks: Marks::default() },
-            Run { len: "加粗这一句！".len(), marks: bold() },
-        ] };
-        let mut doc = Document::default();
-        doc.blocks = vec![Block::new(BlockKind::Text, rt)];
-        let out = marked_sentences(&doc);
-        assert_eq!(out.len(), 1, "only the marked sentence is an excerpt");
+    fn each_region_points_at_its_text() {
+        let doc = block_of(&[
+            ("前一句。", Marks::default()), ("加粗这一句！", bold()), ("后面普通。", Marks::default()),
+        ]);
+        let out = marked_regions(&doc);
+        assert_eq!(out.len(), 1);
         assert_eq!(out[0].block, doc.blocks[0].id);
         assert_eq!(&doc.blocks[0].text.text[out[0].range.clone()], "加粗这一句！");
         assert_eq!(out[0].range.start, "前一句。".len());
+    }
+
+    /// The same words in two paragraphs are two excerpts: each points at its own
+    /// place in the note, so the panel must not merge them.
+    #[test]
+    fn identical_paragraphs_stay_separate() {
+        let doc = doc_with(&[("重复。", bold()), ("重复。", bold())]);
+        let out = marked_regions(&doc);
+        assert_eq!(out.len(), 2);
+        assert_ne!(out[0].block, out[1].block);
     }
 }

@@ -23,7 +23,7 @@ impl Workspace {
     pub fn open_excerpt(&mut self, cx: &mut Context<Self>) {
         self.close_doc_menu(cx);
         let doc = self.current.clone().and_then(|id| self.doc_of(&id, cx));
-        self.excerpts = doc.map(|d| fdl_core::excerpt::marked_sentences(&d)).unwrap_or_default();
+        self.excerpts = doc.map(|d| fdl_core::excerpt::marked_regions(&d)).unwrap_or_default();
         self.excerpt_doc = self.current.clone();
         self.excerpt_open = true;
         self.comments_open = false;
@@ -44,7 +44,7 @@ impl Workspace {
                 if !w.excerpt_open || owner.is_none() || w.current != owner { return }
                 w.with_pane(pane, |w| {
                     let Some(doc) = w.editor.as_ref().map(|ed| ed.read(cx).core.doc.clone()) else { return };
-                    w.excerpts = fdl_core::excerpt::marked_sentences(&doc);
+                    w.excerpts = fdl_core::excerpt::marked_regions(&doc);
                     cx.notify();
                 });
             });
@@ -79,8 +79,8 @@ impl Workspace {
                 .child(div().text_size(px(12.)).line_height(px(19.)).text_color(Theme::text_caption())
                     .child(tr("还没有摘录。", "No excerpts yet.")))
                 .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(Theme::text_placeholder())
-                    .child(tr("给句子加上加粗、斜体、下划线、删除线、高亮或文字颜色，就会汇总到这里。",
-                        "Mark a sentence bold, italic, underlined, struck through, highlighted or coloured and it gathers here.")))
+                    .child(tr("给一段文字加上加粗、斜体、下划线、删除线、高亮或文字颜色，整段就会汇总到这里。",
+                        "Mark a stretch of text bold, italic, underlined, struck through, highlighted or coloured and it gathers here as one excerpt.")))
                 .into_any_element()
         } else {
             let mut list = div().id("excerpt-list").flex_1().min_h_0().overflow_y_scroll().px(px(10.)).py(px(6.))
@@ -102,7 +102,7 @@ impl Workspace {
                             .text_size(px(11.)).text_color(Theme::text_placeholder()).child(format!("{}.", i + 1)))
                         .child(div().flex_1().min_w_0().line_height(px(if split { 21. } else { 19. }))
                             .text_size(px(if split { 13.5 } else { 12.5 })).child(e.text.clone()))
-                        .tip(tr("跳到正文中这句话", "Jump to this sentence"), None)
+                        .tip(tr("跳到正文中这一段", "Jump to this excerpt"), None)
                         .on_click(cx.listener(move |w, _, window, cx| {
                             if let Some(ed) = w.editor.clone() {
                                 ed.update(cx, |ed, cx| ed.jump_to_range(block, range.clone(), window, cx));
