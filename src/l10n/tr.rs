@@ -184,7 +184,6 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("文档名称", "Belge adı"),
     ("名称", "Ad"),
     ("回收站", "Çöp Kutusu"),
-    ("没有被任何文档引用的图片和文件（含版本历史与本机文件）。回收站里的文档不计入引用，恢复后可能缺少图片。确认后才会移出。", "Kaynak klasöründe hiçbir belgenin başvurmadığı görseller ve dosyalar (sürüm geçmişi ve yerel dosyalar dahil). Çöp kutusundaki belgeler bunları tutmaz, geri yüklerseniz görselleri eksik olabilir. Onaylamadan hiçbir şey taşınmaz."),
     ("存储管理", "Depolama"),
     ("返回", "Geri"),
     ("取消", "İptal"),

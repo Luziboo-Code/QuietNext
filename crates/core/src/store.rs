@@ -783,20 +783,18 @@ impl Store {
     }
 
     /// 设置 › 文档库 › 未使用资源 (#237): the files at the top of the asset
-    /// folder that nothing mentions. Everything that can still be read in the
-    /// library is read: the documents (either layout, 画板 included) and their
-    /// `.bak` copies; the version history — restoring an old version must not
-    /// bring back a missing picture; every 数据表 — a library file, one
-    /// embedded in a page (`.assets/<id>.sqlite`) or a version of one —
-    /// through SQLite, since its text may sit anywhere in the file; `outside`,
-    /// the 本机文件 and 本机文件夹, since a picture pasted into them is copied
-    /// here too; and `live`, the references open editors hold that the disk does
-    /// not: unsaved text, and the undo and redo snapshots.
-    /// The 回收站 is deliberately not read: a document the reader deleted must
-    /// not keep its pictures alive for the 30 days the Trash holds it, which is
-    /// why those pictures used to be reported as still in use forever. Moving
-    /// one out leaves a copy under `.quiet/removed-assets/`, so restoring the
-    /// document can still be repaired by hand.
+    /// folder that nothing mentions. Everything that can still be restored is
+    /// read: the documents (either layout, 画板 included) and their `.bak`
+    /// copies; the 回收站 and the version history — restoring a page or an old
+    /// version must not bring back a missing picture; every 数据表 — a library
+    /// file, one embedded in a page (`.assets/<id>.sqlite`) or a version of
+    /// one — through SQLite, since its text may sit anywhere in the file;
+    /// `outside`, the 本机文件 and 本机文件夹, since a picture pasted into them
+    /// is copied here too; and `live`, the references open editors hold that
+    /// the disk does not: unsaved text, and the undo and redo snapshots.
+    /// A history folder whose document is gone — not in the library nor in the
+    /// 回收站 — is skipped: nothing can restore it, so it must not keep its
+    /// pictures alive for ever, which is what left such pictures in `.assets`.
     /// A name is matched as a name, with the ways it is written down undone
     /// first (Markdown percent-encodes a space, DocxXML escapes `&`). Whatever
     /// cannot be read — a file, a folder, an iCloud placeholder not downloaded
@@ -839,8 +837,20 @@ impl Store {
         let mut pages: Vec<PathBuf> = vec![];
         scan(&docs, &mut pages)?;
         pages.extend(pages.clone().iter().map(|p| with_suffix(p, ".bak")));
-        // No 回收站 scan: a deleted document must not keep its pictures in use.
-        walk(&internal.join("history"), &mut pages)?;
+        walk(&if flat { root.join("trash") } else { internal.join("trash") }, &mut pages)?;
+        // The version history, but only for documents that still exist: a
+        // folder left behind by a deleted one can never be restored, so its
+        // old pictures are no longer in use (they would otherwise be kept for
+        // ever, which is how `.assets` filled up with pictures nothing shows).
+        let ids = Self::document_ids_in(&internal);
+        if let Ok(rd) = crate::vfs::read_dir(internal.join("history")) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if ids.as_ref().is_some_and(|set| !set.contains(&name)) { continue }
+                walk(&e.path(), &mut pages)?;
+            }
+        }
+        walk(&internal.join("history-trash"), &mut pages)?;
         for p in &outside {
             if p.fs_is_dir() { scan(p, &mut pages)? }
             else if p.fs_is_file() { pages.push(p.clone()) }
@@ -904,6 +914,21 @@ impl Store {
         sizes.retain(|(name, _)| !used.contains(name));
         sizes.sort();
         Ok(sizes)
+    }
+
+    /// The ids of every document that still exists — in the library or in the
+    /// 回收站. `None` when the index cannot be read, so the caller keeps the
+    /// permissive behaviour rather than offering files that are in use.
+    fn document_ids_in(internal: &Path) -> Option<std::collections::HashSet<String>> {
+        fn keys(path: &Path) -> Option<Vec<String>> {
+            let bytes = crate::vfs::read(path).ok()?;
+            let map = serde_json::from_slice::<std::collections::HashMap<String, serde_json::Value>>(&bytes).ok()?;
+            Some(map.into_keys().collect())
+        }
+        let live = keys(&internal.join("index.json"))?;
+        // A library that never emptied anything into the 回收站 has no index for it.
+        let trashed = keys(&internal.join("trash").join("index.json")).unwrap_or_default();
+        Some(live.into_iter().chain(trashed).collect())
     }
 
     /// Take the sweep's files out of the asset folder into
@@ -2848,14 +2873,11 @@ mod tests {
         std::fs::write(d.join("assets/lonely.png"), b"1234567").unwrap();
         std::fs::write(d.join("assets/.hidden.png"), b"1").unwrap();
         let unused = Store::unused_assets_at(d.clone(), vec![], vec![]).unwrap();
-        // A deleted document's picture counts as unused: the Trash does not keep
-        // it alive, so the reader can clear it while the deletion is fresh.
-        assert_eq!(unused, vec![("lonely.png".to_string(), 7), ("trash-only.png".to_string(), 3)]);
-        assert_eq!(Store::remove_unused_assets(&d, &unused.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()), 2);
-        assert!(!d.join("assets/lonely.png").exists() && !d.join("assets/trash-only.png").exists());
+        assert_eq!(unused, vec![("lonely.png".to_string(), 7)]);
+        assert_eq!(Store::remove_unused_assets(&d, &unused.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()), 1);
+        assert!(!d.join("assets/lonely.png").exists());
         assert!(removed(&d.join("removed-assets")).join("lonely.png").exists());
-        assert!(removed(&d.join("removed-assets")).join("trash-only.png").exists());
-        assert!(d.join("assets/used.png").exists() && d.join("assets/bak-only.png").exists());
+        assert!(d.join("assets/used.png").exists() && d.join("assets/trash-only.png").exists() && d.join("assets/bak-only.png").exists());
         // Path tricks and vanished files are skipped, not taken.
         assert_eq!(Store::remove_unused_assets(&d, &["../escape.png".into(), "no-such.png".into(), ".hidden.png".into()]), 0);
         let _ = std::fs::remove_dir_all(&d);
@@ -4418,20 +4440,26 @@ mod tests {
         assert_eq!(Store::unused_assets_at(lib.0.clone(), vec![], vec![]).unwrap(), vec![("spare.png".to_string(), 3)]);
     }
 
-    /// The 回收站 is not read — a deleted document must not keep its picture in
-    /// use — while the history and the `.bak` copies of pages that are still
-    /// here do: restoring a version must not bring back a missing picture.
+    /// A document that is here, or in the 回收站, keeps its versions' pictures:
+    /// restoring either must not bring back a missing one.
     #[test]
-    fn unused_assets_read_history_and_backups_but_not_the_trash() {
+    fn unused_assets_read_the_trash_the_history_and_the_backups() {
         let lib = Lib::new("sweep-keep");
-        for name in ["trashed.png", "old.png", "backup.png"] { asset(&lib, name); }
+        for name in ["trashed.png", "old.png", "backup.png", "orphan.png"] { asset(&lib, name); }
+        // The sweep reads the index to know which history is still reachable.
+        page_at(&lib, ".quiet/index.json", r#"{"kept":{}}"#);
+        page_at(&lib, ".quiet/trash/index.json", r#"{"gone-to-trash":{}}"#);
         page_at(&lib, ".quiet/trash/9f2.xml", "<image src=\"/x/.assets/trashed.png\"/>");
-        page_at(&lib, ".quiet/history/9f2/1.xml", "<image src=\"/x/.assets/old.png\"/>");
+        page_at(&lib, ".quiet/history/kept/1.xml", "<image src=\"/x/.assets/old.png\"/>");
+        page_at(&lib, ".quiet/history/gone-to-trash/1.xml", "<image src=\"/x/.assets/trashed.png\"/>");
+        // A history folder whose document is gone keeps nothing: nothing could
+        // ever be restored from it, so its picture is free.
+        page_at(&lib, ".quiet/history/forgotten/1.xml", "<image src=\"/x/.assets/orphan.png\"/>");
         // The `.bak` of a page that is still there, with the picture its
         // current text no longer has.
         page_at(&lib, "note.md", "no pictures now");
         page_at(&lib, "note.md.bak", "![](./.assets/backup.png)");
-        assert_eq!(spare_assets(&lib, vec![]), vec!["trashed.png".to_string()]);
+        assert_eq!(spare_assets(&lib, vec![]), vec!["orphan.png".to_string()]);
     }
 
     #[test]
