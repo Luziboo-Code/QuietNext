@@ -1,8 +1,7 @@
 //! 首次启动: the welcome pages sit on a plain white page from the first frame
 //! (a dark drifting gradient in dark mode): where the library lives and the
-//! quick-note shortcut, then notes to bring along. ⌘⌥⇧O and Settings › About
-//! replay it without touching the library. Nothing is written until 开始使用;
-//! closing the window before that quits without a library.
+//! quick-note shortcut, then notes to bring along. Nothing is written until
+//! 开始使用; closing the window before that quits without a library.
 
 use fdl_core::vfs::{PathExt as _, KindExt as _};
 use crate::settings::tr;
@@ -349,8 +348,6 @@ pub struct Onboarding {
     opened: Instant,
     /// When the film cuts to the pages (sooner on a key or click).
     cut_at: Instant,
-    /// Over a running app's window (⌘⌥⇧O, Settings): a look only, nothing is written.
-    replay: bool,
     page: Page,
     root: PathBuf,
     /// 界面语言: the system's at first, applied as it is picked.
@@ -380,20 +377,12 @@ pub fn open(scripted: bool, incoming: crate::local_files::Incoming, cx: &mut App
     let options = crate::main_window_options(scripted, None, cx);
     cx.open_window(options, |window, cx| {
         crate::devtools::start(window, cx);
-        cx.new(|cx| Onboarding::new(scripted, incoming, false, window, cx))
+        cx.new(|cx| Onboarding::new(scripted, incoming, window, cx))
     }).expect("open window");
 }
 
-/// A replay's last page is done; the window it covers takes over again.
-pub struct Done;
-impl EventEmitter<Done> for Onboarding {}
-
 impl Onboarding {
-    /// ⌘⌥⇧O and Settings › About › Onboarding: the pages again, laid over a
-    /// main window. Only the shortcut is applied; the library stays as it is.
-    pub(crate) fn replay(window: &mut Window, cx: &mut Context<Self>) -> Self { Self::new(false, Default::default(), true, window, cx) }
-
-    fn new(scripted: bool, incoming: crate::local_files::Incoming, replay: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(scripted: bool, incoming: crate::local_files::Incoming, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let fps = FLOW_FPS;
@@ -411,7 +400,7 @@ impl Onboarding {
         let cut_at = now + if INTRO_FILM { Duration::from_secs_f32(HOLD) } else { Duration::ZERO };
         Onboarding {
             focus,
-            film: INTRO_FILM.then(film::decode).flatten(), film_tex: None, opened: now, cut_at, replay, page: Page::Setup, root,
+            film: INTRO_FILM.then(film::decode).flatten(), film_tex: None, opened: now, cut_at, page: Page::Setup, root,
             lang: crate::settings::prefs().lang(), lang_menu: None, lang_anchor: Default::default(),
             hotkey: crate::shortcuts::global_key(), recording: false, hotkey_error: None,
             picked: vec![], found: None, show_all: false, chosen: vec![], error: None, scripted, incoming: Some(incoming), importing: None, _ticker: ticker,
@@ -508,12 +497,11 @@ impl Onboarding {
         cx.notify();
     }
 
-    /// Show the pages in `lang` now. Saved with the library at the end; a
-    /// replay saves it at once, since the library is already there.
+    /// Show the pages in `lang` now; the library saves it when 开始使用 settles it.
     fn set_lang(&mut self, lang: crate::settings::Lang, cx: &mut Context<Self>) {
         self.lang_menu = None;
         self.lang = lang;
-        if self.replay { save_lang(lang); } else { crate::settings::show_lang(lang); }
+        crate::settings::show_lang(lang);
         cx.notify();
     }
 
@@ -530,12 +518,6 @@ impl Onboarding {
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.importing.is_some() { return }
         self.stop_recording(cx);
-        if self.replay {
-            if cfg!(target_os = "macos") && self.hotkey != crate::shortcuts::global_key() { let _ = crate::shortcuts::set_global(&self.hotkey, cx); }
-            self._ticker = Task::ready(());
-            if let Some((_, t)) = self.film_tex.take() { let _ = window.drop_image(t); }
-            return cx.emit(Done);
-        }
         let root = self.root.clone();
         let existed = crate::guides::seeded(&root).unwrap_or(false);
         let set = crate::store::Store::set_root_dir(root.clone()).and_then(|_| if self.scripted { Ok(()) } else { crate::guides::initialize(&root) });
@@ -650,9 +632,7 @@ impl Onboarding {
             }))
             .child(div().w(px(160.)).py(px(ui::MENU_PAD_Y)).flex().flex_col().children(rows));
         let menu = anchored().anchor(Anchor::TopRight).position(point(b.right(), b.bottom() + px(4.))).snap_to_window_with_margin(px(8.)).child(menu);
-        // A replay is itself drawn deferred, over the notes, and deferred
-        // drawing cannot nest: there the menu is simply the page's last child.
-        Some(if self.replay { menu.into_any_element() } else { deferred(menu).with_priority(2).into_any_element() })
+        Some(deferred(menu).with_priority(2).into_any_element())
     }
 
     fn import_page(&self, cx: &mut Context<Self>) -> AnyElement {

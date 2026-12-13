@@ -2064,8 +2064,8 @@ impl Workspace {
                     .when(std::env::var_os("QUIETNEXT_HOME").is_none(), |d| d.child(button("change-library", tr("更改…", "Change…")).on_click(cx.listener(|w, _, _, cx| w.pick_library(cx)))))).into_any_element(),
                 row(tr("回收站", "Trash"), Some(crate::localized_format!("删除的文档保留 {} 天后自动清除。", "Deleted documents are kept for {} days.", crate::store::TRASH_DAYS).into()),
                     button("open-trash", tr("打开", "Open")).on_click(cx.listener(|w, _, _, cx| w.show_view(View::Trash, cx)))).into_any_element(),
-                // #237: files no document (the Trash included) mentions.
-                row(tr("未使用资源", "Unused assets"), Some(tr("没有被任何文档引用的图片和文件（含回收站、版本历史与本机文件）。确认后才会移出。", "Images and files no document references, including the Trash, history and local files. Nothing moves until you confirm.").into()),
+                // #237: files no document mentions; the Trash does not count.
+                row(tr("未使用资源", "Unused assets"), Some(tr("没有被任何文档引用的图片和文件（含版本历史与本机文件）。回收站里的文档不计入引用，恢复后可能缺少图片。确认后才会移出。", "Images and files no document references, version history and local files included. Documents in the Trash do not keep them, so restoring one may then miss its images. Nothing moves until you confirm.").into()),
                     button("sweep-assets", tr("检查", "Check")).on_click(cx.listener(|w, _, window, cx| {
                         let root = crate::store::Store::root_dir();
                         let (live, outside) = w.sweep_inputs(window, cx);
@@ -2118,8 +2118,6 @@ impl Workspace {
             .child(div().text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).text_color(Theme::text_caption()).child(if cfg!(target_os = "macos") { tr("本地优先的笔记应用：无需账号，文档就是你电脑上的文件。", "Local-first notes: no account, your documents are files on your Mac.") }
                 else { tr("本地优先的笔记应用：无需账号，文档就是你电脑上的文件。", "Local-first notes: no account, your documents are files on your computer.") })))
             .child(group(None, vec![update_row(cx).into_any_element()]))
-            .child(group(None, vec![row(tr("欢迎页", "Welcome tour"), Some(tr("在这个窗口重看首次启动的页面（⌘⌥⇧O），不会改动文档库。", "Replay the first-launch pages over this window (⌘⌥⇧O); the library stays as it is.").into()),
-                button("replay-onboarding", tr("打开", "Open")).on_click(cx.listener(|w, _, window, cx| w.replay_onboarding(window, cx)))).into_any_element()]))
             .into_any_element()
     }
 }
