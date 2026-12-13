@@ -8,6 +8,7 @@ use crate::theme::Theme;
 use crate::ui::{icon, TipExt};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use std::time::Duration;
 
 impl Workspace {
     /// The "…" menu's 评论 item: show the comments panel, or hide it.
@@ -23,10 +24,31 @@ impl Workspace {
         self.close_doc_menu(cx);
         let doc = self.current.clone().and_then(|id| self.doc_of(&id, cx));
         self.excerpts = doc.map(|d| fdl_core::excerpt::marked_sentences(&d)).unwrap_or_default();
+        self.excerpt_doc = self.current.clone();
         self.excerpt_open = true;
         self.comments_open = false;
         self.ai_open = false;
         cx.notify();
+    }
+
+    /// 摘录: the open list follows the document as it is edited. Recomputing on
+    /// every keystroke would walk the whole text each time, so each edit pushes
+    /// the refresh a moment out and replaces the pending one.
+    pub(crate) fn refresh_excerpt_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.excerpt_open || self.current != self.excerpt_doc { return }
+        let pane = self.active_second;
+        self.excerpt_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(280)).await;
+            let _ = this.update(cx, |w, cx| {
+                let owner = w.excerpt_doc.clone();
+                if !w.excerpt_open || owner.is_none() || w.current != owner { return }
+                w.with_pane(pane, |w| {
+                    let Some(doc) = w.editor.as_ref().map(|ed| ed.read(cx).core.doc.clone()) else { return };
+                    w.excerpts = fdl_core::excerpt::marked_sentences(&doc);
+                    cx.notify();
+                });
+            });
+        }));
     }
 
     fn copy_excerpt(&mut self, cx: &mut Context<Self>) {

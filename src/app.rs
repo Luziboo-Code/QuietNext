@@ -420,8 +420,12 @@ pub struct Workspace {
     pub comment_selected: HashSet<String>,
     pub comment_managing: bool,
     pub comment_field: Entity<TextField>,
-    /// 摘录: the marked sentences of the open document, gathered on opening.
+    /// 摘录: the panel follows one document, refreshed as it is edited.
     pub excerpt_open: bool,
+    /// The document the panel was opened for; its edits refresh the list.
+    pub excerpt_doc: Option<String>,
+    /// The pending refresh (each edit replaces it, which cancels the old one).
+    pub excerpt_task: Option<Task<()>>,
     /// 摘录 分屏: the panel takes half the pane instead of a 300pt sidebar.
     pub excerpt_split: bool,
     /// 摘录 分屏: the width the divider was dragged to (None is the default half).
@@ -1092,6 +1096,8 @@ impl Workspace {
             comments: Vec::new(),
             comments_open: false,
             excerpt_open: false,
+            excerpt_doc: None,
+            excerpt_task: None,
             excerpt_split: false,
             excerpt_w: None,
             excerpt_resize: None,
@@ -1406,6 +1412,7 @@ impl Workspace {
                 if !rejected {
                     self.sync_document(window, cx);
                     self.schedule_save(window, cx);
+                    self.refresh_excerpt_soon(window, cx);
                 }
             }
             EditorEvent::Mode(reading) => self.set_mode(*reading, window, cx),
