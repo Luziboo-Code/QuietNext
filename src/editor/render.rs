@@ -63,6 +63,8 @@ pub(super) enum Reveal {
     Caret,
     /// A find hit, centred when it isn't comfortably visible.
     Find(Pos),
+    /// A 摘录 sentence: brought to the middle of the page, whatever was showing.
+    Centre(Pos),
     /// A block, put 24px below the top.
     Block(BlockId),
 }
@@ -1317,6 +1319,7 @@ impl Editor {
                 }
             },
             Reveal::Find(p) => (p.block, caret_rect(p)),
+            Reveal::Centre(p) => (p.block, caret_rect(p)),
             Reveal::Block(id) => (id, self.block_bounds.borrow().get(&id).copied()),
         };
         let Some(t) = target else {
@@ -1340,6 +1343,9 @@ impl Editor {
             // The find box covers the top right of the page.
             Reveal::Find(_) if t.top() >= view.top() + px(250.) && t.bottom() <= view.bottom() - margin => px(0.),
             Reveal::Find(_) => t.top() - (view.top() + view.size.height / 2.),
+            // 摘录: the sentence's own line lands in the middle, so the eye finds
+            // it without hunting the top of the page.
+            Reveal::Centre(_) => t.top() + t.size.height / 2. - (view.top() + view.size.height / 2.),
             Reveal::Block(_) => t.top() - view.top() - px(24.),
         };
         if d != px(0.) {

@@ -2989,13 +2989,14 @@ impl Editor {
     }
 
     /// 摘录: reveal `id` and select `range` of it, so the sentence the panel
-    /// showed is the one the eye lands on.
+    /// showed is the one the eye lands on. The sentence is centred, not put at
+    /// the top, so the context above and below stays readable.
     pub fn jump_to_range(&mut self, id: BlockId, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.core.unfold_to(id);
         let len = self.core.len_of(id);
         let (start, end) = (range.start.min(len), range.end.min(len));
         self.core.sel = Selection { anchor: Pos::new(id, start), head: Pos::new(id, end) };
-        self.reveal = Some((super::render::Reveal::Block(id), 0));
+        self.reveal = Some((super::render::Reveal::Centre(Pos::new(id, start)), 0));
         window.focus(&self.focus, cx);
         if self.core.dirty { self.core.dirty = false; cx.emit(super::view::EditorEvent::Changed) }
         cx.notify();
