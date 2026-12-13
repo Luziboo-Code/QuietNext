@@ -465,8 +465,12 @@ pub struct Workspace {
     pub editor: Option<Entity<Editor>>,
     /// 分屏: the other pane when split view is on. The fields above always
     /// belong to the active pane (`active_second`), and `split` holds the
-    /// other one; [`Self::activate`] swaps them.
+    /// other one.
     pub split: Option<PaneState>,
+    /// 分屏: the first pane's width once the divider has been dragged (None is
+    /// the default half), and the drag in progress as (pointer x, width then).
+    pub split_w: Option<f32>,
+    pub split_resize: Option<(f32, f32)>,
     /// The second pane is the active one (see [`Self::activate`]).
     pub active_second: bool,
     pub search: Entity<TextField>,
@@ -726,6 +730,9 @@ impl Workspace {
         self.active_second = false;
         self.doc_menu = false;
         self.doc_sub = None;
+        // The next split starts from two equal halves again.
+        self.split_w = None;
+        self.split_resize = None;
         cx.notify();
     }
 
@@ -1117,6 +1124,8 @@ impl Workspace {
             current: None,
             editor: None,
             split: None,
+            split_w: None,
+            split_resize: None,
             active_second: false,
             search,
             search_sel: None,
@@ -2540,26 +2549,76 @@ impl Workspace {
     /// and 快捷键 drawer. Each pane is laid out from the window's own fields,
     /// so [`Self::with_pane`] swaps the other one in while it renders.
     fn render_panes(&mut self, pane_w: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // 拖动分屏条: each pane keeps a usable minimum; the divider sets the rest.
+        let min = 320_f32.min(pane_w / 2.);
+        let max = (pane_w - min).max(min);
+        let resizing = self.split_resize.is_some();
+        let left_w = self.split_w.unwrap_or(pane_w / 2.).clamp(min, max);
         let mut panes = vec![];
         for second in [false, true] {
             let drawer = second == self.active_second;
+            let head_w = if second { pane_w - left_w } else { left_w };
             let pane = if self.pane_doc(second).is_some() {
-                self.with_pane(second, |w| w.render_pane(pane_w / 2., second, drawer, window, cx))
+                self.with_pane(second, |w| w.render_pane(head_w, second, drawer, window, cx))
             } else {
                 self.render_empty_pane(second, cx)
             };
             panes.push(pane);
         }
-        div().flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .children(panes.into_iter().enumerate().map(|(i, pane)| {
-                div().relative().flex_1().min_w_0().h_full().flex().flex_col()
-                    .when(i == 0, |d| d.border_r_1().border_color(Theme::line_divider()))
-                    .child(pane)
-            }))
-            .into_any_element()
+        let mut row = div().relative().flex_1().min_w_0().h_full().flex();
+        for (i, pane) in panes.into_iter().enumerate() {
+            let mut cell = div().relative().min_w_0().h_full().flex().flex_col();
+            // The first pane is fixed only once the divider has been used (or is
+            // being dragged); until then both share the width equally.
+            cell = if i == 0 {
+                if self.split_w.is_some() || resizing { cell.w(px(left_w)).flex_none() } else { cell.flex_1() }
+            } else {
+                cell.flex_1()
+            };
+            cell = cell.when(i == 0, |d| d.border_r_1().border_color(Theme::line_divider()));
+            cell = cell.child(pane);
+            // 拖动分屏条: 10pt of grab area over the pane's edge, a line when
+            // hovered. Added last so it sits above the pane it overlaps.
+            if i == 0 {
+                cell = cell.child(
+                    div().id("split-resize").absolute().right(px(-5.)).top_0().bottom_0().w(px(10.))
+                        .cursor(CursorStyle::ResizeLeftRight).flex().justify_center()
+                        .group("split-resize")
+                        .child(div().w(px(3.)).h_full().rounded_full()
+                            .when(resizing, |d| d.bg(Theme::primary()))
+                            .when(!resizing, |d| d.group_hover("split-resize", |s| s.bg(Theme::primary()))))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                w.split_w = None;
+                                w.split_resize = None;
+                            } else {
+                                w.split_resize = Some((f32::from(ev.position.x), left_w));
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            row = row.child(cell);
+        }
+        // While dragging, the pointer is tracked anywhere in the window.
+        if resizing {
+            let (a, b) = (cx.weak_entity(), cx.weak_entity());
+            row = row.child(canvas(|_, _, _| {}, move |_, _, window, _| {
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| if phase == DispatchPhase::Capture {
+                    let _ = a.update(cx, |w, cx| {
+                        let Some((start_x, start_w)) = w.split_resize else { return };
+                        let next = (start_w + (f32::from(ev.position.x) - start_x)).clamp(min, max);
+                        w.split_w = Some(next);
+                        cx.notify();
+                    });
+                });
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| if phase == DispatchPhase::Capture {
+                    let _ = b.update(cx, |w, cx| { w.split_resize = None; cx.notify(); });
+                });
+            }).absolute().size_full());
+        }
+        row.into_any_element()
     }
 
     /// A pane of 分屏 with no document yet: pick one in the sidebar.

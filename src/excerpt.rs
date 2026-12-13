@@ -118,26 +118,28 @@ impl Workspace {
             .border_l_1().border_color(Theme::line_border()).bg(Theme::bg_body());
         root = if split { root.w(px(w)).min_w(px(240.)) } else { root.w(px(300.)) };
         // 分屏: the divider itself is the drag handle; double-click resets it.
-        if split {
-            root = root.child(
-                div().id("excerpt-resize").absolute().left(px(-5.)).top_0().bottom_0().w(px(10.))
-                    .cursor(CursorStyle::ResizeLeftRight).flex().justify_center()
-                    .group("excerpt-resize")
-                    .child(div().w(px(3.)).h_full().rounded_full()
-                        .when(resizing, |d| d.bg(Theme::primary()))
-                        .when(!resizing, |d| d.group_hover("excerpt-resize", |s| s.bg(Theme::primary()))))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        if ev.click_count >= 2 {
-                            ws.excerpt_w = None;
-                            ws.excerpt_resize = None;
-                        } else {
-                            ws.excerpt_resize = Some((f32::from(ev.position.x), w));
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
+        let handle = split.then(|| {
+            div().id("excerpt-resize").absolute().left(px(-5.)).top_0().bottom_0().w(px(10.))
+                .cursor(CursorStyle::ResizeLeftRight).flex().justify_center()
+                .group("excerpt-resize")
+                .child(div().w(px(3.)).h_full().rounded_full()
+                    .when(resizing, |d| d.bg(Theme::primary()))
+                    .when(!resizing, |d| d.group_hover("excerpt-resize", |s| s.bg(Theme::primary()))))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if ev.click_count >= 2 {
+                        ws.excerpt_w = None;
+                        ws.excerpt_resize = None;
+                    } else {
+                        ws.excerpt_resize = Some((f32::from(ev.position.x), w));
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
+        root = root.child(header).child(list);
+        // Added last so the handle sits above the header and the list it overlaps.
+        if let Some(handle) = handle { root = root.child(handle) }
         // While dragging, the pointer is tracked anywhere in the window.
         if resizing {
             let (a, b) = (cx.weak_entity(), cx.weak_entity());
@@ -157,6 +159,6 @@ impl Workspace {
                 });
             }).absolute().size_full());
         }
-        root.child(header).child(list).into_any_element()
+        root.into_any_element()
     }
 }
