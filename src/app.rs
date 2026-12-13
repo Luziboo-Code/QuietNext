@@ -424,6 +424,10 @@ pub struct Workspace {
     pub excerpt_open: bool,
     /// 摘录 分屏: the panel takes half the pane instead of a 300pt sidebar.
     pub excerpt_split: bool,
+    /// 摘录 分屏: the width the divider was dragged to (None is the default half).
+    pub excerpt_w: Option<f32>,
+    /// 摘录 分屏: the drag in progress, as (pointer x, width at press).
+    pub excerpt_resize: Option<(f32, f32)>,
     pub excerpts: Vec<fdl_core::excerpt::Excerpt>,
     /// AI 助手: whether the panel is open, the conversation, the composer, the
     /// open inline sheet, the skills found on disk and the ones in use, and
@@ -1082,6 +1086,8 @@ impl Workspace {
             comments_open: false,
             excerpt_open: false,
             excerpt_split: false,
+            excerpt_w: None,
+            excerpt_resize: None,
             excerpts: Vec::new(),
             comment_editing: None,
             comment_selected: HashSet::new(),

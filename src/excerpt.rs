@@ -39,8 +39,18 @@ impl Workspace {
         self.show_toast(&crate::localized_format!("已复制 {} 条摘录", "Copied {} excerpts", self.excerpts.len()), cx);
     }
 
-    pub(crate) fn render_excerpt(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_excerpt(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let split = self.excerpt_split;
+        let vw = f32::from(window.viewport_size().width);
+        let resizing = self.excerpt_resize.is_some();
+        // 分屏: half the window by default; the divider drags it from 240 to 70%.
+        // In a split window the pane is about half as wide, so the cap follows.
+        let pane_share = if self.split.is_some() { 0.45 } else { 0.7 };
+        let default_w = (vw * 0.5).clamp(280., 680.);
+        let max_w = (vw * pane_share).clamp(320., 900.);
+        let w = self.excerpt_w.unwrap_or(default_w).clamp(240., max_w);
+        // Split: keep the measure readable instead of running the full width.
+        let row_w = |d: Div| if split { d.w_full().max_w(px(560.)) } else { d };
         let list = if self.excerpts.is_empty() {
             div().flex_1().px(px(14.)).py(px(24.)).flex().flex_col().gap(px(6.))
                 .when(split, |d| d.max_w(px(560.)).self_center())
@@ -51,19 +61,25 @@ impl Workspace {
                         "Mark a sentence bold, italic, underlined, struck through, highlighted or coloured and it gathers here.")))
                 .into_any_element()
         } else {
-            let mut list = div().id("excerpt-list").flex_1().min_h_0().overflow_y_scroll().px(px(10.)).py(px(8.))
-                .flex().flex_col().gap(px(2.))
-                // Split: keep the measure readable instead of running the full width.
+            let mut list = div().id("excerpt-list").flex_1().min_h_0().overflow_y_scroll().px(px(10.)).py(px(6.))
+                .flex().flex_col()
                 .when(split, |d| d.items_center());
             for (i, e) in self.excerpts.iter().enumerate() {
                 let (block, range) = (e.block, e.range.clone());
+                // A hairline between entries, so a long list reads as items.
+                if i > 0 {
+                    list = list.child(row_w(div()).h(px(1.)).bg(Theme::line_divider()));
+                }
                 // The sentence itself only; clicking it jumps to that spot.
                 list = list.child(
-                    div().id(("excerpt", i)).px(px(9.)).py(px(8.)).rounded(px(7.)).cursor_pointer()
+                    row_w(div()).id(("excerpt", i)).px(px(9.)).py(px(9.))
+                        .flex().items_start().gap(px(9.)).rounded(px(7.)).cursor_pointer()
                         .hover(|s| s.bg(Theme::fill_hover()))
-                        .when(split, |d| d.w_full().max_w(px(560.)))
-                        .text_size(px(if split { 13.5 } else { 12.5 })).line_height(px(if split { 21. } else { 19. }))
-                        .child(e.text.clone())
+                        // 序号: a fixed gutter keeps wrapped lines aligned.
+                        .child(div().flex_none().w(px(22.)).line_height(px(if split { 21. } else { 19. }))
+                            .text_size(px(11.)).text_color(Theme::text_placeholder()).child(format!("{}.", i + 1)))
+                        .child(div().flex_1().min_w_0().line_height(px(if split { 21. } else { 19. }))
+                            .text_size(px(if split { 13.5 } else { 12.5 })).child(e.text.clone()))
                         .tip(tr("跳到正文中这句话", "Jump to this sentence"), None)
                         .on_click(cx.listener(move |w, _, window, cx| {
                             if let Some(ed) = w.editor.clone() {
@@ -74,7 +90,6 @@ impl Workspace {
             }
             list.into_any_element()
         };
-        let split = self.excerpt_split;
         let header = div().h(px(48.)).px(px(14.)).flex_none().flex().items_center().justify_between()
             .border_b_1().border_color(Theme::line_border())
             .child(div().flex().items_center().gap(px(6.))
@@ -99,9 +114,49 @@ impl Workspace {
                     .cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
                     .child(icon("x", 14., Theme::icon()))
                     .on_click(cx.listener(|w, _, _, cx| { w.excerpt_open = false; cx.notify(); }))));
-        let mut root = div().flex_none().h_full().flex().flex_col()
+        let mut root = div().relative().flex_none().h_full().flex().flex_col()
             .border_l_1().border_color(Theme::line_border()).bg(Theme::bg_body());
-        root = if split { root.flex_1().min_w(px(280.)).max_w(px(680.)) } else { root.w(px(300.)) };
+        root = if split { root.w(px(w)).min_w(px(240.)) } else { root.w(px(300.)) };
+        // 分屏: the divider itself is the drag handle; double-click resets it.
+        if split {
+            root = root.child(
+                div().id("excerpt-resize").absolute().left(px(-5.)).top_0().bottom_0().w(px(10.))
+                    .cursor(CursorStyle::ResizeLeftRight).flex().justify_center()
+                    .group("excerpt-resize")
+                    .child(div().w(px(3.)).h_full().rounded_full()
+                        .when(resizing, |d| d.bg(Theme::primary()))
+                        .when(!resizing, |d| d.group_hover("excerpt-resize", |s| s.bg(Theme::primary()))))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count >= 2 {
+                            ws.excerpt_w = None;
+                            ws.excerpt_resize = None;
+                        } else {
+                            ws.excerpt_resize = Some((f32::from(ev.position.x), w));
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        // While dragging, the pointer is tracked anywhere in the window.
+        if resizing {
+            let (a, b) = (cx.weak_entity(), cx.weak_entity());
+            let hi = max_w;
+            root = root.child(canvas(|_, _, _| {}, move |_, _, window, _| {
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| if phase == DispatchPhase::Capture {
+                    let _ = a.update(cx, |ws, cx| {
+                        let Some((start_x, start_w)) = ws.excerpt_resize else { return };
+                        // The panel sits on the right, so dragging left makes it wider.
+                        let next = (start_w - (f32::from(ev.position.x) - start_x)).clamp(240., hi);
+                        ws.excerpt_w = Some(next);
+                        cx.notify();
+                    });
+                });
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| if phase == DispatchPhase::Capture {
+                    let _ = b.update(cx, |ws, cx| { ws.excerpt_resize = None; cx.notify(); });
+                });
+            }).absolute().size_full());
+        }
         root.child(header).child(list).into_any_element()
     }
 }
