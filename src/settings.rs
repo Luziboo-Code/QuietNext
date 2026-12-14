@@ -1465,7 +1465,7 @@ impl Workspace {
                     }).into_any_element(),
                     // 图标色彩: coloured by what each icon does, or the plain ink.
                     row(tr("图标色彩", "Icon colours"),
-                        Some(tr("彩色按用途着色（导航、文档、内容、收藏），灰色与界面文字同色。", "Colour tints each icon by what it does — navigation, documents, content, saved items; grey follows the interface ink.").into()),
+                        Some(tr("彩色按用途着色（导航、文档、内容、数据、收藏），每个文件夹另有自己的颜色；灰色与界面文字同色。", "Colour tints each icon by what it does — navigation, documents, content, data, saved items — and gives every folder its own hue; grey follows the interface ink.").into()),
                         segmented("icon-colour", &[tr("彩色", "Colour"), tr("灰色", "Grey")], if prefs().icon_color { 0 } else { 1 },
                             |w, i, cx| w.set_pref(|p| p.icon_color = i == 0, cx), cx)).into_any_element(),
                     // 界面字体: the chrome — sidebar, menus, this page.

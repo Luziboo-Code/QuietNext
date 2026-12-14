@@ -367,7 +367,19 @@ impl HomeSort {
             Self::Created => "创建时间（最新优先）",
             Self::Title => "标题（升序）",
             Self::Starred => "收藏时间（最新优先）",
-            Self::Rating => crate::settings::tr("评分（最高优先）", "Rating (highest first)"),
+            Self::Rating => "评分（最高优先）",
+        }
+    }
+    /// A phone-sized name for the sort control.
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::Manual => crate::settings::tr("手动", "Manual"),
+            Self::Visited => crate::settings::tr("访问", "Visited"),
+            Self::Modified => crate::settings::tr("修改", "Modified"),
+            Self::Created => crate::settings::tr("创建", "Created"),
+            Self::Title => crate::settings::tr("标题", "Title"),
+            Self::Starred => crate::settings::tr("收藏", "Starred"),
+            Self::Rating => crate::settings::tr("评分", "Rating"),
         }
     }
 }
@@ -441,7 +453,10 @@ impl Home {
         .inset_0()
     }
 
-    fn cols(&self) -> Vec<Col> {
+    fn cols(&self, narrow: bool) -> Vec<Col> {
+        // A phone has no room for four date columns; keep the one people scan
+        // by. The others remain reachable through the sort menu.
+        if narrow { return vec![Col::Modified]; }
         match self.tab {
             HomeTab::Recent | HomeTab::RecentReads | HomeTab::Rated => RECENT_COLS.to_vec(),
             HomeTab::Starred => STARRED_COLS.to_vec(),
@@ -486,7 +501,7 @@ fn weight3(mut d: Div) -> Div {
 
 /// A document's icon: its emoji, or the monochrome page glyph.
 fn entry_icon(e: &Entry) -> AnyElement {
-    if e.meta.folder.is_some() { return icon("folder", 22., Theme::icon()).mr(px(13.)).into_any_element(); }
+    if e.meta.folder.is_some() { return crate::ui::folder_icon(false, 22., &e.id).mr(px(13.)).into_any_element(); }
     match &e.icon {
         _ if e.meta.named_by_file() => crate::search::doc_icon_named(crate::search::file_glyph(&e.meta)).mr(px(12.)).into_any_element(),
         Some(em) => div().size(px(24.)).mr(px(12.)).flex_none().flex().items_center().justify_center().text_size(px(18.)).child(em.clone()).into_any_element(),
@@ -723,10 +738,11 @@ impl Workspace {
         let id = e.id.clone();
         let (rec, k2) = (self.more_bounds.clone(), key.clone());
         let open = self.row_menu.as_ref().is_some_and(|m| m.id == e.id && m.pos.x > px(0.) && m.corner == Anchor::TopRight);
+        let narrow = self.narrow;
         div()
             .id(SharedString::from(key.clone()))
             .relative()
-            .size(px(24.))
+            .size(px(if narrow { 32. } else { 24. }))
             .flex_none()
             .flex()
             .items_center()
@@ -735,7 +751,7 @@ impl Workspace {
             .cursor_pointer()
             .hover(|s| s.bg(Theme::fill_hover_strong()))
             .when(open, |d| d.bg(Theme::fill_hover_strong()))
-            .child(icon("ellipsis", 16., Theme::icon()))
+            .child(icon("ellipsis", if narrow { 18. } else { 16. }, Theme::icon()))
             .child(canvas(move |b, _, _| {
                 rec.borrow_mut().insert(key.clone(), b);
             }, |_, _, _, _| {}).absolute().inset_0())
@@ -865,6 +881,7 @@ impl Workspace {
         };
         // 批量管理: the sidebar's 批量操作 selection, entered and shown here
         // too, with a toolbar of its own.
+        let narrow = self.narrow;
         let text_btn = |id: &'static str, ic: &'static str, label: &'static str, enabled: bool| {
             div().id(id).flex_none().h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(9.))
                 .text_size(px(13.)).line_height(px(20.))
@@ -874,11 +891,12 @@ impl Workspace {
                 .child(label)
         };
         let toolbar = div()
+            .id("home-toolbar")
             .mt(px(12.))
             .h(px(28.))
             .flex_none()
-            .pl(px(24.))
-            .pr(px(24.))
+            .pl(px(if narrow { 12. } else { 24. }))
+            .pr(px(if narrow { 12. } else { 24. }))
             .flex()
             .items_center();
         let toolbar = if let Some(sel) = &self.batch {
@@ -905,51 +923,58 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, _, cx| { w.batch = None; w.row_menu = None; cx.notify(); })))
         } else { // Menu state at render: the popover's outside-press handler clears it on mouse-down, before a click
             // would fire, so toggle on mouse-down from this snapshot.
-            let sort_open = self.home.sort_menu; let rating_open = self.home.rating_menu; toolbar
-            .child(tab("home-tab-recent", crate::settings::text("我的文档"), HomeTab::Recent))
-            .child(tab("home-tab-recentreads", crate::settings::text("最近阅读"), HomeTab::RecentReads))
-            .child(tab("home-tab-star", crate::settings::text("收藏"), HomeTab::Starred))
-            // 评分: the notes kept with a mark, best first.
-            .child(tab("home-tab-rated", crate::settings::text("评分"), HomeTab::Rated))
-            .child(div().flex_1())
-            // 筛选: only on 评分, a chip naming the lowest mark shown. A value
-            // in both states, so it reads the same whether or not it narrows.
-            .when(self.home.tab == HomeTab::Rated, |d| d.child(
-                div().id("home-rating-filter").relative().h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.))
-                    .rounded(px(9.)).text_size(px(13.)).cursor_pointer()
-                    .hover(|s| s.bg(Theme::fill_hover())).when(self.home.rating_menu, |d| d.bg(Theme::fill_hover_strong()))
-                    .tip(crate::settings::text("按评分筛选"), None)
-                    .child(icon("star", 14., if self.home.min_rating > 0 { Theme::rating() } else { Theme::text_placeholder() }))
-                    .child(div().text_size(px(13.)).when(self.home.min_rating == 0, |d| d.text_color(Theme::text_caption())).when(self.home.min_rating > 0, |d| d.text_color(Theme::text()))
-                        .child(if self.home.min_rating == 0 {
-                            crate::settings::label("全部评分").to_string()
-                        } else {
-                            crate::localized_format!("{} 星及以上", "{}★ and up", self.home.min_rating)
-                        }))
-                    .child(icon("chevron-down", 10., Theme::text_placeholder()))
-                    .child(self.home.track("home-rating-filter"))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |w, _, _, cx| {
-                        cx.stop_propagation();
-                        w.home.rating_menu = !rating_open;
-                        w.home.sort_menu = false;
-                        cx.notify();
-                    })),
-            ))
-            .child(text_btn("home-daily", "calendar", crate::settings::text("每日"), true).text_color(Theme::text_caption()).mr(px(8.))
-                .tip(crate::settings::text("每日一句 / 每日一篇"), None)
-                .on_click(cx.listener(|w, _, _, cx| { w.row_menu = None; w.home.sort_menu = false; w.open_daily(cx); })))
-            .child(text_btn("home-batch", "batch", crate::settings::text("批量管理"), true).text_color(Theme::text_caption()).mr(px(8.))
-                .on_click(cx.listener(|w, _, _, cx| { w.batch = Some(vec![]); w.row_menu = None; w.home.sort_menu = false; cx.notify(); })))
-            .child(
-                div().id("home-sort").relative().h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.))
-                    .rounded(px(9.)).text_size(px(13.)).text_color(Theme::text_caption()).cursor_pointer()
-                    .hover(|s| s.bg(Theme::fill_hover())).when(self.home.sort_menu, |d| d.bg(Theme::fill_hover_strong()))
-                    .child(icon("sort-down", 14., Theme::icon())).child(crate::settings::label(self.home.sort.label()))
-                    .child(self.home.track("home-sort"))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.home.sort_menu = !sort_open; w.home.rating_menu = false; cx.notify(); })),
-            )
-            .child(self.view_switch(cx).ml(px(16.))
-            ) };
+            let sort_open = self.home.sort_menu; let rating_open = self.home.rating_menu;
+            let tabs = div().flex().items_center()
+                .child(tab("home-tab-recent", crate::settings::text("我的文档"), HomeTab::Recent))
+                .child(tab("home-tab-recentreads", crate::settings::text("最近阅读"), HomeTab::RecentReads))
+                .child(tab("home-tab-star", crate::settings::text("收藏"), HomeTab::Starred))
+                // 评分: the notes kept with a mark, best first.
+                .child(tab("home-tab-rated", crate::settings::text("评分"), HomeTab::Rated));
+            // 筛选: only on 评分, a chip naming the lowest mark shown.
+            let rating = div().id("home-rating-filter").relative().h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.))
+                .rounded(px(9.)).text_size(px(13.)).cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover())).when(self.home.rating_menu, |d| d.bg(Theme::fill_hover_strong()))
+                .tip(crate::settings::text("按评分筛选"), None)
+                .child(icon("star", 14., if self.home.min_rating > 0 { Theme::rating() } else { Theme::text_placeholder() }))
+                .child(div().text_size(px(13.)).when(self.home.min_rating == 0, |d| d.text_color(Theme::text_caption())).when(self.home.min_rating > 0, |d| d.text_color(Theme::text()))
+                    .child(if self.home.min_rating == 0 {
+                        crate::settings::label("全部评分").to_string()
+                    } else {
+                        crate::localized_format!("{} 星及以上", "{}★ and up", self.home.min_rating)
+                    }))
+                .child(icon("chevron-down", 10., Theme::text_placeholder()))
+                .child(self.home.track("home-rating-filter"))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |w, _, _, cx| {
+                    cx.stop_propagation();
+                    w.home.rating_menu = !rating_open;
+                    w.home.sort_menu = false;
+                    cx.notify();
+                }));
+            let sort_chip = div().id("home-sort").relative().h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.))
+                .rounded(px(9.)).text_size(px(13.)).text_color(Theme::text_caption()).cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover())).when(self.home.sort_menu, |d| d.bg(Theme::fill_hover_strong()))
+                .child(icon(if self.home.sort == HomeSort::Manual || !self.home.sort_desc { "sort-down" } else { "sort-up" }, 14., Theme::icon()))
+                .child(crate::settings::label(if narrow { self.home.sort.short_label() } else { self.home.sort.label() }))
+                .child(self.home.track("home-sort"))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.home.sort_menu = !sort_open; w.home.rating_menu = false; cx.notify(); }));
+            let actions = div().flex().items_center()
+                .when(self.home.tab == HomeTab::Rated, |d| d.child(rating).mr(px(8.)))
+                .child(text_btn("home-daily", "calendar", crate::settings::text("每日"), true).text_color(Theme::text_caption()).mr(px(8.))
+                    .tip(crate::settings::text("每日一句 / 每日一篇"), None)
+                    .on_click(cx.listener(|w, _, _, cx| { w.row_menu = None; w.home.sort_menu = false; w.open_daily(cx); })))
+                .child(text_btn("home-batch", "batch", crate::settings::text("批量管理"), true).text_color(Theme::text_caption()).mr(px(8.))
+                    .on_click(cx.listener(|w, _, _, cx| { w.batch = Some(vec![]); w.row_menu = None; w.home.sort_menu = false; cx.notify(); })))
+                .child(sort_chip);
+            if narrow {
+                // Two rows on a phone: tabs above, actions below, all reachable.
+                toolbar.flex_col().gap(px(6.)).h(px(62.)).justify_center()
+                    .child(tabs)
+                    .child(actions)
+            } else {
+                toolbar.child(tabs).child(div().flex_1()).child(actions)
+                    .child(self.view_switch(cx).ml(px(16.)))
+            }
+        };
 
         let entries = self.home_entries();
         // 评分 with a 筛选 that hides everything: say so, rather than the
@@ -959,7 +984,7 @@ impl Workspace {
             empty_state("illus/empty-list.svg", crate::settings::text("没有符合当前筛选的评分文档")).into_any_element()
         } else if entries.is_empty() && (self.home.grid || self.home.tab == HomeTab::Recent) {
             empty_state("illus/empty-list.svg", crate::settings::text("当前列表暂无内容")).into_any_element()
-        } else if self.home.grid {
+        } else if self.home.grid && !self.narrow {
             self.render_home_grid(&entries, false, window, cx)
         } else {
             self.render_home_list(&entries, false, cx)
@@ -978,11 +1003,16 @@ impl Workspace {
 
     pub(crate) fn render_home_list(&self, entries: &[Entry], in_folder: bool, cx: &mut Context<Self>) -> AnyElement {
         let list_scroll = if in_folder { &self.home.folder_list_scroll } else { &self.home.list_scroll };
-        let cols = self.home.cols();
+        let narrow = self.narrow;
+        let cols = self.home.cols(narrow);
         let sort = self.home.sort_col();
-        // The title is sized at about three times a column.
-        let title_cell = || div().flex_grow_1().flex_shrink_1().flex_basis(relative(0.)).min_w(px(200.));
-        let col_cell = || div().flex_grow_1().flex_shrink_1().flex_basis(relative(0.)).max_w(px(240.)).min_w(px(120.));
+        // The title is sized at about three times a column (less on a phone,
+        // where the single date column and the menu still need room).
+        let title_cell = || div().flex_grow_1().flex_shrink_1().flex_basis(relative(0.)).min_w(px(if narrow { 140. } else { 200. }));
+        let col_cell = || div().flex_grow_1().flex_shrink_1().flex_basis(relative(0.)).max_w(px(if narrow { 140. } else { 240. })).min_w(px(if narrow { 88. } else { 120. }));
+        let edge = if narrow { 12. } else { 24. };
+        let lead = if narrow { 10. } else { 20. };
+        let tail = if narrow { 44. } else { 60. };
         // The list: 13pt tertiary headers over a hairline. Every column sorts
         // when clicked; the active one is in the text colour with an arrow,
         // and clicking it again flips the direction.
@@ -997,7 +1027,7 @@ impl Workspace {
             .border_b_1()
             .border_color(list_line())
             .child(
-                weight3(title_cell()).pl(px(20.)).child(
+                weight3(title_cell()).pl(px(lead)).child(
                     div()
                         .id("home-col-title")
                         .flex_1()
@@ -1026,7 +1056,7 @@ impl Workspace {
                 Col::Starred => HomeSort::Starred,
             };
             header = header.child(
-                col_cell().pl(px(20.)).child(
+                col_cell().pl(px(lead)).child(
                     div()
                         .id(SharedString::from(format!("home-col-{}", c.label())))
                         .relative()
@@ -1048,8 +1078,8 @@ impl Workspace {
                 ),
             );
         }
-        header = header.child(div().w(px(60.)).flex_none());
-        let mut rows = div().id("home-rows").flex_1().min_h_0().overflow_y_scroll().track_scroll(list_scroll).px(px(24.)).pb(px(24.));
+        header = header.child(div().w(px(tail)).flex_none());
+        let mut rows = div().id("home-rows").flex_1().min_h_0().overflow_y_scroll().track_scroll(list_scroll).px(px(edge)).pb(px(edge));
         if entries.is_empty() {
             rows = rows.child(div().pt(px(72.)).child(empty_state("illus/empty-list.svg", crate::settings::text("当前列表暂无内容"))));
         }
@@ -1059,7 +1089,7 @@ impl Workspace {
             let check = self.home_check(e);
             let mut row = div()
                 .id(SharedString::from(format!("home-row-{}", e.id)))
-                .h(px(56.))
+                .h(px(if narrow { 60. } else { 56. }))
                 .flex()
                 .items_center()
                 .when(i > 0, |d| d.border_t_1().border_color(list_line()))
@@ -1076,8 +1106,8 @@ impl Workspace {
                 ))
                 .child(
                     weight3(title_cell())
-                        .pl(px(24.))
-                        .pr(px(16.))
+                        .pl(px(if narrow { 12. } else { 24. }))
+                        .pr(px(if narrow { 6. } else { 16. }))
                         .flex()
                         .items_center()
                         .when_some(check, |d, c| d.child(c.mr(px(12.))))
@@ -1089,12 +1119,12 @@ impl Workspace {
                         .when(e.meta.pinned, |d| d.child(icon("pin-filled", 14., Theme::pinned()).ml(px(6.)))),
                 );
             for c in &cols {
-                row = row.child(col_cell().pl(px(24.)).text_size(px(13.)).text_color(Theme::text_caption()).whitespace_nowrap().overflow_hidden().child(cell_text(e, *c)));
+                row = row.child(col_cell().pl(px(if narrow { 8. } else { 24. })).text_size(px(13.)).text_color(Theme::text_caption()).whitespace_nowrap().overflow_hidden().child(cell_text(e, *c)));
             }
-            row = row.child(div().w(px(60.)).flex_none().flex().justify_end().pr(px(12.)).when(self.batch.is_none(), |d| d.child(self.home_more(e, format!("home-more-{}", e.id), cx))));
+            row = row.child(div().w(px(tail)).flex_none().flex().justify_end().pr(px(if narrow { 2. } else { 12. })).when(self.batch.is_none(), |d| d.child(self.home_more(e, format!("home-more-{}", e.id), cx))));
             rows = rows.child(row);
         }
-        div().flex_1().min_h_0().flex().flex_col().child(header.mx(px(24.)))
+        div().flex_1().min_h_0().flex().flex_col().child(header.mx(px(edge)))
             .child(div().relative().flex_1().min_h_0().flex().flex_col().child(rows).child(self.home.list_scrollbar.render(list_scroll))).into_any_element()
     }
 

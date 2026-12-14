@@ -18,6 +18,20 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
     svg().path(SharedString::from(format!("icons/{name}.svg"))).size(px(size)).flex_none().text_color(color)
 }
 
+/// 图标色彩 › 文件夹: a folder row's icon keeps its own hue in 彩色 mode, so a
+/// long tree reads at a glance; 灰色 leaves every folder the interface ink.
+pub fn folder_icon(open: bool, size: f32, seed: &str) -> Svg {
+    let name = if open { "folder-open" } else { "folder" };
+    let color = if theme::icons_in_colour() { theme::folder_tint(seed) } else { Theme::icon() };
+    icon(name, size, color)
+}
+
+/// A folder's icon with the 拖入 state drawn instead.
+pub fn folder_input_icon(size: f32, seed: &str) -> Svg {
+    let color = if theme::icons_in_colour() { theme::folder_tint(seed) } else { Theme::icon() };
+    icon("folder-input", size, color)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ToastKind {
     Success,

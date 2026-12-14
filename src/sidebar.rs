@@ -764,14 +764,18 @@ impl Workspace {
                     .map(|d| match &e.icon {
                     _ if local_toggle => d
                         .child(div().absolute().inset_0().flex().items_center().justify_center().group_hover("doc-row", |s| s.opacity(0.))
-                            .child(icon(if open { "folder-open" } else { "folder" }, ROW_ICON, Theme::icon())))
+                            .child(crate::ui::folder_icon(open, ROW_ICON, &e.id)))
                         .child(div().absolute().inset_0().flex().items_center().justify_center().opacity(0.).group_hover("doc-row", |s| s.opacity(1.))
                             .child(icon("disclosure", ROW_ICON, Theme::icon()).with_transformation(Transformation::rotate(radians(if open { std::f32::consts::FRAC_PI_2 } else { 0. }))))),
                     _ if folder => {
                         let s = if key == "doc" { self.folder_drag.pop(&e.id) } else { 1. };
+                        let face = if drop_target {
+                            crate::ui::folder_input_icon(ROW_ICON, &e.id)
+                        } else {
+                            crate::ui::folder_icon(open, ROW_ICON, &e.id)
+                        };
                         d.child(div().absolute().inset_0().flex().items_center().justify_center().opacity(1. - chevron)
-                            .child(icon(if drop_target { "folder-input" } else if open { "folder-open" } else { "folder" }, ROW_ICON, Theme::icon())
-                                .with_transformation(Transformation::scale(size(s, s)))))
+                            .child(face.with_transformation(Transformation::scale(size(s, s)))))
                         .when(chevron > 0.005, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().opacity(chevron)
                             .child(icon("disclosure", ROW_ICON, Theme::icon())
                                 .with_transformation(Transformation::rotate(radians(if open { std::f32::consts::FRAC_PI_2 } else { 0. }))))))

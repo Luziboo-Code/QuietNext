@@ -55,26 +55,34 @@ pub fn icons_in_colour() -> bool { ICON_COLOUR.load(Ordering::Relaxed) }
 pub fn set_icons_in_colour(on: bool) { ICON_COLOUR.store(on, Ordering::Relaxed) }
 
 /// The hue an interface icon takes in 彩色 mode. One hue per family, taken from
-/// the block palette so an icon means the same colour wherever it appears.
+/// the block palette the slash menu uses, so an icon means the same colour
+/// wherever it appears: navigation blue, documents gold, content green, data
+/// teal, saved items indigo, destructive red.
 pub fn icon_tint(name: &str) -> Option<Hsla> {
     use crate::feishu_theme::c;
     const BLUE: u32 = 0x336df4;
-    const ORANGE: u32 = 0xff811a;
-    const GREEN: u32 = 0x35bd4b;
     const INDIGO: u32 = 0x5b65f5;
+    const GREEN: u32 = 0x35bd4b;
+    const YELLOW: u32 = 0xffc60a;
+    const ORANGE: u32 = 0xff811a;
+    const TEAL: u32 = 0x2dbeab;
     const RED: u32 = 0xd14345;
     let hex = match name {
         // 导航与系统.
         "home" | "calendar" | "review" | "settings-gear" | "view-settings" | "panel-left-open" | "panel-left-close"
         | "search" | "search-clear" | "keyboard" | "globe" | "palette" | "ai" | "shuffle" | "send" => BLUE,
-        // 文档与文件.
-        "doc" | "doc-md" | "file-text" | "folder" | "folder-open" | "folder-plus" | "folder-input"
-        | "library" | "library-stack" | "storage" | "printer" | "page-width" | "note-replace"
-        | "import" | "export" | "copy" | "square-pen" | "pen-line" | "text-search" | "image-broken" => ORANGE,
+        // 文档与文件: gold, the way 图片 is in the block menu.
+        "doc" | "doc-md" | "file-text" | "import" | "export" | "storage"
+        | "printer" | "page-width" | "copy" | "square-pen" | "pen-line" | "text-search" | "image-broken" => YELLOW,
+        // 文件夹 fall back to orange; each one takes its own hue from `folder_tint`.
+        "folder" | "folder-open" | "folder-plus" | "folder-input" | "library" | "library-stack" | "note-replace" => ORANGE,
         // 内容与完成.
         "check" | "todo-check" | "list" | "list-ordered" | "list-todo" | "heading-1" | "heading-2" | "heading-3"
-        | "quote" | "comment" | "excerpt" | "braces" | "code" | "sigma" | "bold" | "italic" | "underline"
+        | "quote" | "comment" | "excerpt" | "braces" | "code" | "bold" | "italic" | "underline"
         | "strikethrough" => GREEN,
+        // 表格、数据与画板.
+        "table" | "table-2" | "grid" | "columns-2" | "board" | "data-table" | "sigma" | "formula" | "template"
+        | "callout" | "divider" => TEAL,
         // 收藏、状态与视图.
         "star" | "star-off" | "pin" | "pin-filled" | "pin-off" | "restore" | "sort-up" | "sort-down"
         | "view-grid" | "view-list" | "tree-triangle" | "disclosure" | "batch" | "locate" | "expand" => INDIGO,
@@ -83,6 +91,15 @@ pub fn icon_tint(name: &str) -> Option<Hsla> {
         _ => return None,
     };
     Some(c(hex))
+}
+
+/// 图标色彩 › 文件夹: each folder takes one hue from the same palette, picked by
+/// its id so it holds as folders are added, renamed or reordered around it.
+pub fn folder_tint(seed: &str) -> Hsla {
+    const HUES: [u32; 8] = [0x336df4, 0x2dbeab, 0x35bd4b, 0xffc60a, 0xff811a, 0xd14345, 0x5b65f5, 0xe255a0];
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in seed.as_bytes() { h ^= u64::from(*b); h = h.wrapping_mul(0x0000_0100_0000_01b3); }
+    crate::feishu_theme::c(HUES[(h % HUES.len() as u64) as usize])
 }
 
 /// Full screen: no desktop behind the window, so the sidebar is a solid colour, not glass.
