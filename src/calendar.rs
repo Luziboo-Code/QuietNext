@@ -249,18 +249,35 @@ fn leading_time(s: &str) -> Option<(u32, u32, usize)> {
     None
 }
 
-/// The CSV a user fills in for 导入. Header names are what the column reader
-/// looks for, so keeping them intact matters more than the sample rows.
-pub(crate) fn import_template() -> &'static str {
-    "日期,标题,开始,结束,全天,备注\n\
-     2026-03-08,陈美蓉生日,,,是,\n\
-     2026-03-09,项目周会,09:30,11:00,否,三楼会议室"
+/// 导出: the CSV that 导入 reads back. One row per event, id first, so a file
+/// edited and imported again updates those events instead of duplicating them.
+/// Commas, pipes and line breaks inside a title are flattened: the reader
+/// splits on those, so a quoted field would only confuse it.
+pub(crate) fn export_csv(events: &[Event]) -> String {
+    fn flat(s: &str) -> String { s.replace([',', '|', '\t', '\n', '\r'], " ").trim().to_string() }
+    let mut out = String::from("id,日期,标题,开始,结束,全天,备注\n");
+    for e in events {
+        let (y, m, d) = crate::time::civil_from_days(day_of(e.start));
+        let (start, end) = if e.all_day {
+            (String::new(), String::new())
+        } else {
+            (hm(minute_of_day(e.start)), hm(minute_of_day(e.end)))
+        };
+        out.push_str(&format!(
+            "{},{y:04}-{m:02}-{d:02},{},{start},{end},{},{}\n",
+            e.id,
+            flat(&e.title),
+            if e.all_day { "是" } else { "否" },
+            flat(&e.notes),
+        ));
+    }
+    out
 }
 
 /// One column of a filled-in template. `Other` is a column the reader ignores
 /// (a department, a note to self) — it must not stand in for 标题.
 #[derive(Clone, Copy, PartialEq)]
-enum Col { Date, Title, Start, End, AllDay, Notes, Other }
+enum Col { Id, Date, Title, Start, End, AllDay, Notes, Other }
 
 fn split_cells(line: &str) -> Vec<&str> {
     line.trim().trim_matches('|').split([',', '\t', '|', ';']).map(str::trim).collect()
@@ -274,7 +291,9 @@ fn header_columns(line: &str) -> Option<Vec<Col>> {
     let mut has_title = false;
     for c in &cells {
         let lower = c.to_lowercase();
-        let col = if c.contains("日期") || lower == "date" {
+        let col = if c.to_lowercase() == "id" {
+            Some(Col::Id)
+        } else if c.contains("日期") || lower == "date" {
             has_date = true;
             Some(Col::Date)
         } else if c.contains("标题") || c.contains("事件") || lower == "title" || lower == "event" {
@@ -310,6 +329,12 @@ fn event_from_columns(cells: &[&str], cols: &[Col], year: i64) -> Option<Event> 
     let (day, _) = leading_date(get(Col::Date).trim(), year)?;
     let title = get(Col::Title).trim();
     if title.is_empty() { return None }
+    // 导出 writes ids; an id that is still here after editing updates that
+    // event, an empty or unknown one adds a new event.
+    let id = match get(Col::Id).trim() {
+        "" => uuid::Uuid::new_v4().to_string(),
+        id => id.to_string(),
+    };
     let notes = get(Col::Notes).trim().to_string();
     let (y, m, d) = crate::time::civil_from_days(day);
     let all_day = truthy(get(Col::AllDay)) || clock(get(Col::Start)).is_none();
@@ -323,7 +348,7 @@ fn event_from_columns(cells: &[&str], cols: &[Col], year: i64) -> Option<Event> 
         (s, e.unwrap_or(s + 3600))
     };
     Some(Event {
-        id: uuid::Uuid::new_v4().to_string(),
+        id,
         title: title.to_string(),
         start,
         end,
@@ -641,6 +666,28 @@ impl Calendar {
     pub fn close_batch(&mut self) { self.batch = None; }
     /// Previews and screenshots: show this day's month.
     pub fn show_day(&mut self, day: i64) { self.selected = day; self.cursor = month_of(day); }
+
+    /// 导入: a row whose id is already on the calendar replaces it; the rest are
+    /// added. Returns (added, updated).
+    pub(crate) fn upsert_events(&mut self, events: Vec<Event>) -> anyhow::Result<(usize, usize)> {
+        let (mut added, mut updated) = (0, 0);
+        let mut first: Option<i64> = None;
+        for e in events {
+            let day = day_of(e.start);
+            first = Some(first.map_or(day, |d| d.min(day)));
+            match self.events.iter_mut().find(|x| x.id == e.id) {
+                Some(old) => { *old = e; updated += 1 }
+                None => { self.events.push(e); added += 1 }
+            }
+        }
+        if let Some(day) = first {
+            self.selected = day;
+            self.cursor = month_of(day);
+        }
+        self.events.sort_by_key(|e| e.start);
+        save_events(&self.events)?;
+        Ok((added, updated))
+    }
 
     /// 批量删除: remove the ticked events in one write.
     pub(crate) fn remove_events(&mut self, ids: &std::collections::HashSet<String>) -> anyhow::Result<usize> {
@@ -1296,14 +1343,14 @@ impl Workspace {
             }
             return cx.notify();
         }
-        let n = events.len();
-        match self.calendar.add_events(events) {
-            Ok(_) => {
+        match self.calendar.upsert_events(events) {
+            Ok((added, updated)) => {
                 self.calendar.import = None;
-                let msg = if skipped > 0 {
-                    crate::localized_format!("已导入 {} 条，跳过 {} 条", "Imported {}; skipped {}", n, skipped)
-                } else {
-                    crate::localized_format!("已导入 {} 条", "Imported {}", n)
+                let msg = match (added, updated, skipped) {
+                    (a, 0, 0) => crate::localized_format!("已导入 {} 条", "Imported {}", a),
+                    (a, 0, s) => crate::localized_format!("已导入 {} 条，跳过 {} 条", "Imported {}; skipped {}", a, s),
+                    (a, u, 0) => crate::localized_format!("已导入 {} 条，更新 {} 条", "Imported {}; updated {}", a, u),
+                    (a, u, s) => crate::localized_format!("已导入 {} 条，更新 {} 条，跳过 {} 条", "Imported {}; updated {}; skipped {}", a, u, s),
                 };
                 self.show_toast(&msg, cx);
             }
@@ -1313,6 +1360,24 @@ impl Workspace {
                 }
                 cx.notify();
             }
+        }
+    }
+
+    /// 导出: write the CSV the import panel reads back. It carries the events
+    /// currently in the filter, so the file doubles as a batch editor.
+    fn export_calendar_csv(&mut self, cx: &mut Context<Self>) {
+        let events = self.calendar.filtered_events();
+        let csv = export_csv(&events);
+        let dir = dirs::download_dir().or_else(dirs::desktop_dir).unwrap_or_else(crate::store::Store::root_dir);
+        let stem = tr("QuietNext-日历", "QuietNext-calendar");
+        let mut path = dir.join(format!("{stem}.csv"));
+        for i in 1..100 {
+            if !path.exists() { break }
+            path = dir.join(format!("{stem} ({i}).csv"));
+        }
+        match fdl_core::vfs::write(&path, csv) {
+            Ok(()) => self.show_toast(&crate::localized_format!("已导出 {} 条到 {}", "Exported {} events to {}", events.len(), path.display()), cx),
+            Err(e) => self.show_toast_kind(ui::ToastKind::Error, &format!("{}{e}", tr("导出失败：", "Could not export: ")), cx),
         }
     }
 
@@ -1332,14 +1397,11 @@ impl Workspace {
             preview = preview.child(div().text_size(px(11.)).text_color(Theme::text_placeholder())
                 .child(crate::localized_format!("跳过 {} 行（找不到日期或标题）", "Skipped {} lines with no date or title", skipped)));
         }
-        let template = div().id("cal-import-template").h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.))
+        let template = div().id("cal-import-export").h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.))
             .text_size(px(12.)).text_color(Theme::text_caption()).cursor_pointer()
             .hover(|s| s.bg(Theme::fill_hover()))
-            .child(tr("复制模板", "Copy template"))
-            .on_click(cx.listener(|w, _, _, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(import_template().to_string()));
-                w.show_toast(tr("模板已复制，填好后粘贴回来", "Template copied; paste it back when filled in"), cx);
-            }));
+            .child(tr("导出", "Export"))
+            .on_click(cx.listener(|w, _, _, cx| w.export_calendar_csv(cx)));
         let run = div().id("cal-import-run").flex_1().h(px(28.)).flex().items_center().justify_center().rounded(px(7.))
             .text_size(px(12.))
             .when(n > 0, |d| d.cursor_pointer().bg(Theme::primary()).text_color(gpui::white())
@@ -1353,15 +1415,13 @@ impl Workspace {
             });
         div().px(px(14.)).py(px(12.)).flex().flex_col().gap(px(10.))
             .when(self.narrow, |d| d.child(self.calendar_detail_controls(cx)))
-            .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(Theme::text_caption())
-                .child(tr("每行一条：2026-03-08 生日。也接受 3月8日、03-08、表格行（| 1/2 | 姓名 |），或 AI 回复里的 JSON。",
-                    "One per line: 2026-03-08 Birthday. 3月8日, 03-08, table rows (| 1/2 | Name |) and the assistant's JSON also work.")))
             .child(div().h(px(150.)).p(px(8.)).rounded(px(8.)).border_1().border_color(Theme::line_border())
                 .bg(Theme::fill_hover()).overflow_hidden().child(i.text.clone()))
             .when_some(i.error.clone(), |d, e| d.child(div().text_size(px(11.)).text_color(Theme::danger()).child(e)))
             .child(preview)
             .child(div().flex().items_center().gap(px(8.))
                 .child(template)
+                .child(div().flex_1())
                 .child(div().id("cal-import-cancel").h(px(28.)).px(px(12.)).flex().items_center().rounded(px(7.))
                     .text_size(px(12.)).text_color(Theme::text_caption()).cursor_pointer()
                     .hover(|s| s.bg(Theme::fill_hover()))
@@ -1663,13 +1723,17 @@ mod import_tests {
         assert_eq!(year_of(crate::time::days_from_civil(2026, 3, 8)), 2026);
     }
 
-    /// 复制模板 hands over a CSV that 导入 reads back: the header names the
-    /// columns, so 开始 / 结束 / 全天 / 备注 survive the round trip.
+    /// 导出 writes a CSV that 导入 reads back: the header names the columns, the
+    /// id lets a re-import update, and 开始 / 结束 / 全天 / 备注 survive.
     #[test]
-    fn template_round_trips() {
-        let (e, skipped) = parse_import(super::import_template(), 2026);
+    fn export_round_trips() {
+        // A filled-in CSV the way a spreadsheet would save it.
+        let text = "id,日期,标题,开始,结束,全天,备注\n\
+                    ,2026-03-08,陈美蓉生日,,,是,\n\
+                    ,2026-03-09,项目周会,09:30,11:00,否,三楼会议室\n";
+        let (e, skipped) = parse_import(text, 2026);
         assert_eq!(skipped, 0);
-        assert_eq!(e.len(), 2, "the template's two samples");
+        assert_eq!(e.len(), 2);
         assert_eq!(e[0].title, "陈美蓉生日");
         assert_eq!(civil(&e[0]), (2026, 3, 8));
         assert!(e[0].all_day);
@@ -1677,6 +1741,19 @@ mod import_tests {
         assert!(!e[1].all_day);
         assert_eq!(e[1].end - e[1].start, 90 * 60, "09:30–11:00");
         assert_eq!(e[1].notes, "三楼会议室");
+
+        // 导出 → 导入 keeps every field, id and time.
+        let mut a = e[1].clone();
+        a.id = "fixed-id".into();
+        let csv = super::export_csv(std::slice::from_ref(&a));
+        let (back, skipped) = parse_import(&csv, 2026);
+        assert_eq!(skipped, 0);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].id, "fixed-id", "the id survives, so a re-import updates");
+        assert_eq!(back[0].title, "项目周会");
+        assert_eq!(back[0].start, a.start);
+        assert_eq!(back[0].end, a.end);
+        assert_eq!(back[0].notes, "三楼会议室");
 
         // An extra column between the known ones must not stand in for 标题.
         let text = "日期,标题,营业部,开始,结束,全天,备注\n2026-01-02,生日,钦州,,,是,\n";
