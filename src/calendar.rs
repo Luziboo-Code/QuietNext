@@ -407,7 +407,6 @@ impl Workspace {
             .hover(|s| s.bg(Theme::fill_hover()))
             .child(tr("今天", "Today"))
             .on_click(cx.listener(|w, _, _, cx| { let d = today_day(); w.calendar.selected = d; w.calendar.cursor = month_of(d); w.calendar.draft = None; cx.notify(); }));
-        let modes = self.calendar_mode_switch(cx);
         // 日历 AI: the assistant plans days, so it lives beside 今天 rather than
         // in the note's header.
         let ai = div().id("cal-ai").no_drag().h(px(28.)).px(px(9.)).flex().items_center().gap(px(5.)).rounded(px(8.)).cursor_pointer()
@@ -426,10 +425,10 @@ impl Workspace {
             .child(div().ml(px(2.)).child(next))
             .child(div().ml(px(6.)).child(today))
             .child(div().flex_1())
-            .child(div().mr(px(8.)).child(ai))
-            // A phone's header has no room for 月 / 周 / 日: the switch moves
-            // into the bottom panel's header (see `calendar_detail`).
-            .when(!self.narrow, |d| d.child(modes));
+            .child(div().mr(px(8.)).child(ai));
+        // 月 / 周 / 日 lives in the panel's header (`calendar_mode_switch` in
+        // `calendar_detail`), beside the day it switches; the page header only
+        // carries the month, 今天 and AI.
         let header = crate::trash::page_header_with(self, header_inner, 26., cx);
 
         let main = self.calendar_main(cx);
