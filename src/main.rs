@@ -45,6 +45,7 @@ mod input;
 mod logging;
 mod modes;
 mod onboarding;
+mod providers;
 #[cfg(target_os = "macos")]
 mod native_header;
 #[cfg(not(target_os = "macos"))]

@@ -308,15 +308,46 @@ fn ai_key_path() -> PathBuf {
         .join("quietnext").join("libraries").join(format!("{:016x}-ai-key.json", h.finish()))
 }
 
-fn load_ai_key() -> String {
+/// An endpoint as a key: no whitespace, no trailing slash, so the same provider
+/// reached through a pasted URL and a preset lands on one entry.
+fn key_base(base: &str) -> String { base.trim().trim_end_matches('/').to_string() }
+
+fn ai_key_doc() -> serde_json::Value {
     fdl_core::vfs::read(ai_key_path()).ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("api_key").and_then(|k| k.as_str()).map(str::to_string))
-        .unwrap_or_default()
+        .unwrap_or_else(|| serde_json::json!({}))
 }
 
-fn save_ai_key(key: &str) -> std::io::Result<()> {
+/// The key for `base`: its own entry, or — for a file written before providers
+/// existed — the single `api_key`, but only for the endpoint it belonged to.
+fn load_ai_key_for(base: &str) -> String {
+    let doc = ai_key_doc();
+    let base = key_base(base);
+    if let Some(k) = doc.get("keys").and_then(|k| k.get(&base)).and_then(|k| k.as_str()) {
+        return k.to_string();
+    }
+    let stored = doc.get("api_key").and_then(|k| k.as_str()).unwrap_or_default();
+    if !stored.is_empty() && key_base(&crate::settings::prefs().ai_base_url) == base {
+        return stored.to_string();
+    }
+    String::new()
+}
+
+/// Write one provider's key, leaving the others alone.
+fn save_ai_key_for(base: &str, key: &str) -> std::io::Result<()> {
     use std::io::Write as _;
+    let mut doc = ai_key_doc();
+    let map = doc.get_mut("keys").and_then(|k| k.as_object_mut());
+    match map {
+        Some(map) => {
+            map.insert(key_base(base), serde_json::json!(key));
+        }
+        None => {
+            let mut map = serde_json::Map::new();
+            map.insert(key_base(base), serde_json::json!(key));
+            doc["keys"] = serde_json::Value::Object(map);
+        }
+    }
     let p = ai_key_path();
     if let Some(dir) = p.parent() { fdl_core::vfs::create_dir_all(dir)?; }
     let tmp = p.with_extension("json.tmp");
@@ -327,13 +358,16 @@ fn save_ai_key(key: &str) -> std::io::Result<()> {
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp)?;
-    f.write_all(serde_json::json!({ "api_key": key }).to_string().as_bytes())?;
+    f.write_all(doc.to_string().as_bytes())?;
     f.sync_all()?;
     fdl_core::vfs::rename(tmp, p)
 }
 
-pub(crate) fn ai_key() -> String { load_ai_key() }
-pub(crate) fn set_ai_key(key: &str) -> std::io::Result<()> { save_ai_key(key) }
+/// The key for the endpoint configured now.
+pub(crate) fn ai_key() -> String { load_ai_key_for(&crate::settings::prefs().ai_base_url) }
+/// The key stored for any endpoint, for the provider picker.
+pub(crate) fn ai_key_for(base: &str) -> String { load_ai_key_for(base) }
+pub(crate) fn set_ai_key_for(base: &str, key: &str) -> std::io::Result<()> { save_ai_key_for(base, key) }
 
 fn load() -> ReviewStore {
     fdl_core::vfs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
@@ -1250,7 +1284,7 @@ impl Workspace {
         let p = settings::prefs();
         let base = p.ai_base_url.trim().to_string();
         let model = p.ai_model.trim().to_string();
-        let key = load_ai_key().trim().to_string();
+        let key = load_ai_key_for(&base).trim().to_string();
         let error = if ids.is_empty() {
             Some(tr("请先选择至少一篇文档", "Choose at least one document").to_string())
         } else if base.is_empty() || model.is_empty() || key.is_empty() {
@@ -1975,6 +2009,17 @@ fn generate_ai(_base: &str, _key: &str, _model: &str, _source: &str, _count: u32
 #[cfg(test)]
 mod tests {
     use super::{ai_parse_cards, Card, Kind, Rng, State};
+
+    /// One endpoint, one key entry: a pasted URL with a trailing slash or spaces
+    /// must not become a second provider with an empty key.
+    #[test]
+    fn one_endpoint_is_one_key_entry() {
+        let k = super::key_base;
+        assert_eq!(k(" https://api.openai.com/v1/ "), "https://api.openai.com/v1");
+        assert_eq!(k("https://api.openai.com/v1"), "https://api.openai.com/v1");
+        assert_eq!(k("http://127.0.0.1:11434/v1/"), "http://127.0.0.1:11434/v1");
+        assert_eq!(k(""), "");
+    }
 
     fn fronts(drafts: &[super::AiDraft]) -> Vec<&str> { drafts.iter().map(|d| d.front.as_str()).collect() }
 

@@ -759,7 +759,8 @@ impl Workspace {
 
     pub(crate) fn render_pref_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let m = self.pref_menu.as_ref()?;
-        if self.view != View::Settings || self.settings_page != Page::General { return None }
+        // 通用's pickers, and AI 配置's 服务商 / 模型 menus.
+        if self.view != View::Settings || !matches!(self.settings_page, Page::General | Page::Ai) { return None }
         let b = *self.pref_anchors.borrow().get(m.id)?;
         let rows = m.labels.iter().enumerate().map(|(i, label)| {
             let g = SharedString::from(format!("{}-opt-{i}", m.id));
@@ -1546,12 +1547,30 @@ impl Workspace {
     /// 复习's card generation and the AI assistant.
     fn ai_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let field = |e: Entity<TextField>| div().w(px(260.)).h(px(30.)).px(px(8.)).flex().items_center().rounded(px(8.)).bg(Theme::fill_hover()).child(e);
+        let current = prefs().ai_base_url;
+        let list = crate::providers::all();
+        let (picked, known) = crate::providers::index_of(&current);
+        let names: Vec<&'static str> = list.iter().map(|p| p.name).collect();
+        // 服务商: filling the endpoint and model is what picking one does; both
+        // stay editable, and 自定义 leaves them as they are.
+        let provider = self.select("ai-provider", names.clone(), picked,
+            |w, i, cx| w.pick_ai_provider(i, cx), cx);
+        // 模型: when the chosen provider lists a few, a menu beside the field
+        // saves typing the exact id. Free text is still the field's.
+        let models: Vec<&'static str> = if known { list[picked].models.to_vec() } else { vec![] };
+        let model_pick = (models.len() > 1).then(|| {
+            let sel = models.iter().position(|m| *m == prefs().ai_model).unwrap_or(0);
+            self.select("ai-model-pick", models, sel, |w, i, cx| w.pick_ai_model(i, cx), cx)
+        });
         div().w_full().flex().flex_col().gap(px(28.))
             .child(group(None, vec![
+                row(tr("服务商", "Provider"), desc(tr("选一个预设即可填入接口与模型，仍可手动修改；选「自定义」保留当前内容。", "Picking a preset fills in the endpoint and model; both stay editable, and 自定义 keeps what is there.")),
+                    provider).into_any_element(),
                 row(tr("接口地址", "Endpoint"), desc(tr("OpenAI 兼容接口，例如 https://api.openai.com/v1。", "An OpenAI-compatible endpoint, such as https://api.openai.com/v1.")),
                     field(self.ai_base_field.clone())).into_any_element(),
                 row(tr("模型", "Model"), desc(tr("例如 gpt-4o-mini 或 deepseek-chat。", "For example gpt-4o-mini or deepseek-chat.")),
-                    field(self.ai_model_field.clone())).into_any_element(),
+                    div().flex().items_center().gap(px(8.)).child(field(self.ai_model_field.clone()))
+                        .children(model_pick)).into_any_element(),
                 row(tr("API 密钥", "API key"), desc(tr("仅保存在本机，只发送给上面的接口。", "Stored on this computer; sent only to the endpoint above.")),
                     field(self.ai_key_field.clone())).into_any_element(),
                 row(tr("保存 AI 设置", "Save AI settings"), None,
@@ -1849,6 +1868,33 @@ impl Workspace {
         self.show_toast(tr("Unsplash 密钥已保存", "Unsplash key saved"), cx);
     }
 
+    /// 设置 › AI 配置 › 服务商: fill the endpoint and its first model. 自定义
+    /// (`base` empty) leaves both as the user typed them.
+    pub(crate) fn pick_ai_provider(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(p) = crate::providers::all().into_iter().nth(i) else { return };
+        if p.base.is_empty() { return }
+        let model = p.models.first().copied().unwrap_or_default();
+        self.ai_base_field.update(cx, |f, cx| f.set_text(p.base, cx));
+        self.ai_model_field.update(cx, |f, cx| f.set_text(model, cx));
+        // Each provider keeps its own key; show the one this endpoint has.
+        let key = crate::review::ai_key_for(p.base);
+        self.ai_key_field.update(cx, |f, cx| f.set_text(&key, cx));
+        self.ai_test_result = None;
+        self.set_pref(|pref| {
+            pref.ai_base_url = p.base.into();
+            if !model.is_empty() { pref.ai_model = model.into(); }
+        }, cx);
+    }
+
+    /// 设置 › AI 配置 › 模型: one of the chosen provider's model ids.
+    pub(crate) fn pick_ai_model(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(p) = crate::providers::by_base(&prefs().ai_base_url) else { return };
+        let Some(model) = p.models.get(i).copied() else { return };
+        self.ai_model_field.update(cx, |f, cx| f.set_text(model, cx));
+        self.ai_test_result = None;
+        self.set_pref(|pref| pref.ai_model = model.into(), cx);
+    }
+
     pub(crate) fn save_ai_settings(&mut self, cx: &mut Context<Self>) {
         let base = self.ai_base_field.read(cx).text.trim().to_string();
         let model = self.ai_model_field.read(cx).text.trim().to_string();
@@ -1865,7 +1911,7 @@ impl Workspace {
             self.show_toast_kind(ui::ToastKind::Error, &format!("{}{e}", tr("设置保存失败：", "Could not save settings: ")), cx);
             return;
         }
-        if let Err(e) = crate::review::set_ai_key(&key) {
+        if let Err(e) = crate::review::set_ai_key_for(&p.ai_base_url, &key) {
             self.show_toast_kind(ui::ToastKind::Error, &format!("{}{e}", tr("密钥保存失败：", "Could not save the key: ")), cx);
             return;
         }
