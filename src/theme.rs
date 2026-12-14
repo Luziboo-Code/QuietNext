@@ -47,6 +47,44 @@ thread_local! {
 
 pub fn dark() -> bool { DARK.load(Ordering::Relaxed) && !FORCE_LIGHT.with(|f| f.get()) }
 
+/// 外观 › 图标色彩: colour tints every interface icon by what it does; grey
+/// leaves them in the interface ink. Read while painting, so flipping it in
+/// Settings redraws the whole window at once.
+static ICON_COLOUR: AtomicBool = AtomicBool::new(true);
+pub fn icons_in_colour() -> bool { ICON_COLOUR.load(Ordering::Relaxed) }
+pub fn set_icons_in_colour(on: bool) { ICON_COLOUR.store(on, Ordering::Relaxed) }
+
+/// The hue an interface icon takes in 彩色 mode. One hue per family, taken from
+/// the block palette so an icon means the same colour wherever it appears.
+pub fn icon_tint(name: &str) -> Option<Hsla> {
+    use crate::feishu_theme::c;
+    const BLUE: u32 = 0x336df4;
+    const ORANGE: u32 = 0xff811a;
+    const GREEN: u32 = 0x35bd4b;
+    const INDIGO: u32 = 0x5b65f5;
+    const RED: u32 = 0xd14345;
+    let hex = match name {
+        // 导航与系统.
+        "home" | "calendar" | "review" | "settings-gear" | "view-settings" | "panel-left-open" | "panel-left-close"
+        | "search" | "search-clear" | "keyboard" | "globe" | "palette" | "ai" | "shuffle" | "send" => BLUE,
+        // 文档与文件.
+        "doc" | "doc-md" | "file-text" | "folder" | "folder-open" | "folder-plus" | "folder-input"
+        | "library" | "library-stack" | "storage" | "printer" | "page-width" | "note-replace"
+        | "import" | "export" | "copy" | "square-pen" | "pen-line" | "text-search" | "image-broken" => ORANGE,
+        // 内容与完成.
+        "check" | "todo-check" | "list" | "list-ordered" | "list-todo" | "heading-1" | "heading-2" | "heading-3"
+        | "quote" | "comment" | "excerpt" | "braces" | "code" | "sigma" | "bold" | "italic" | "underline"
+        | "strikethrough" => GREEN,
+        // 收藏、状态与视图.
+        "star" | "star-off" | "pin" | "pin-filled" | "pin-off" | "restore" | "sort-up" | "sort-down"
+        | "view-grid" | "view-list" | "tree-triangle" | "disclosure" | "batch" | "locate" | "expand" => INDIGO,
+        // 删除 and the like.
+        "bin" | "x" => RED,
+        _ => return None,
+    };
+    Some(c(hex))
+}
+
 /// Full screen: no desktop behind the window, so the sidebar is a solid colour, not glass.
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 pub fn fullscreen() -> bool { FULLSCREEN.load(Ordering::Relaxed) }

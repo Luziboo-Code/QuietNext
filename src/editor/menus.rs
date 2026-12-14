@@ -120,7 +120,10 @@ pub const SLASH_ITEMS: &[SlashItem] = &[
         keywords: &["wuxuliebiao", "wxlb", "bullet", "unordered", "list"],
     },
     SlashItem { kind: SlashKind::Todo, label: "任务", icon: "todo", color: INDIGO, group: 0, keywords: &["todo", "renwu", "rw"] },
-    SlashItem { kind: SlashKind::Code, label: "代码块", icon: "braces", color: GREEN, group: 0, keywords: &["code", "daimakuai", "dmk"] },
+    // 代码块: `</>` rather than `{}`, so the tile reads as code and not as a
+    // placeholder, and the Notion-style fences are in the tooltip.
+    SlashItem { kind: SlashKind::Code, label: "代码块", icon: "code", color: GREEN, group: 0,
+        keywords: &["code", "daimakuai", "dmk", "codeblock", "fence", "```"] },
     SlashItem {
         kind: SlashKind::Quote,
         label: "引用",

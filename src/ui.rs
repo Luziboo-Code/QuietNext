@@ -6,7 +6,15 @@ use gpui::{prelude::FluentBuilder, *};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// An interface icon. In 彩色 mode a tinted icon would take its family's hue, so
+/// only the calls that ask for the plain interface ink are recoloured: selection
+/// states, danger rows and the like keep the colour they were given.
 pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
+    let color = if theme::icons_in_colour() && color == Theme::icon() {
+        theme::icon_tint(name).unwrap_or(color)
+    } else {
+        color
+    };
     svg().path(SharedString::from(format!("icons/{name}.svg"))).size(px(size)).flex_none().text_color(color)
 }
 

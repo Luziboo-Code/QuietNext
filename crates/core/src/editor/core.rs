@@ -3504,6 +3504,34 @@ mod tests {
         Core::new(crate::docxml::parse(xml).unwrap())
     }
 
+    /// 代码块: "```" + Enter and "```lang" + Space both make one, and the block
+    /// the slash menu turns a paragraph into survives the normalise pass.
+    #[test]
+    fn a_code_block_can_be_typed_or_turned_in() {
+        let mut c = doc("<title>x</title><p></p>");
+        let id = c.units()[1].id;
+        c.sel = Selection::caret(Pos::new(id, 0));
+        c.insert_text("```");
+        assert!(c.markdown_enter_shortcut(), "``` + Enter is a code block");
+        assert!(matches!(c.kind_of(id), Some(BlockKind::Code { .. })));
+
+        let mut c = doc("<title>x</title><p></p>");
+        let id = c.units()[1].id;
+        c.sel = Selection::caret(Pos::new(id, 0));
+        // The trigger is the space after the language: "```rust " is the prefix.
+        c.insert_text("```rust ");
+        assert!(c.markdown_block_shortcut(), "```rust + Space is a Rust code block");
+        let rust = crate::lang::resolve("rust");
+        assert!(matches!(c.kind_of(id), Some(BlockKind::Code { lang, .. }) if lang == rust));
+
+        // The slash menu turns the paragraph in place; normalise must keep it.
+        let mut c = doc("<title>x</title><p>text</p>");
+        let id = c.units()[1].id;
+        c.turn_into(&[id], BlockKind::Code { lang: "plain".into(), caption: None, wrap: false });
+        c.normalize();
+        assert!(matches!(c.kind_of(id), Some(BlockKind::Code { .. })), "the slash path keeps its block");
+    }
+
     fn xml(c: &Core) -> String {
         crate::docxml::serialize(&c.doc)
     }

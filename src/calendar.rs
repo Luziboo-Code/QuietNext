@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 const PANEL_W: f32 = 224.;
-const DETAIL_W: f32 = 288.;
+pub(crate) const DETAIL_W: f32 = 288.;
 const HOUR_H: f32 = 44.;
 const MINI_CELL: f32 = 26.;
 const CHIP_H: f32 = 18.;
@@ -127,15 +127,37 @@ impl Default for Calendar {
     }
 }
 
-fn today_day() -> i64 {
+pub(crate) fn today_day() -> i64 {
     let (y, m, d, _, _) = crate::time::civil(crate::time::now());
     crate::time::days_from_civil(y, m, d)
+}
+
+/// The coming `days` of events as JSON for the calendar assistant: one object
+/// per event with its local date and times, capped so the prompt stays small.
+pub(crate) fn upcoming_for_ai(days: i64, cap: usize) -> String {
+    let now = crate::time::now() as i64;
+    let mut out: Vec<serde_json::Value> = vec![];
+    for e in load_events().iter().filter(|e| !e.done && e.start >= now - 86_400 && e.start <= now + days * 86_400) {
+        let (y, m, d) = crate::time::civil_from_days(day_of(e.start));
+        let mut item = serde_json::json!({
+            "title": e.title,
+            "date": format!("{y:04}-{m:02}-{d:02}"),
+            "all_day": e.all_day,
+        });
+        if !e.all_day {
+            item["start"] = serde_json::Value::String(hm(minute_of_day(e.start)));
+            item["end"] = serde_json::Value::String(hm(minute_of_day(e.end)));
+        }
+        out.push(item);
+        if out.len() >= cap { break }
+    }
+    serde_json::to_string(&out).unwrap_or_else(|_| "[]".into())
 }
 
 /// Sunday = 0 … Saturday = 6.
 fn weekday_sun(day: i64) -> i64 { (day + 4).rem_euclid(7) }
 
-fn day_of(secs: i64) -> i64 {
+pub(crate) fn day_of(secs: i64) -> i64 {
     let (y, m, d, _, _) = crate::time::civil(secs.max(0) as u64);
     crate::time::days_from_civil(y, m, d)
 }
@@ -150,7 +172,7 @@ fn month_of(day: i64) -> (i64, u32) {
     (y, m)
 }
 
-fn date_label(day: i64) -> String {
+pub(crate) fn date_label(day: i64) -> String {
     let (y, m, d) = crate::time::civil_from_days(day);
     crate::localized_format!("{y}年 {m}月 {d}日", "{y}-{m:02}-{d:02}")
 }
@@ -161,10 +183,10 @@ fn parse_hm(text: &str) -> Option<u32> {
     (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
-fn hm(min: u32) -> String { format!("{:02}:{:02}", min / 60, min % 60) }
+pub(crate) fn hm(min: u32) -> String { format!("{:02}:{:02}", min / 60, min % 60) }
 
 /// Minutes after local midnight of a unix timestamp.
-fn minute_of_day(secs: i64) -> u32 { ((secs + crate::time::local_offset()).rem_euclid(86_400) / 60) as u32 }
+pub(crate) fn minute_of_day(secs: i64) -> u32 { ((secs + crate::time::local_offset()).rem_euclid(86_400) / 60) as u32 }
 
 fn event_color(index: u8) -> Hsla { theme::c(EVENT_COLORS[index as usize % EVENT_COLORS.len()]) }
 fn event_tint(index: u8) -> Hsla { theme::ca(EVENT_COLORS[index as usize % EVENT_COLORS.len()], 0.16) }
@@ -308,6 +330,20 @@ impl Calendar {
     /// Previews and screenshots: show this day's month.
     pub fn show_day(&mut self, day: i64) { self.selected = day; self.cursor = month_of(day); }
 
+    /// 日历 AI: add the events the assistant proposed, in one write. The month
+    /// jumps to the first of them so they are visible straight away.
+    pub(crate) fn add_events(&mut self, events: Vec<Event>) -> anyhow::Result<usize> {
+        let n = events.len();
+        if let Some(day) = events.iter().map(|e| day_of(e.start)).min() {
+            self.selected = day;
+            self.cursor = month_of(day);
+        }
+        self.events.extend(events);
+        self.events.sort_by_key(|e| e.start);
+        save_events(&self.events)?;
+        Ok(n)
+    }
+
     fn events_for(&self, day: i64) -> Vec<Event> {
         let mut out: Vec<Event> = self.events.iter()
             .filter(|e| day_of(e.start) <= day && day <= day_of(e.end) && self.matches(e.done))
@@ -372,19 +408,38 @@ impl Workspace {
             .child(tr("今天", "Today"))
             .on_click(cx.listener(|w, _, _, cx| { let d = today_day(); w.calendar.selected = d; w.calendar.cursor = month_of(d); w.calendar.draft = None; cx.notify(); }));
         let modes = self.calendar_mode_switch(cx);
+        // 日历 AI: the assistant plans days, so it lives beside 今天 rather than
+        // in the note's header.
+        let ai = div().id("cal-ai").no_drag().h(px(28.)).px(px(9.)).flex().items_center().gap(px(5.)).rounded(px(8.)).cursor_pointer()
+            .when(self.ai_open, |d| d.bg(Theme::fill_hover()))
+            .hover(|s| s.bg(Theme::fill_hover()))
+            .child(icon("ai", 15., if self.ai_open { Theme::primary() } else { Theme::icon() }))
+            .child(div().text_size(px(theme::ui_font())).line_height(px(20.))
+                .text_color(if self.ai_open { Theme::text() } else { Theme::text_caption() }).child(tr("AI", "AI")))
+            .on_click(cx.listener(|w, _, window, cx| {
+                w.ai_menu = None;
+                w.toggle_ai(window, cx);
+            }));
         let header_inner = div().w_full().flex().items_center()
             .child(title)
             .child(div().ml(px(16.)).child(prev))
             .child(div().ml(px(2.)).child(next))
             .child(div().ml(px(6.)).child(today))
             .child(div().flex_1())
+            .child(div().mr(px(8.)).child(ai))
             // A phone's header has no room for 月 / 周 / 日: the switch moves
             // into the bottom panel's header (see `calendar_detail`).
             .when(!self.narrow, |d| d.child(modes));
         let header = crate::trash::page_header_with(self, header_inner, 26., cx);
 
         let main = self.calendar_main(cx);
-        let detail = self.calendar_detail(window, cx);
+        // 日历 AI takes the right column while it is open; its own header closes it.
+        let detail: AnyElement = if self.ai_open {
+            div().flex_none().w(px(DETAIL_W)).h_full().border_l_1().border_color(Theme::line_divider())
+                .child(self.render_ai(window, cx)).into_any_element()
+        } else {
+            self.calendar_detail(window, cx).into_any_element()
+        };
         let body = if self.narrow {
             // Phone: the month grid on top, the day's events / new-event form
             // in a panel below. The mini calendar and filters are desktop-only.

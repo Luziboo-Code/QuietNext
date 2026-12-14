@@ -107,6 +107,10 @@ pub struct Preferences {
     pub seen_version: String,
     /// 动画: "high" animates folding, the selection and hover; empty keeps them instant.
     pub motion: String,
+    /// 外观 › 图标色彩: true tints interface icons by what they do, false keeps
+    /// them the interface ink. New libraries start coloured.
+    #[serde(default = "colour_icons_default")]
+    pub icon_color: bool,
     /// 快捷新建 (⌘N) 的默认类型: "doc", "markdown", or empty to repeat the last one.
     pub new_default: String,
     /// The type last created from the 新建 menu: "doc" or "markdown" (empty before any).
@@ -225,11 +229,14 @@ fn ai_model_default() -> String { "gpt-4o-mini".into() }
 /// 模板: the built-in starters, shown until the user edits the list.
 fn default_templates() -> Vec<crate::templates::Template> { crate::templates::builtin() }
 fn keep_blank_lines_default() -> bool { true }
+/// 图标色彩: a library that predates the switch keeps the coloured icons the
+/// rest of this build shows.
+fn colour_icons_default() -> bool { true }
 
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ai_recent_skills: Vec::new(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), icon_color: true, new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ai_recent_skills: Vec::new(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
     }
 }
 
@@ -275,6 +282,7 @@ fn apply(p: Preferences) {
     crate::markdown::set_keep_blank_lines(p.keep_blank_lines);
     crate::model::set_untitled(translate(crate::model::UNTITLED, p.lang()));
     MOTION_HIGH.store(p.motion == "high", Ordering::Relaxed);
+    theme::set_icons_in_colour(p.icon_color);
     // Before the themes are read (startup) the base comes from `feishu`.
     themes::select(&p.theme_id());
     themes::set_doc_font(&p.doc_family);
@@ -1000,6 +1008,8 @@ impl Workspace {
             if p.quick_hotkey { crate::quick_note::register(cx); } else { crate::quick_note::suspend_hotkey(); }
         }
         if p.appearance != old.appearance { apply_appearance(&p.appearance); }
+        // The icons are painted from this flag, so the window redraws below.
+        if p.icon_color != old.icon_color { theme::set_icons_in_colour(p.icon_color); }
         if p.doc_family != old.doc_family { crate::fonts::probe(&p.doc_family, cx); }
         if p.ui_family != old.ui_family { crate::fonts::probe(&p.ui_family, cx); }
         if p.page_width != old.page_width {
@@ -1453,6 +1463,11 @@ impl Workspace {
                         segmented("ui-font", &[tr("小", "Small"), tr("标准", "Default"), tr("大", "Large")], sel,
                             |w, i, cx| w.set_pref(|p| p.ui_font = ["small", "", "large"][i].into(), cx), cx)
                     }).into_any_element(),
+                    // 图标色彩: coloured by what each icon does, or the plain ink.
+                    row(tr("图标色彩", "Icon colours"),
+                        Some(tr("彩色按用途着色（导航、文档、内容、收藏），灰色与界面文字同色。", "Colour tints each icon by what it does — navigation, documents, content, saved items; grey follows the interface ink.").into()),
+                        segmented("icon-colour", &[tr("彩色", "Colour"), tr("灰色", "Grey")], if prefs().icon_color { 0 } else { 1 },
+                            |w, i, cx| w.set_pref(|p| p.icon_color = i == 0, cx), cx)).into_any_element(),
                     // 界面字体: the chrome — sidebar, menus, this page.
                     self.font_row(FontTarget::Ui, tr("界面字体", "Interface font"),
                         tr("用于侧栏、菜单与设置页。", "Used by the sidebar, menus and settings."), cx).into_any_element(),

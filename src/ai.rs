@@ -71,6 +71,104 @@ fn is_reasoning_only(error: &str) -> bool { error.starts_with(REASONING_ONLY) }
 /// Whether a [`Reply`] stopped at the token limit with more still to come.
 fn is_truncated(reply: &Reply) -> bool { reply.finish.as_deref() == Some("length") }
 
+/// 日历 AI: an event the assistant proposed, in local unix seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Proposed {
+    pub title: String,
+    pub start: i64,
+    pub end: i64,
+    pub all_day: bool,
+}
+
+/// The events proposed in a reply: the first balanced `{…}` that parses and holds
+/// an `events` array. Models wrap the JSON in fences or prose, so this scans
+/// rather than trusting the whole message to be JSON.
+pub fn proposed_events(text: &str) -> Vec<Proposed> {
+    let mut out = vec![];
+    let bytes = text.as_bytes();
+    for (start, b) in bytes.iter().enumerate() {
+        if *b != b'{' { continue }
+        let mut depth = 0usize;
+        for (i, c) in bytes[start..].iter().enumerate() {
+            match c {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text[start..=start + i])
+                            && let Some(items) = v.get("events").and_then(|e| e.as_array())
+                        {
+                            out.extend(items.iter().filter_map(event_of));
+                            if !out.is_empty() { return out }
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// One proposed event: `date` is YYYY-MM-DD, `start`/`end` are HH:MM; `all_day`
+/// skips the times. Anything unreadable is dropped rather than guessed.
+fn event_of(v: &serde_json::Value) -> Option<Proposed> {
+    let hhmm = |key: &str| -> Option<(u32, u32)> {
+        let t = v.get(key).and_then(|t| t.as_str()).unwrap_or_default();
+        let mut it = t.split(':');
+        let h: u32 = it.next().and_then(|h| h.trim().parse().ok())?;
+        let mi: u32 = it.next().and_then(|mi| mi.trim().parse().ok())?;
+        (h < 24 && mi < 60).then_some((h, mi))
+    };
+    let title = v.get("title").and_then(|t| t.as_str()).map(str::trim).filter(|t| !t.is_empty())?.to_string();
+    let date = v.get("date").and_then(|d| d.as_str()).unwrap_or_default();
+    let parts: Vec<i64> = date.split('-').filter_map(|p| p.trim().parse().ok()).collect();
+    let (y, m, d) = match parts.as_slice() {
+        [y, m, d] => (*y, u32::try_from(*m).ok()?, u32::try_from(*d).ok()?),
+        _ => return None,
+    };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) { return None }
+    let all_day = v.get("all_day").and_then(|a| a.as_bool()).unwrap_or(false);
+    let (start, end) = if all_day {
+        let day = crate::time::local_to_unix(y, m, d, 0, 0);
+        (day, day + 86_400 - 60)
+    } else {
+        let (sh, sm) = hhmm("start")?;
+        let (eh, em) = hhmm("end").unwrap_or((sh + 1, sm));
+        (crate::time::local_to_unix(y, m, d, sh, sm), crate::time::local_to_unix(y, m, d, eh.min(23), em))
+    };
+    (end > start).then_some(Proposed { title, start, end, all_day })
+}
+
+/// 日历 AI: put the events the reply at `index` proposed on the calendar.
+impl Workspace {
+    pub(crate) fn apply_proposed(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(m) = self.ai_messages.get(index) else { return };
+        let proposed = proposed_events(&m.text);
+        if proposed.is_empty() {
+            self.show_toast(tr("回复里没有可以加入的日程", "That reply has no events to add"), cx);
+            return;
+        }
+        let events: Vec<crate::calendar::Event> = proposed.into_iter().map(|p| crate::calendar::Event {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: p.title,
+            start: p.start,
+            end: p.end,
+            all_day: p.all_day,
+            color: 0,
+            done: false,
+            content: String::new(),
+            notes: String::new(),
+            reminder_before: None,
+        }).collect();
+        match self.calendar.add_events(events) {
+            Ok(n) => self.show_toast(&crate::localized_format!("已加入 {} 个日程", "Added {} events", n), cx),
+            Err(e) => self.show_toast_kind(ui::ToastKind::Error, &format!("{}{e}", tr("保存失败：", "Could not save: ")), cx),
+        }
+    }
+}
+
 /// One OpenAI-compatible chat completion. Returns the answer only: a reply may
 /// carry the model's thinking in `reasoning_content` plus the answer in
 /// `content`, and only the answer belongs in a note.
@@ -338,7 +436,23 @@ impl Workspace {
             system.push_str("\n\n请严格遵循以下技能说明：\n");
             system.push_str(&skill.body);
         }
-        if self.ai_attach_doc && let Some(editor) = &self.editor {
+        // 日历 AI: the assistant plans days instead of paragraphs, and offers the
+        // events it proposes as JSON so they can be added in one click.
+        if self.view == crate::app::View::Calendar {
+            system = String::from("你是 QuietNext 日历里的 AI 助手，帮助用户安排日程、提醒与重要事项。使用用户所用的语言回答；只安排用户真正提到的事情，不要编造。");
+            system.push_str(&format!("\n\n今天是 {}。", crate::calendar::date_label(crate::calendar::today_day())));
+            let upcoming = crate::calendar::upcoming_for_ai(60, 40);
+            if upcoming.is_empty() {
+                system.push_str("\n用户目前没有任何日程。");
+            } else {
+                system.push_str("\n用户已有的日程（JSON）：\n");
+                system.push_str(&upcoming);
+            }
+            system.push_str("\n\n若用户希望新增或调整日程，请在回答的最后给出一个 JSON 代码块，形如：\
+                {\"events\":[{\"title\":\"项目周会\",\"date\":\"2026-01-06\",\"start\":\"10:00\",\"end\":\"11:00\",\"all_day\":false}]}。\
+                日期为本地日期，start/end 为本地时间（可省略 end，默认一小时），all_day 为 true 时只用 date。\
+                日期必须能由今天推算出来；只列用户要求的事。");
+        } else if self.ai_attach_doc && let Some(editor) = &self.editor {
             let editor = editor.read(cx);
             let title = crate::settings::display_title(&editor.core.doc.title.text);
             // A long note is quoted whole: cutting it is what made the answer
@@ -542,18 +656,37 @@ impl Workspace {
             match m.role {
                 Role::User => body = body.child(div().w_full().flex().justify_end().child(
                     div().flex_none().min_w_0().max_w(px(250.)).p(px(9.)).rounded(px(10.)).bg(Theme::fill_hover_strong()).child(text_block(&m.text, Theme::text(), false)))),
-                Role::Assistant => body = body.child(div().w_full().flex().flex_col().gap(px(5.))
-                    .child(text_block(&m.text, Theme::text(), true))
-                    .child(div().flex().gap(px(2.))
+                Role::Assistant => {
+                    // 日历 AI: a reply that proposes events offers them here.
+                    let proposed = if self.view == crate::app::View::Calendar { proposed_events(&m.text).len() } else { 0 };
+                    let mut actions = div().flex().items_center().gap(px(2.))
                         .child(div().id(("ai-copy", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
                             .tip(tr("复制", "Copy"), None).child(icon("copy", 14., Theme::icon()))
-                            .on_click(cx.listener(move |w, _, _, cx| w.ai_copy(i, cx))))
-                        .child(div().id(("ai-insert", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
-                            .tip(tr("插入到光标处", "Insert at the caret"), None).child(icon("import", 14., Theme::icon()))
-                            .on_click(cx.listener(move |w, _, window, cx| w.ai_insert(i, window, cx))))
-                        .child(div().id(("ai-replace", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
-                            .tip(tr("替换整篇文档", "Replace the whole note"), None).child(icon("note-replace", 14., Theme::icon()))
-                            .on_click(cx.listener(move |w, _, window, cx| w.ai_replace_doc(i, window, cx)))))),
+                            .on_click(cx.listener(move |w, _, _, cx| w.ai_copy(i, cx))));
+                    // The document actions belong to the note, not the calendar.
+                    if self.view != crate::app::View::Calendar {
+                        actions = actions
+                            .child(div().id(("ai-insert", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+                                .tip(tr("插入到光标处", "Insert at the caret"), None).child(icon("import", 14., Theme::icon()))
+                                .on_click(cx.listener(move |w, _, window, cx| w.ai_insert(i, window, cx))))
+                            .child(div().id(("ai-replace", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+                                .tip(tr("替换整篇文档", "Replace the whole note"), None).child(icon("note-replace", 14., Theme::icon()))
+                                .on_click(cx.listener(move |w, _, window, cx| w.ai_replace_doc(i, window, cx))));
+                    }
+                    if proposed > 0 {
+                        actions = actions.child(
+                            div().id(("ai-calendar-add", i)).h(px(22.)).ml(px(4.)).px(px(7.)).flex().items_center().gap(px(4.))
+                                .rounded(px(6.)).cursor_pointer().bg(Theme::primary().opacity(0.12))
+                                .hover(|s| s.bg(Theme::primary().opacity(0.2)))
+                                .text_size(px(11.)).text_color(Theme::primary())
+                                .child(icon("calendar", 12., Theme::primary()))
+                                .child(crate::localized_format!("加入日程（{}）", "Add {} events", proposed))
+                                .on_click(cx.listener(move |w, _, _, cx| w.apply_proposed(i, cx))));
+                    }
+                    body = body.child(div().w_full().flex().flex_col().gap(px(5.))
+                        .child(text_block(&m.text, Theme::text(), true))
+                        .child(actions));
+                }
             }
         }
         if self.ai_busy {
@@ -696,6 +829,32 @@ mod tests {
         assert!(skill_matches(&skill, "ICON"));
         assert!(skill_matches(&skill, "android"));
         assert!(!skill_matches(&skill, "unsplash"));
+    }
+
+    /// 日历 AI reads the events out of a reply however it is wrapped, and drops
+    /// what it cannot place rather than guessing a date.
+    #[test]
+    fn reads_proposed_events_from_a_reply() {
+        let text = "好的，我来安排：\n\n```json\n{\"events\":[\
+            {\"title\":\"周会\",\"date\":\"2026-01-06\",\"start\":\"10:00\",\"end\":\"11:00\"},\
+            {\"title\":\"没有时间\",\"date\":\"2026-01-07\"}]}\n```\n有需要再告诉我。";
+        let out = super::proposed_events(text);
+        assert_eq!(out.len(), 1, "an event without a start is dropped");
+        assert_eq!(out[0].title, "周会");
+        let start = crate::time::local_to_unix(2026, 1, 6, 10, 0);
+        assert_eq!(out[0].start, start);
+        assert_eq!(out[0].end, start + 3600);
+        assert!(!out[0].all_day);
+
+        // 全天 takes the whole local day.
+        let out = super::proposed_events(r#"{"events":[{"title":"休假","date":"2026-01-08","all_day":true}]}"#);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].all_day);
+        assert_eq!(out[0].end - out[0].start, 86_340);
+
+        // A date that is not a date, and a reply with no JSON, propose nothing.
+        assert!(super::proposed_events(r#"{"events":[{"title":"x","date":"明天"}]}"#).is_empty());
+        assert!(super::proposed_events("这是一段普通的回答。").is_empty());
     }
 
     // Mirrors review.rs's loopback test: the request goes through curl to a
