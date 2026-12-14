@@ -108,6 +108,14 @@ pub struct Import {
     error: Option<SharedString>,
 }
 
+/// 批量删除: the ids ticked in the right panel, and whether the delete button
+/// has been armed by its first press (a second press removes, so one stray
+/// click cannot wipe a month).
+pub struct Batch {
+    sel: std::collections::HashSet<String>,
+    confirm: bool,
+}
+
 pub struct Calendar {
     events: Vec<Event>,
     mode: Mode,
@@ -118,6 +126,8 @@ pub struct Calendar {
     pub draft: Option<Draft>,
     /// 导入: paste lines or a JSON block, previewed before writing.
     pub import: Option<Import>,
+    /// 批量删除: ticked events, previewed before removing.
+    pub batch: Option<Batch>,
     show_events: bool,
     /// 全部 / 未完成 / 已完成.
     filter: Filter,
@@ -130,7 +140,7 @@ impl Default for Calendar {
     fn default() -> Self {
         let today = today_day();
         let (y, m, _) = crate::time::civil_from_days(today);
-        Self { events: load_events(), mode: Mode::Month, cursor: (y, m), selected: today, draft: None, import: None, show_events: true, filter: Filter::All, filter_all_months: false, _subs: Vec::new() }
+        Self { events: load_events(), mode: Mode::Month, cursor: (y, m), selected: today, draft: None, import: None, batch: None, show_events: true, filter: Filter::All, filter_all_months: false, _subs: Vec::new() }
     }
 }
 
@@ -239,9 +249,96 @@ fn leading_time(s: &str) -> Option<(u32, u32, usize)> {
     None
 }
 
+/// The CSV a user fills in for 导入. Header names are what the column reader
+/// looks for, so keeping them intact matters more than the sample rows.
+pub(crate) fn import_template() -> &'static str {
+    "日期,标题,开始,结束,全天,备注\n\
+     2026-03-08,陈美蓉生日,,,是,\n\
+     2026-03-09,项目周会,09:30,11:00,否,三楼会议室"
+}
+
+/// One column of a filled-in template. `Other` is a column the reader ignores
+/// (a department, a note to self) — it must not stand in for 标题.
+#[derive(Clone, Copy, PartialEq)]
+enum Col { Date, Title, Start, End, AllDay, Notes, Other }
+
+fn split_cells(line: &str) -> Vec<&str> {
+    line.trim().trim_matches('|').split([',', '\t', '|', ';']).map(str::trim).collect()
+}
+
+/// The column layout of a header line, when the line looks like one.
+fn header_columns(line: &str) -> Option<Vec<Col>> {
+    let cells = split_cells(line);
+    let mut cols = Vec::with_capacity(cells.len());
+    let mut has_date = false;
+    let mut has_title = false;
+    for c in &cells {
+        let lower = c.to_lowercase();
+        let col = if c.contains("日期") || lower == "date" {
+            has_date = true;
+            Some(Col::Date)
+        } else if c.contains("标题") || c.contains("事件") || lower == "title" || lower == "event" {
+            has_title = true;
+            Some(Col::Title)
+        } else if c.contains("开始") || lower == "start" {
+            Some(Col::Start)
+        } else if c.contains("结束") || lower == "end" {
+            Some(Col::End)
+        } else if c.contains("全天") || lower.replace(' ', "") == "allday" {
+            Some(Col::AllDay)
+        } else if c.contains("备注") || lower == "notes" || lower == "note" {
+            Some(Col::Notes)
+        } else {
+            None
+        };
+        cols.push(col.unwrap_or(Col::Other));
+    }
+    (has_date && has_title).then_some(cols)
+}
+
+fn truthy(s: &str) -> bool {
+    matches!(s.trim().to_lowercase().as_str(), "是" | "true" | "1" | "yes" | "y" | "√" | "on" | "全天")
+}
+
+fn clock(s: &str) -> Option<(u32, u32)> { leading_time(s.trim()).map(|(h, m, _)| (h, m)) }
+
+/// A row of a filled-in template: the columns decide, not the shape of the text.
+fn event_from_columns(cells: &[&str], cols: &[Col], year: i64) -> Option<Event> {
+    let get = |want: Col| -> &str {
+        cols.iter().position(|c| *c == want).and_then(|i| cells.get(i)).copied().unwrap_or("")
+    };
+    let (day, _) = leading_date(get(Col::Date).trim(), year)?;
+    let title = get(Col::Title).trim();
+    if title.is_empty() { return None }
+    let notes = get(Col::Notes).trim().to_string();
+    let (y, m, d) = crate::time::civil_from_days(day);
+    let all_day = truthy(get(Col::AllDay)) || clock(get(Col::Start)).is_none();
+    let (start, end) = if all_day {
+        let s = crate::time::local_to_unix(y, m, d, 0, 0);
+        (s, s + 86_400 - 60)
+    } else {
+        let (sh, sm) = clock(get(Col::Start))?;
+        let s = crate::time::local_to_unix(y, m, d, sh, sm);
+        let e = clock(get(Col::End)).map(|(h, mi)| crate::time::local_to_unix(y, m, d, h, mi)).filter(|e| *e > s);
+        (s, e.unwrap_or(s + 3600))
+    };
+    Some(Event {
+        id: uuid::Uuid::new_v4().to_string(),
+        title: title.to_string(),
+        start,
+        end,
+        all_day,
+        color: 0,
+        done: false,
+        content: String::new(),
+        notes,
+        reminder_before: None,
+    })
+}
+
 /// 导入: `text` is one event per line (`2026-03-08 姓名生日`, `3月8日 生日`,
-/// `| 1/2 | 陈美蓉 |`), or a JSON reply from the assistant. Returns the events
-/// and how many lines were skipped for having no date.
+/// `| 1/2 | 陈美蓉 |`), a filled-in template (header row first), or a JSON reply
+/// from the assistant. Returns the events and how many lines were skipped.
 pub(crate) fn parse_import(text: &str, year: i64) -> (Vec<Event>, usize) {
     // A pasted assistant reply (or its JSON alone) goes through the same parser
     // the 加入日程 button uses.
@@ -253,11 +350,27 @@ pub(crate) fn parse_import(text: &str, year: i64) -> (Vec<Event>, usize) {
     }
     let mut events = vec![];
     let mut skipped = 0;
+    // 模板/CSV: a header row names the columns, and every later row is read by them.
+    let mut cols: Option<Vec<Col>> = None;
+    let mut seen_data = false;
     for raw in text.lines() {
         let line = raw.trim().trim_start_matches(['-', '*', '·', '#']).trim();
         if line.is_empty() { continue }
-        // Markdown table plumbing (| --- | --- |) and prose headers.
         if line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) { continue }
+        if cols.is_none() && !seen_data && let Some(c) = header_columns(line) {
+            cols = Some(c);
+            continue;
+        }
+        if let Some(cols) = &cols {
+            seen_data = true;
+            let cells = split_cells(line);
+            match event_from_columns(&cells, cols, year) {
+                Some(e) => events.push(e),
+                None => skipped += 1,
+            }
+            continue;
+        }
+        seen_data = true;
         let cells: Vec<&str> = line.split(['|', ',', '\t', ';']).map(str::trim).filter(|c| !c.is_empty()).collect();
         let cells = if cells.is_empty() { vec![line] } else { cells };
         let mut day = None;
@@ -522,10 +635,21 @@ fn holiday_of(day: i64) -> Option<&'static str> {
 impl Calendar {
     pub fn draft_open(&self) -> bool { self.draft.is_some() }
     pub fn import_open(&self) -> bool { self.import.is_some() }
+    pub fn batch_open(&self) -> bool { self.batch.is_some() }
     pub fn close_draft(&mut self) { self.draft = None; }
     pub fn close_import(&mut self) { self.import = None; }
+    pub fn close_batch(&mut self) { self.batch = None; }
     /// Previews and screenshots: show this day's month.
     pub fn show_day(&mut self, day: i64) { self.selected = day; self.cursor = month_of(day); }
+
+    /// 批量删除: remove the ticked events in one write.
+    pub(crate) fn remove_events(&mut self, ids: &std::collections::HashSet<String>) -> anyhow::Result<usize> {
+        let before = self.events.len();
+        self.events.retain(|e| !ids.contains(&e.id));
+        let n = before - self.events.len();
+        save_events(&self.events)?;
+        Ok(n)
+    }
 
     /// 日历 AI: add the events the assistant proposed, in one write. The month
     /// jumps to the first of them so they are visible straight away.
@@ -611,6 +735,13 @@ impl Workspace {
             .child(icon("import", 15., Theme::icon()))
             .child(div().text_size(px(theme::ui_font())).line_height(px(20.)).text_color(Theme::text_caption()).child(tr("导入", "Import")))
             .on_click(cx.listener(|w, _, window, cx| w.open_calendar_import(window, cx)));
+        // 批量删除: tick events from the current filter and remove them together.
+        let batch = div().id("cal-batch").no_drag().h(px(28.)).px(px(9.)).flex().items_center().gap(px(5.)).rounded(px(8.)).cursor_pointer()
+            .when(self.calendar.batch.is_some(), |d| d.bg(Theme::fill_hover()))
+            .hover(|s| s.bg(Theme::fill_hover()))
+            .child(icon("batch", 15., Theme::icon()))
+            .child(div().text_size(px(theme::ui_font())).line_height(px(20.)).text_color(Theme::text_caption()).child(tr("批量", "Bulk")))
+            .on_click(cx.listener(|w, _, _, cx| w.open_batch(cx)));
         // 日历 AI: the assistant plans days, so it lives beside 今天 rather than
         // in the note's header.
         let ai = div().id("cal-ai").no_drag().h(px(28.)).px(px(9.)).flex().items_center().gap(px(5.)).rounded(px(8.)).cursor_pointer()
@@ -630,6 +761,7 @@ impl Workspace {
             .child(div().ml(px(6.)).child(today))
             .child(div().flex_1())
             .child(div().mr(px(8.)).child(import))
+            .child(div().mr(px(8.)).child(batch))
             // The panel is a fixed 320-wide column, which a phone's bottom panel
             // cannot take; the button is hidden there like the mini calendar.
             .when(!self.narrow, |d| d.child(div().mr(px(8.)).child(ai)));
@@ -979,7 +1111,9 @@ impl Workspace {
 
     fn calendar_detail(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let header = div().flex_none().h(px(48.)).px(px(14.)).flex().items_center().justify_between()
-            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(if self.calendar.import.is_some() {
+            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(if self.calendar.batch.is_some() {
+                tr("批量删除", "Delete in bulk")
+            } else if self.calendar.import.is_some() {
                 tr("导入日程", "Import events")
             } else {
                 tr("活动", "Activity")
@@ -992,8 +1126,9 @@ impl Workspace {
                     .child(div().id("cal-close").size(px(24.)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer()
                         .hover(|s| s.bg(Theme::fill_hover()))
                         .child(icon("x", 14., Theme::icon()))
-                        .on_click(cx.listener(|w, _, _, cx| { w.calendar.draft = None; w.calendar.import = None; cx.notify(); })))));
-        let body = if let Some(i) = &self.calendar.import { self.calendar_import(i, cx) }
+                        .on_click(cx.listener(|w, _, _, cx| { w.calendar.draft = None; w.calendar.import = None; w.calendar.batch = None; cx.notify(); })))));
+        let body = if let Some(b) = &self.calendar.batch { self.calendar_batch(b, cx) }
+            else if let Some(i) = &self.calendar.import { self.calendar_import(i, cx) }
             else if let Some(d) = &self.calendar.draft { self.calendar_draft(d, window, cx) }
             else { self.calendar_day_detail(cx) };
         let card = div().flex_none().bg(theme::raised(Theme::bg_body())).flex().flex_col().overflow_hidden();
@@ -1145,6 +1280,7 @@ impl Workspace {
         });
         let handle = text.focus_handle(cx);
         self.calendar.draft = None;
+        self.calendar.batch = None;
         self.ai_open = false;
         self.calendar.import = Some(Import { text, error: None });
         window.focus(&handle, cx);
@@ -1196,6 +1332,14 @@ impl Workspace {
             preview = preview.child(div().text_size(px(11.)).text_color(Theme::text_placeholder())
                 .child(crate::localized_format!("跳过 {} 行（找不到日期或标题）", "Skipped {} lines with no date or title", skipped)));
         }
+        let template = div().id("cal-import-template").h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.))
+            .text_size(px(12.)).text_color(Theme::text_caption()).cursor_pointer()
+            .hover(|s| s.bg(Theme::fill_hover()))
+            .child(tr("复制模板", "Copy template"))
+            .on_click(cx.listener(|w, _, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(import_template().to_string()));
+                w.show_toast(tr("模板已复制，填好后粘贴回来", "Template copied; paste it back when filled in"), cx);
+            }));
         let run = div().id("cal-import-run").flex_1().h(px(28.)).flex().items_center().justify_center().rounded(px(7.))
             .text_size(px(12.))
             .when(n > 0, |d| d.cursor_pointer().bg(Theme::primary()).text_color(gpui::white())
@@ -1212,17 +1356,131 @@ impl Workspace {
             .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(Theme::text_caption())
                 .child(tr("每行一条：2026-03-08 生日。也接受 3月8日、03-08、表格行（| 1/2 | 姓名 |），或 AI 回复里的 JSON。",
                     "One per line: 2026-03-08 Birthday. 3月8日, 03-08, table rows (| 1/2 | Name |) and the assistant's JSON also work.")))
-            .child(div().h(px(160.)).p(px(8.)).rounded(px(8.)).border_1().border_color(Theme::line_border())
+            .child(div().h(px(150.)).p(px(8.)).rounded(px(8.)).border_1().border_color(Theme::line_border())
                 .bg(Theme::fill_hover()).overflow_hidden().child(i.text.clone()))
             .when_some(i.error.clone(), |d, e| d.child(div().text_size(px(11.)).text_color(Theme::danger()).child(e)))
             .child(preview)
             .child(div().flex().items_center().gap(px(8.))
+                .child(template)
                 .child(div().id("cal-import-cancel").h(px(28.)).px(px(12.)).flex().items_center().rounded(px(7.))
                     .text_size(px(12.)).text_color(Theme::text_caption()).cursor_pointer()
                     .hover(|s| s.bg(Theme::fill_hover()))
                     .child(tr("取消", "Cancel"))
                     .on_click(cx.listener(|w, _, _, cx| { w.calendar.import = None; cx.notify(); })))
                 .child(run))
+    }
+
+    /// 批量删除: the current filter's events with a tick box each; the button
+    /// arms on the first press and removes on the second.
+    pub(crate) fn open_batch(&mut self, cx: &mut Context<Self>) {
+        self.calendar.draft = None;
+        self.calendar.import = None;
+        self.ai_open = false;
+        self.calendar.batch = Some(Batch { sel: std::collections::HashSet::new(), confirm: false });
+        cx.notify();
+    }
+
+    fn toggle_batch(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(b) = &mut self.calendar.batch {
+            if !b.sel.remove(id) { b.sel.insert(id.to_string()); }
+            b.confirm = false;
+        }
+        cx.notify();
+    }
+
+    fn batch_all(&mut self, all: bool, cx: &mut Context<Self>) {
+        let ids: Vec<String> = if all { self.calendar.filtered_events().into_iter().map(|e| e.id).collect() } else { vec![] };
+        if let Some(b) = &mut self.calendar.batch {
+            b.sel = ids.into_iter().collect();
+            b.confirm = false;
+        }
+        cx.notify();
+    }
+
+    fn batch_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = &mut self.calendar.batch else { return };
+        if !b.confirm {
+            b.confirm = true;
+            return cx.notify();
+        }
+        let ids = b.sel.clone();
+        match self.calendar.remove_events(&ids) {
+            Ok(n) => {
+                self.calendar.batch = None;
+                self.show_toast(&crate::localized_format!("已删除 {} 条", "Deleted {}", n), cx);
+            }
+            Err(e) => self.show_toast_kind(ui::ToastKind::Error, &format!("{}{e}", tr("删除失败：", "Could not delete: ")), cx),
+        }
+    }
+
+    fn calendar_batch(&self, b: &Batch, cx: &mut Context<Self>) -> Div {
+        let events = self.calendar.filtered_events();
+        let mut list = div().id("cal-batch-list").flex().flex_col().gap(px(1.)).max_h(px(300.)).overflow_y_scroll();
+        if events.is_empty() {
+            list = list.child(div().py(px(10.)).text_size(px(11.)).text_color(Theme::text_placeholder())
+                .child(tr("当前筛选下没有事项", "Nothing under the current filter")));
+        }
+        for e in &events {
+            let on = b.sel.contains(&e.id);
+            let id = e.id.clone();
+            list = list.child(div().id(SharedString::from(format!("cal-batch-{}", e.id)))
+                .h(px(30.)).px(px(6.)).flex().items_center().gap(px(7.)).rounded(px(6.)).cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover()))
+                .child(div().size(px(14.)).flex_none().rounded(px(3.)).border_1()
+                    .border_color(if on { Theme::primary() } else { Theme::line_border() })
+                    .when(on, |d| d.bg(Theme::primary()))
+                    .flex().items_center().justify_center()
+                    .children(on.then(|| icon("check", 10., gpui::white()))))
+                .child(div().flex_1().min_w_0().flex().flex_col()
+                    .child(div().text_size(px(11.)).truncate().child(e.title.clone()))
+                    .child(div().text_size(px(9.)).text_color(Theme::text_placeholder()).child(date_label(day_of(e.start)))))
+                .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.toggle_batch(&id, cx); })));
+        }
+        let n = b.sel.len();
+        let total = events.len();
+        let run = div().id("cal-batch-run").flex_1().h(px(30.)).flex().items_center().justify_center().rounded(px(7.))
+            .text_size(px(12.))
+            .when(n > 0, |d| d.cursor_pointer()
+                .bg(if b.confirm { Theme::danger() } else { Theme::primary() })
+                .text_color(gpui::white()).hover(|s| s.opacity(0.9))
+                .on_click(cx.listener(|w, _, _, cx| w.batch_delete(cx))))
+            .when(n == 0, |d| d.bg(Theme::fill_hover()).text_color(Theme::text_placeholder()))
+            .child(if n == 0 {
+                tr("删除", "Delete").to_string()
+            } else if b.confirm {
+                crate::localized_format!("确认删除 {} 条", "Delete {} now", n)
+            } else {
+                crate::localized_format!("删除 {} 条", "Delete {}", n)
+            });
+        div().px(px(14.)).py(px(12.)).flex().flex_col().gap(px(10.))
+            .when(self.narrow, |d| d.child(self.calendar_detail_controls(cx)))
+            .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(Theme::text_caption())
+                .child(tr("勾选要删除的事项；范围跟随左侧筛选（本月 / 全部月份、状态）。",
+                    "Tick what to remove; the list follows the filter on the left (this month or all, and status).")))
+            .child(div().flex().items_center().gap(px(8.))
+                .child(div().id("cal-batch-all").h(px(24.)).px(px(8.)).flex().items_center().rounded(px(6.))
+                    .text_size(px(11.)).text_color(Theme::text_caption()).cursor_pointer()
+                    .hover(|s| s.bg(Theme::fill_hover()))
+                    .child(tr("全选", "Select all"))
+                    .on_click(cx.listener(|w, _, _, cx| w.batch_all(true, cx))))
+                .child(div().id("cal-batch-none").h(px(24.)).px(px(8.)).flex().items_center().rounded(px(6.))
+                    .text_size(px(11.)).text_color(Theme::text_caption()).cursor_pointer()
+                    .hover(|s| s.bg(Theme::fill_hover()))
+                    .child(tr("清空", "Clear"))
+                    .on_click(cx.listener(|w, _, _, cx| w.batch_all(false, cx))))
+                .child(div().flex_1())
+                .child(div().text_size(px(11.)).text_color(Theme::text_placeholder())
+                    .child(crate::localized_format!("{}/{} 条", "{}/{} events", n, total))))
+            .child(list)
+            .child(div().flex().items_center().gap(px(8.))
+                .child(div().id("cal-batch-cancel").h(px(30.)).px(px(12.)).flex().items_center().rounded(px(7.))
+                    .text_size(px(12.)).text_color(Theme::text_caption()).cursor_pointer()
+                    .hover(|s| s.bg(Theme::fill_hover()))
+                    .child(tr("取消", "Cancel"))
+                    .on_click(cx.listener(|w, _, _, cx| { w.calendar.batch = None; cx.notify(); })))
+                .child(run))
+            .when(n > 0 && b.confirm, |d| d.child(div().text_size(px(10.5)).text_color(Theme::text_placeholder())
+                .child(tr("再点一次即删除，可用 ⌘Z 前请先确认。", "Press again to delete."))))
     }
 
     fn open_new_event_at(&mut self, day: i64, start_min: u32, window: &mut Window, cx: &mut Context<Self>) {
@@ -1403,5 +1661,29 @@ mod import_tests {
         let (e, _) = parse_import("没有日期也没有内容", 2026);
         assert!(e.is_empty());
         assert_eq!(year_of(crate::time::days_from_civil(2026, 3, 8)), 2026);
+    }
+
+    /// 复制模板 hands over a CSV that 导入 reads back: the header names the
+    /// columns, so 开始 / 结束 / 全天 / 备注 survive the round trip.
+    #[test]
+    fn template_round_trips() {
+        let (e, skipped) = parse_import(super::import_template(), 2026);
+        assert_eq!(skipped, 0);
+        assert_eq!(e.len(), 2, "the template's two samples");
+        assert_eq!(e[0].title, "陈美蓉生日");
+        assert_eq!(civil(&e[0]), (2026, 3, 8));
+        assert!(e[0].all_day);
+        assert_eq!(e[1].title, "项目周会");
+        assert!(!e[1].all_day);
+        assert_eq!(e[1].end - e[1].start, 90 * 60, "09:30–11:00");
+        assert_eq!(e[1].notes, "三楼会议室");
+
+        // An extra column between the known ones must not stand in for 标题.
+        let text = "日期,标题,营业部,开始,结束,全天,备注\n2026-01-02,生日,钦州,,,是,\n";
+        let (e, skipped) = parse_import(text, 2026);
+        assert_eq!(skipped, 0);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].title, "生日");
+        assert!(e[0].all_day);
     }
 }
