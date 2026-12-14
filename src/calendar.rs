@@ -249,6 +249,21 @@ fn leading_time(s: &str) -> Option<(u32, u32, usize)> {
     None
 }
 
+/// The import box's starting text: an example, then the CSV header with what
+/// each column takes. The example and the `#` lines are ignored by the reader,
+/// so leaving this text alone imports nothing.
+pub(crate) const IMPORT_SAMPLE: &str = "1970-01-01 待办事项";
+
+pub(crate) fn import_help() -> String {
+    format!(
+        "{IMPORT_SAMPLE}\n\n\
+         日期,标题,开始,结束,全天,备注\n\
+         # 日期：2026-03-08 / 3月8日 / 03-08\n\
+         # 开始、结束：09:30、11:00；留空为全天\n\
+         # 全天：是 / 否；备注可留空"
+    )
+}
+
 /// 导出: the CSV that 导入 reads back. One row per event, id first, so a file
 /// edited and imported again updates those events instead of duplicating them.
 /// Commas, pipes and line breaks inside a title are flattened: the reader
@@ -377,17 +392,19 @@ pub(crate) fn parse_import(text: &str, year: i64) -> (Vec<Event>, usize) {
     let mut skipped = 0;
     // 模板/CSV: a header row names the columns, and every later row is read by them.
     let mut cols: Option<Vec<Col>> = None;
-    let mut seen_data = false;
     for raw in text.lines() {
-        let line = raw.trim().trim_start_matches(['-', '*', '·', '#']).trim();
+        let raw = raw.trim();
+        // The box's own guidance: the sample line and `#` notes import nothing.
+        // Checked before bullets are stripped, so a `#`-prefixed note is a note.
+        if raw.starts_with('#') || raw == IMPORT_SAMPLE { continue }
+        let line = raw.trim_start_matches(['-', '*', '·']).trim();
         if line.is_empty() { continue }
         if line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) { continue }
-        if cols.is_none() && !seen_data && let Some(c) = header_columns(line) {
+        if cols.is_none() && let Some(c) = header_columns(line) {
             cols = Some(c);
             continue;
         }
         if let Some(cols) = &cols {
-            seen_data = true;
             let cells = split_cells(line);
             match event_from_columns(&cells, cols, year) {
                 Some(e) => events.push(e),
@@ -395,7 +412,6 @@ pub(crate) fn parse_import(text: &str, year: i64) -> (Vec<Event>, usize) {
             }
             continue;
         }
-        seen_data = true;
         let cells: Vec<&str> = line.split(['|', ',', '\t', ';']).map(str::trim).filter(|c| !c.is_empty()).collect();
         let cells = if cells.is_empty() { vec![line] } else { cells };
         let mut day = None;
@@ -1318,11 +1334,12 @@ impl Workspace {
     /// preview is recomputed each frame and the button says how many will go in.
     pub(crate) fn open_calendar_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = cx.new(|cx| {
-            let mut f = TextField::new(tr("2026-03-08 姓名生日", "2026-03-08 Birthday"), cx);
+            let mut f = TextField::new(IMPORT_SAMPLE, cx);
             f.size = 12.;
             f.line_height = 18.;
             f.multiline = true;
             f.wrap = true;
+            f.set_text(&import_help(), cx);
             f
         });
         let handle = text.focus_handle(cx);
@@ -1415,7 +1432,7 @@ impl Workspace {
             });
         div().px(px(14.)).py(px(12.)).flex().flex_col().gap(px(10.))
             .when(self.narrow, |d| d.child(self.calendar_detail_controls(cx)))
-            .child(div().h(px(150.)).p(px(8.)).rounded(px(8.)).border_1().border_color(Theme::line_border())
+            .child(div().h(px(190.)).p(px(8.)).rounded(px(8.)).border_1().border_color(Theme::line_border())
                 .bg(Theme::fill_hover()).overflow_hidden().child(i.text.clone()))
             .when_some(i.error.clone(), |d, e| d.child(div().text_size(px(11.)).text_color(Theme::danger()).child(e)))
             .child(preview)
@@ -1727,6 +1744,17 @@ mod import_tests {
     /// id lets a re-import update, and 开始 / 结束 / 全天 / 备注 survive.
     #[test]
     fn export_round_trips() {
+        // The prefilled guidance imports nothing; rows typed under it do.
+        let (e, skipped) = parse_import(&super::import_help(), 2026);
+        assert!(e.is_empty(), "the sample and the notes are not events");
+        assert_eq!(skipped, 0);
+        let typed = format!("{}\n2026-03-08,生日,,,是,", super::import_help());
+        let (e, skipped) = parse_import(&typed, 2026);
+        assert_eq!(skipped, 0);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].title, "生日");
+        assert_eq!(civil(&e[0]), (2026, 3, 8));
+
         // A filled-in CSV the way a spreadsheet would save it.
         let text = "id,日期,标题,开始,结束,全天,备注\n\
                     ,2026-03-08,陈美蓉生日,,,是,\n\
