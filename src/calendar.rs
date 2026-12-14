@@ -264,29 +264,10 @@ pub(crate) fn import_help() -> String {
     )
 }
 
-/// 导出: the CSV that 导入 reads back. One row per event, id first, so a file
-/// edited and imported again updates those events instead of duplicating them.
-/// Commas, pipes and line breaks inside a title are flattened: the reader
-/// splits on those, so a quoted field would only confuse it.
-pub(crate) fn export_csv(events: &[Event]) -> String {
-    fn flat(s: &str) -> String { s.replace([',', '|', '\t', '\n', '\r'], " ").trim().to_string() }
-    let mut out = String::from("id,日期,标题,开始,结束,全天,备注\n");
-    for e in events {
-        let (y, m, d) = crate::time::civil_from_days(day_of(e.start));
-        let (start, end) = if e.all_day {
-            (String::new(), String::new())
-        } else {
-            (hm(minute_of_day(e.start)), hm(minute_of_day(e.end)))
-        };
-        out.push_str(&format!(
-            "{},{y:04}-{m:02}-{d:02},{},{start},{end},{},{}\n",
-            e.id,
-            flat(&e.title),
-            if e.all_day { "是" } else { "否" },
-            flat(&e.notes),
-        ));
-    }
-    out
+/// 导出: the CSV header 导入 reads back — columns only, no rows. The `id`
+/// column is here so a filled-in file can update existing events by id.
+pub(crate) fn export_csv() -> String {
+    String::from("id,日期,标题,开始,结束,全天,备注\n")
 }
 
 /// One column of a filled-in template. `Other` is a column the reader ignores
@@ -1380,11 +1361,9 @@ impl Workspace {
         }
     }
 
-    /// 导出: write the CSV the import panel reads back. It carries the events
-    /// currently in the filter, so the file doubles as a batch editor.
+    /// 导出: write the header-only CSV the import panel reads back.
     fn export_calendar_csv(&mut self, cx: &mut Context<Self>) {
-        let events = self.calendar.filtered_events();
-        let csv = export_csv(&events);
+        let csv = export_csv();
         let dir = dirs::download_dir().or_else(dirs::desktop_dir).unwrap_or_else(crate::store::Store::root_dir);
         let stem = tr("QuietNext-日历", "QuietNext-calendar");
         let mut path = dir.join(format!("{stem}.csv"));
@@ -1393,7 +1372,7 @@ impl Workspace {
             path = dir.join(format!("{stem} ({i}).csv"));
         }
         match fdl_core::vfs::write(&path, csv) {
-            Ok(()) => self.show_toast(&crate::localized_format!("已导出 {} 条到 {}", "Exported {} events to {}", events.len(), path.display()), cx),
+            Ok(()) => self.show_toast(&crate::localized_format!("模板已导出到 {}", "Template exported to {}", path.display()), cx),
             Err(e) => self.show_toast_kind(ui::ToastKind::Error, &format!("{}{e}", tr("导出失败：", "Could not export: ")), cx),
         }
     }
@@ -1770,17 +1749,20 @@ mod import_tests {
         assert_eq!(e[1].end - e[1].start, 90 * 60, "09:30–11:00");
         assert_eq!(e[1].notes, "三楼会议室");
 
-        // 导出 → 导入 keeps every field, id and time.
-        let mut a = e[1].clone();
-        a.id = "fixed-id".into();
-        let csv = super::export_csv(std::slice::from_ref(&a));
-        let (back, skipped) = parse_import(&csv, 2026);
+        // 导出 is the header alone — nothing to clear before filling it in — and
+        // a row carrying an id keeps it, so re-importing updates that event.
+        let csv = super::export_csv();
+        assert_eq!(csv.lines().count(), 1, "header only");
+        assert!(csv.starts_with("id,日期,标题,开始,结束,全天,备注"));
+        let (e, skipped) = parse_import(&csv, 2026);
+        assert!(e.is_empty() && skipped == 0);
+        let with_id = format!("{csv}fixed-id,2026-03-09,项目周会,09:30,11:00,否,三楼会议室\n");
+        let (back, skipped) = parse_import(&with_id, 2026);
         assert_eq!(skipped, 0);
         assert_eq!(back.len(), 1);
-        assert_eq!(back[0].id, "fixed-id", "the id survives, so a re-import updates");
+        assert_eq!(back[0].id, "fixed-id");
         assert_eq!(back[0].title, "项目周会");
-        assert_eq!(back[0].start, a.start);
-        assert_eq!(back[0].end, a.end);
+        assert_eq!(back[0].end - back[0].start, 90 * 60);
         assert_eq!(back[0].notes, "三楼会议室");
 
         // An extra column between the known ones must not stand in for 标题.
