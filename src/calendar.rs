@@ -425,16 +425,20 @@ impl Workspace {
             .child(div().ml(px(2.)).child(next))
             .child(div().ml(px(6.)).child(today))
             .child(div().flex_1())
-            .child(div().mr(px(8.)).child(ai));
+            // The panel is a fixed 320-wide column, which a phone's bottom panel
+            // cannot take; the button is hidden there like the mini calendar.
+            .when(!self.narrow, |d| d.child(div().mr(px(8.)).child(ai)));
         // 月 / 周 / 日 lives in the panel's header (`calendar_mode_switch` in
         // `calendar_detail`), beside the day it switches; the page header only
         // carries the month, 今天 and AI.
         let header = crate::trash::page_header_with(self, header_inner, 26., cx);
 
         let main = self.calendar_main(cx);
-        // 日历 AI takes the right column while it is open; its own header closes it.
+        // 日历 AI takes the right column while it is open, at the panel's own
+        // width — a narrower column clipped the bubbles and the 加入日程 row.
+        // The panel paints its own background and left border.
         let detail: AnyElement = if self.ai_open {
-            div().flex_none().w(px(DETAIL_W)).h_full().border_l_1().border_color(Theme::line_divider())
+            div().flex_none().w(px(crate::ai::AI_W)).h_full()
                 .child(self.render_ai(window, cx)).into_any_element()
         } else {
             self.calendar_detail(window, cx).into_any_element()

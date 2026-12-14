@@ -11,8 +11,10 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::path::PathBuf;
 
-/// The panel's width, a little wider than 评论 for chat bubbles.
-const AI_W: f32 = 320.;
+/// The panel's width, a little wider than 评论 for chat bubbles. A view that
+/// hosts the panel (日历) sizes its column from this, so the panel is never
+/// squeezed into a narrower parent and clipped.
+pub(crate) const AI_W: f32 = 320.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -81,30 +83,43 @@ pub struct Proposed {
 }
 
 /// The events proposed in a reply: the first balanced `{…}` that parses and holds
-/// an `events` array. Models wrap the JSON in fences or prose, so this scans
-/// rather than trusting the whole message to be JSON.
+/// an `events` array, else a bare `[…]` of event objects. Models wrap the JSON
+/// in fences or prose, so this scans rather than trusting the whole message.
 pub fn proposed_events(text: &str) -> Vec<Proposed> {
     let mut out = vec![];
+    for block in blocks(text, b'{', b'}') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(block)
+            && let Some(items) = v.get("events").and_then(|e| e.as_array())
+        {
+            out.extend(items.iter().filter_map(event_of));
+            if !out.is_empty() { return out }
+        }
+    }
+    // Some models send the bare array instead of the {"events": […] } wrapper.
+    for block in blocks(text, b'[', b']') {
+        if let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(block) {
+            out.extend(items.iter().filter_map(event_of));
+            if !out.is_empty() { return out }
+        }
+    }
+    out
+}
+
+/// Every balanced `open…close` run in `text`, in order.
+fn blocks(text: &str, open: u8, close: u8) -> Vec<&str> {
     let bytes = text.as_bytes();
+    let mut out = vec![];
     for (start, b) in bytes.iter().enumerate() {
-        if *b != b'{' { continue }
+        if *b != open { continue }
         let mut depth = 0usize;
         for (i, c) in bytes[start..].iter().enumerate() {
-            match c {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text[start..=start + i])
-                            && let Some(items) = v.get("events").and_then(|e| e.as_array())
-                        {
-                            out.extend(items.iter().filter_map(event_of));
-                            if !out.is_empty() { return out }
-                        }
-                        break;
-                    }
+            if *c == open { depth += 1 }
+            else if *c == close {
+                depth -= 1;
+                if depth == 0 {
+                    out.push(&text[start..=start + i]);
+                    break;
                 }
-                _ => {}
             }
         }
     }
@@ -431,28 +446,20 @@ impl Workspace {
         }
         self.ai_input.update(cx, |f, cx| f.set_text("", cx));
         self.ai_messages.push(Msg { role: Role::User, text });
-        let mut system = String::from("你是 QuietNext 笔记应用内的 AI 写作助手。使用用户所用的语言回答，直接给出可以用在文档里的结果；只依据用户给出的内容，不编造事实。");
+        let calendar = self.view == crate::app::View::Calendar;
+        // 日历 AI: the assistant plans days instead of paragraphs.
+        let mut system = String::from(if calendar {
+            "你是 QuietNext 日历里的 AI 助手，帮助用户安排日程、提醒与重要事项。使用用户所用的语言回答；只安排用户真正提到的事情，不要编造。"
+        } else {
+            "你是 QuietNext 笔记应用内的 AI 写作助手。使用用户所用的语言回答，直接给出可以用在文档里的结果；只依据用户给出的内容，不编造事实。"
+        });
         if let Some(skill) = &self.ai_skill {
             system.push_str("\n\n请严格遵循以下技能说明：\n");
             system.push_str(&skill.body);
         }
-        // 日历 AI: the assistant plans days instead of paragraphs, and offers the
-        // events it proposes as JSON so they can be added in one click.
-        if self.view == crate::app::View::Calendar {
-            system = String::from("你是 QuietNext 日历里的 AI 助手，帮助用户安排日程、提醒与重要事项。使用用户所用的语言回答；只安排用户真正提到的事情，不要编造。");
-            system.push_str(&format!("\n\n今天是 {}。", crate::calendar::date_label(crate::calendar::today_day())));
-            let upcoming = crate::calendar::upcoming_for_ai(60, 40);
-            if upcoming.is_empty() {
-                system.push_str("\n用户目前没有任何日程。");
-            } else {
-                system.push_str("\n用户已有的日程（JSON）：\n");
-                system.push_str(&upcoming);
-            }
-            system.push_str("\n\n若用户希望新增或调整日程，请在回答的最后给出一个 JSON 代码块，形如：\
-                {\"events\":[{\"title\":\"项目周会\",\"date\":\"2026-01-06\",\"start\":\"10:00\",\"end\":\"11:00\",\"all_day\":false}]}。\
-                日期为本地日期，start/end 为本地时间（可省略 end，默认一小时），all_day 为 true 时只用 date。\
-                日期必须能由今天推算出来；只列用户要求的事。");
-        } else if self.ai_attach_doc && let Some(editor) = &self.editor {
+        // 引用当前文档 applies to both views: on 日历 it is what turns a note
+        // (say, 临时记录) into events, so it must not be dropped there.
+        if self.ai_attach_doc && let Some(editor) = &self.editor {
             let editor = editor.read(cx);
             let title = crate::settings::display_title(&editor.core.doc.title.text);
             // A long note is quoted whole: cutting it is what made the answer
@@ -465,6 +472,21 @@ impl Workspace {
             if !selected.trim().is_empty() {
                 system.push_str(&format!("\n\n用户当前选中的文字：\n{selected}"));
             }
+        }
+        if calendar {
+            system.push_str(&format!("\n\n今天是 {}。", crate::calendar::date_label(crate::calendar::today_day())));
+            let upcoming = crate::calendar::upcoming_for_ai(60, 40);
+            if upcoming.is_empty() {
+                system.push_str("\n用户目前没有任何日程。");
+            } else {
+                system.push_str("\n用户已有的日程（JSON）：\n");
+                system.push_str(&upcoming);
+            }
+            system.push_str("\n\n若用户希望新增或调整日程，请在回答的最后给出一个 JSON 代码块，形如：\
+                {\"events\":[{\"title\":\"项目周会\",\"date\":\"2026-01-06\",\"start\":\"10:00\",\"end\":\"11:00\",\"all_day\":false}]}。\
+                日期为本地日期，start/end 为本地时间（可省略 end，默认一小时），all_day 为 true 时只用 date。\
+                日期必须能由今天推算出来；只列用户要求的事。\
+                需要整理的资料若已在上文随文档给出，就直接从中提取，不要再向用户索要同一份内容。");
         }
         let mut messages: Vec<(String, String)> = vec![("system".to_string(), system)];
         // The whole conversation: an answer that must not lose what was said
@@ -855,6 +877,13 @@ mod tests {
         // A date that is not a date, and a reply with no JSON, propose nothing.
         assert!(super::proposed_events(r#"{"events":[{"title":"x","date":"明天"}]}"#).is_empty());
         assert!(super::proposed_events("这是一段普通的回答。").is_empty());
+
+        // The bare array some models send instead of the wrapper.
+        let bare = "好的：\n[{\"title\":\"复查\",\"date\":\"2026-02-03\",\"all_day\":true}]";
+        let out = super::proposed_events(bare);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].title, "复查");
+        assert!(out[0].all_day);
     }
 
     // Mirrors review.rs's loopback test: the request goes through curl to a
