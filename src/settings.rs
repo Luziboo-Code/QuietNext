@@ -111,6 +111,11 @@ pub struct Preferences {
     /// them the interface ink. New libraries start coloured.
     #[serde(default = "colour_icons_default")]
     pub icon_color: bool,
+    /// 设置 › AI 配置 › 服务商: the id picked there (see `providers`), so 自定义
+    /// stays selected even before its endpoint is typed. Empty on older files,
+    /// which are matched on the endpoint instead.
+    #[serde(default)]
+    pub ai_provider: String,
     /// 快捷新建 (⌘N) 的默认类型: "doc", "markdown", or empty to repeat the last one.
     pub new_default: String,
     /// The type last created from the 新建 menu: "doc" or "markdown" (empty before any).
@@ -236,7 +241,7 @@ fn colour_icons_default() -> bool { true }
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), icon_color: true, new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ai_recent_skills: Vec::new(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), icon_color: true, ai_provider: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ai_recent_skills: Vec::new(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
     }
 }
 
@@ -1547,9 +1552,9 @@ impl Workspace {
     /// 复习's card generation and the AI assistant.
     fn ai_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let field = |e: Entity<TextField>| div().w(px(260.)).h(px(30.)).px(px(8.)).flex().items_center().rounded(px(8.)).bg(Theme::fill_hover()).child(e);
-        let current = prefs().ai_base_url;
+        let p = prefs();
         let list = crate::providers::all();
-        let (picked, known) = crate::providers::index_of(&current);
+        let (picked, known) = crate::providers::index_of(&p.ai_provider, &p.ai_base_url);
         let names: Vec<&'static str> = list.iter().map(|p| p.name).collect();
         // 服务商: filling the endpoint and model is what picking one does; both
         // stay editable, and 自定义 leaves them as they are.
@@ -1869,10 +1874,14 @@ impl Workspace {
     }
 
     /// 设置 › AI 配置 › 服务商: fill the endpoint and its first model. 自定义
-    /// (`base` empty) leaves both as the user typed them.
+    /// only records the choice and leaves the fields as they are, so a typed
+    /// endpoint is not overwritten.
     pub(crate) fn pick_ai_provider(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(p) = crate::providers::all().into_iter().nth(i) else { return };
-        if p.base.is_empty() { return }
+        if p.base.is_empty() {
+            self.set_pref(|pref| pref.ai_provider = p.id.into(), cx);
+            return;
+        }
         let model = p.models.first().copied().unwrap_or_default();
         self.ai_base_field.update(cx, |f, cx| f.set_text(p.base, cx));
         self.ai_model_field.update(cx, |f, cx| f.set_text(model, cx));
@@ -1881,6 +1890,7 @@ impl Workspace {
         self.ai_key_field.update(cx, |f, cx| f.set_text(&key, cx));
         self.ai_test_result = None;
         self.set_pref(|pref| {
+            pref.ai_provider = p.id.into();
             pref.ai_base_url = p.base.into();
             if !model.is_empty() { pref.ai_model = model.into(); }
         }, cx);
@@ -1888,7 +1898,8 @@ impl Workspace {
 
     /// 设置 › AI 配置 › 模型: one of the chosen provider's model ids.
     pub(crate) fn pick_ai_model(&mut self, i: usize, cx: &mut Context<Self>) {
-        let Some(p) = crate::providers::by_base(&prefs().ai_base_url) else { return };
+        let p = prefs();
+        let Some(p) = crate::providers::by_base(&p.ai_base_url) else { return };
         let Some(model) = p.models.get(i).copied() else { return };
         self.ai_model_field.update(cx, |f, cx| f.set_text(model, cx));
         self.ai_test_result = None;
@@ -1904,7 +1915,15 @@ impl Workspace {
             self.show_toast_kind(ui::ToastKind::Error, tr("请填写接口地址和模型", "Enter the endpoint and model"), cx);
             return;
         }
-        let mut p = prefs();
+        let old = prefs();
+        let mut p = old.clone();
+        // 服务商 follows the endpoint: a typed preset URL selects it, anything
+        // else is 自定义 — unless 自定义 was chosen and the endpoint is the same
+        // one, so saving straight after picking it does not undo the choice.
+        let unchanged = old.ai_base_url.trim().trim_end_matches('/') == base.trim_end_matches('/');
+        if !(old.ai_provider == crate::providers::CUSTOM && unchanged) {
+            p.ai_provider = crate::providers::id_for_base(&base).into();
+        }
         p.ai_base_url = base;
         p.ai_model = model;
         if let Err(e) = save(&p) {
