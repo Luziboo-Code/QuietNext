@@ -103,6 +103,11 @@ pub struct Draft {
     error: Option<SharedString>,
 }
 
+pub struct Import {
+    text: Entity<TextField>,
+    error: Option<SharedString>,
+}
+
 pub struct Calendar {
     events: Vec<Event>,
     mode: Mode,
@@ -110,7 +115,9 @@ pub struct Calendar {
     cursor: (i64, u32),
     /// The day the right panel and the week view are built around.
     selected: i64,
-    draft: Option<Draft>,
+    pub draft: Option<Draft>,
+    /// 导入: paste lines or a JSON block, previewed before writing.
+    pub import: Option<Import>,
     show_events: bool,
     /// 全部 / 未完成 / 已完成.
     filter: Filter,
@@ -123,8 +130,193 @@ impl Default for Calendar {
     fn default() -> Self {
         let today = today_day();
         let (y, m, _) = crate::time::civil_from_days(today);
-        Self { events: load_events(), mode: Mode::Month, cursor: (y, m), selected: today, draft: None, show_events: true, filter: Filter::All, filter_all_months: false, _subs: Vec::new() }
+        Self { events: load_events(), mode: Mode::Month, cursor: (y, m), selected: today, draft: None, import: None, show_events: true, filter: Filter::All, filter_all_months: false, _subs: Vec::new() }
     }
+}
+
+/// 导入: one event from an event the assistant proposed (same shape as the
+/// 加入日程 button), so both ways in produce identical records.
+pub(crate) fn event_from(p: crate::ai::Proposed) -> Event {
+    Event {
+        id: uuid::Uuid::new_v4().to_string(),
+        title: p.title,
+        start: p.start,
+        end: p.end,
+        all_day: p.all_day,
+        color: 0,
+        done: false,
+        content: String::new(),
+        notes: String::new(),
+        reminder_before: None,
+    }
+}
+
+/// A date at the head of a cell, as (day, bytes consumed). Accepts
+/// `2026-03-08`, `2026/3/8`, `2026年3月8日`, `3月8日`, `03-08`, `3/8`.
+fn leading_date(s: &str, year: i64) -> Option<(i64, usize)> {
+    let b = s.as_bytes();
+    let num = |from: usize| -> (Option<i64>, usize) {
+        let mut i = from;
+        while i < b.len() && b[i].is_ascii_digit() { i += 1 }
+        if i == from { return (None, from) }
+        (s[from..i].parse().ok(), i)
+    };
+    // 2026-03-08 / 2026/3/8 / 2026年3月8日
+    if b.len() >= 5 {
+        let (y, i) = num(0);
+        if let Some(y) = y.filter(|y| (1900..=2200).contains(y)) {
+            let rest = &s[i..];
+            let sep = rest.chars().next()?;
+            if matches!(sep, '-' | '/' | '.' | '年') {
+                let after = i + sep.len_utf8();
+                let (m, i) = num(after);
+                let sep2 = s[i..].chars().next();
+                let ok = matches!(sep2, Some('-' | '/' | '.' | '月'));
+                if ok {
+                    let after2 = i + sep2.unwrap().len_utf8();
+                    let (d, i) = num(after2);
+                    // 月…日 needs the closing 日.
+                    let tail = s[i..].chars().next();
+                    let end = if sep == '年' {
+                        if tail == Some('日') { i + 1 } else { return None }
+                    } else { i };
+                    if let (Some(m), Some(d)) = (m, d)
+                        && (1..=12).contains(&m) && (1..=31).contains(&d)
+                    {
+                        return Some((crate::time::days_from_civil(y, m as u32, d as u32), end));
+                    }
+                }
+            }
+            return None;
+        }
+    }
+    // 3月8日
+    let (m, i) = num(0);
+    if let (Some(m), Some('月')) = (m, s[i..].chars().next()) {
+        let after = i + '月'.len_utf8();
+        let (d, i) = num(after);
+        if let (Some(d), Some('日' | '号')) = (d, s[i..].chars().next())
+            && (1..=12).contains(&m) && (1..=31).contains(&d)
+        {
+            return Some((crate::time::days_from_civil(year, m as u32, d as u32), i + '日'.len_utf8()));
+        }
+        return None;
+    }
+    // 03-08 / 3/8
+    let (m, i) = num(0);
+    if let (Some(m), Some(sep)) = (m, s[i..].chars().next())
+        && matches!(sep, '-' | '/')
+    {
+        let after = i + sep.len_utf8();
+        let (d, i) = num(after);
+        if let Some(d) = d
+            && (1..=12).contains(&m) && (1..=31).contains(&d)
+        {
+            return Some((crate::time::days_from_civil(year, m as u32, d as u32), i));
+        }
+    }
+    None
+}
+
+/// `HH:MM` at the head of a cell: the start of a timed imported event.
+fn leading_time(s: &str) -> Option<(u32, u32, usize)> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let h_end = i + b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+            if h_end + 1 < b.len() && b[h_end] == b':' && b[h_end + 1].is_ascii_digit() {
+                let m_end = h_end + 1 + b[h_end + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+                if let (Ok(h), Ok(m)) = (s[i..h_end].parse::<u32>(), s[h_end + 1..m_end].parse::<u32>())
+                    && h < 24 && m < 60
+                {
+                    return Some((h, m, m_end));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 导入: `text` is one event per line (`2026-03-08 姓名生日`, `3月8日 生日`,
+/// `| 1/2 | 陈美蓉 |`), or a JSON reply from the assistant. Returns the events
+/// and how many lines were skipped for having no date.
+pub(crate) fn parse_import(text: &str, year: i64) -> (Vec<Event>, usize) {
+    // A pasted assistant reply (or its JSON alone) goes through the same parser
+    // the 加入日程 button uses.
+    if text.contains("\"events\"") || text.trim_start().starts_with('[') {
+        let proposed = crate::ai::proposed_events(text);
+        if !proposed.is_empty() {
+            return (proposed.into_iter().map(event_from).collect(), 0);
+        }
+    }
+    let mut events = vec![];
+    let mut skipped = 0;
+    for raw in text.lines() {
+        let line = raw.trim().trim_start_matches(['-', '*', '·', '#']).trim();
+        if line.is_empty() { continue }
+        // Markdown table plumbing (| --- | --- |) and prose headers.
+        if line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) { continue }
+        let cells: Vec<&str> = line.split(['|', ',', '\t', ';']).map(str::trim).filter(|c| !c.is_empty()).collect();
+        let cells = if cells.is_empty() { vec![line] } else { cells };
+        let mut day = None;
+        let mut time = None;
+        let mut parts: Vec<&str> = vec![];
+        for cell in cells {
+            if day.is_none()
+                && let Some((d, used)) = leading_date(cell, year)
+            {
+                day = Some(d);
+                let rest = cell[used..].trim();
+                // A time right after the date belongs to the same line.
+                if let Some((h, m, tused)) = leading_time(rest) {
+                    time = Some((h, m));
+                    let rest = rest[tused..].trim_start_matches(':').trim();
+                    if !rest.is_empty() { parts.push(rest) }
+                } else if !rest.is_empty() {
+                    parts.push(rest);
+                }
+                continue;
+            }
+            if time.is_none()
+                && let Some((h, m, used)) = leading_time(cell)
+            {
+                time = Some((h, m));
+                let rest = cell[used..].trim();
+                if !rest.is_empty() { parts.push(rest) }
+                continue;
+            }
+            parts.push(cell);
+        }
+        let Some(day) = day else { skipped += 1; continue };
+        let title = parts.join(" ").trim_matches(|c: char| matches!(c, '|' | ',' | ':' | '-' | ' ')).trim().to_string();
+        if title.is_empty() { skipped += 1; continue }
+        let (y, m, d) = crate::time::civil_from_days(day);
+        let (start, end, all_day) = match time {
+            Some((h, mi)) => {
+                let s = crate::time::local_to_unix(y, m, d, h, mi);
+                (s, s + 3600, false)
+            }
+            None => {
+                let s = crate::time::local_to_unix(y, m, d, 0, 0);
+                (s, s + 86_400 - 60, true)
+            }
+        };
+        events.push(Event {
+            id: uuid::Uuid::new_v4().to_string(),
+            title,
+            start,
+            end,
+            all_day,
+            color: 0,
+            done: false,
+            content: String::new(),
+            notes: String::new(),
+            reminder_before: None,
+        });
+    }
+    (events, skipped)
 }
 
 pub(crate) fn today_day() -> i64 {
@@ -171,6 +363,9 @@ fn month_of(day: i64) -> (i64, u32) {
     let (y, m, _) = crate::time::civil_from_days(day);
     (y, m)
 }
+
+/// The year a date without one belongs to (导入's `3月8日`).
+fn year_of(day: i64) -> i64 { crate::time::civil_from_days(day).0 }
 
 pub(crate) fn date_label(day: i64) -> String {
     let (y, m, d) = crate::time::civil_from_days(day);
@@ -326,7 +521,9 @@ fn holiday_of(day: i64) -> Option<&'static str> {
 
 impl Calendar {
     pub fn draft_open(&self) -> bool { self.draft.is_some() }
+    pub fn import_open(&self) -> bool { self.import.is_some() }
     pub fn close_draft(&mut self) { self.draft = None; }
+    pub fn close_import(&mut self) { self.import = None; }
     /// Previews and screenshots: show this day's month.
     pub fn show_day(&mut self, day: i64) { self.selected = day; self.cursor = month_of(day); }
 
@@ -407,6 +604,13 @@ impl Workspace {
             .hover(|s| s.bg(Theme::fill_hover()))
             .child(tr("今天", "Today"))
             .on_click(cx.listener(|w, _, _, cx| { let d = today_day(); w.calendar.selected = d; w.calendar.cursor = month_of(d); w.calendar.draft = None; cx.notify(); }));
+        // 导入: paste a list (or the assistant's JSON) into the calendar.
+        let import = div().id("cal-import").no_drag().h(px(28.)).px(px(9.)).flex().items_center().gap(px(5.)).rounded(px(8.)).cursor_pointer()
+            .when(self.calendar.import.is_some(), |d| d.bg(Theme::fill_hover()))
+            .hover(|s| s.bg(Theme::fill_hover()))
+            .child(icon("import", 15., Theme::icon()))
+            .child(div().text_size(px(theme::ui_font())).line_height(px(20.)).text_color(Theme::text_caption()).child(tr("导入", "Import")))
+            .on_click(cx.listener(|w, _, window, cx| w.open_calendar_import(window, cx)));
         // 日历 AI: the assistant plans days, so it lives beside 今天 rather than
         // in the note's header.
         let ai = div().id("cal-ai").no_drag().h(px(28.)).px(px(9.)).flex().items_center().gap(px(5.)).rounded(px(8.)).cursor_pointer()
@@ -425,6 +629,7 @@ impl Workspace {
             .child(div().ml(px(2.)).child(next))
             .child(div().ml(px(6.)).child(today))
             .child(div().flex_1())
+            .child(div().mr(px(8.)).child(import))
             // The panel is a fixed 320-wide column, which a phone's bottom panel
             // cannot take; the button is hidden there like the mini calendar.
             .when(!self.narrow, |d| d.child(div().mr(px(8.)).child(ai)));
@@ -774,7 +979,11 @@ impl Workspace {
 
     fn calendar_detail(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let header = div().flex_none().h(px(48.)).px(px(14.)).flex().items_center().justify_between()
-            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(tr("活动", "Activity")))
+            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(if self.calendar.import.is_some() {
+                tr("导入日程", "Import events")
+            } else {
+                tr("活动", "Activity")
+            }))
             // On a phone the switch and the close button live in the body below
             // (the panel header there does not take taps on this platform).
             .child(div().flex().items_center().gap(px(8.))
@@ -783,8 +992,10 @@ impl Workspace {
                     .child(div().id("cal-close").size(px(24.)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer()
                         .hover(|s| s.bg(Theme::fill_hover()))
                         .child(icon("x", 14., Theme::icon()))
-                        .on_click(cx.listener(|w, _, _, cx| { w.calendar.draft = None; cx.notify(); })))));
-        let body = if let Some(d) = &self.calendar.draft { self.calendar_draft(d, window, cx) } else { self.calendar_day_detail(cx) };
+                        .on_click(cx.listener(|w, _, _, cx| { w.calendar.draft = None; w.calendar.import = None; cx.notify(); })))));
+        let body = if let Some(i) = &self.calendar.import { self.calendar_import(i, cx) }
+            else if let Some(d) = &self.calendar.draft { self.calendar_draft(d, window, cx) }
+            else { self.calendar_day_detail(cx) };
         let card = div().flex_none().bg(theme::raised(Theme::bg_body())).flex().flex_col().overflow_hidden();
         let card = if self.narrow {
             // A definite height: a percentage here left the scroll body with an
@@ -803,7 +1014,7 @@ impl Workspace {
     fn calendar_detail_controls(&self, cx: &mut Context<Self>) -> Div {
         div().w_full().flex().items_center().justify_end().gap(px(8.))
             .child(self.calendar_mode_switch(cx))
-            .when(self.calendar.draft.is_some(), |d| d.child(
+            .when(self.calendar.draft.is_some() || self.calendar.import.is_some(), |d| d.child(
                 div().id("cal-close").size(px(24.)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer()
                     .hover(|s| s.bg(Theme::fill_hover()))
                     .child(icon("x", 14., Theme::icon()))
@@ -919,6 +1130,99 @@ impl Workspace {
     fn open_new_event(&mut self, day: i64, window: &mut Window, cx: &mut Context<Self>) {
         let start_min = self.calendar.next_event_start(day);
         self.open_draft(None, day, start_min, (start_min + 60).min(23 * 60 + 59), window, cx);
+    }
+
+    /// 导入: the right panel becomes a paste box. The parse is cheap, so the
+    /// preview is recomputed each frame and the button says how many will go in.
+    pub(crate) fn open_calendar_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = cx.new(|cx| {
+            let mut f = TextField::new(tr("2026-03-08 姓名生日", "2026-03-08 Birthday"), cx);
+            f.size = 12.;
+            f.line_height = 18.;
+            f.multiline = true;
+            f.wrap = true;
+            f
+        });
+        let handle = text.focus_handle(cx);
+        self.calendar.draft = None;
+        self.ai_open = false;
+        self.calendar.import = Some(Import { text, error: None });
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn apply_import(&mut self, cx: &mut Context<Self>) {
+        let Some(i) = &self.calendar.import else { return };
+        let (events, skipped) = parse_import(&i.text.read(cx).text, year_of(self.calendar.selected));
+        if events.is_empty() {
+            if let Some(i) = &mut self.calendar.import {
+                i.error = Some(tr("没有可导入的条目：每行至少要有日期和标题。", "Nothing to import: each line needs a date and a title.").into());
+            }
+            return cx.notify();
+        }
+        let n = events.len();
+        match self.calendar.add_events(events) {
+            Ok(_) => {
+                self.calendar.import = None;
+                let msg = if skipped > 0 {
+                    crate::localized_format!("已导入 {} 条，跳过 {} 条", "Imported {}; skipped {}", n, skipped)
+                } else {
+                    crate::localized_format!("已导入 {} 条", "Imported {}", n)
+                };
+                self.show_toast(&msg, cx);
+            }
+            Err(e) => {
+                if let Some(i) = &mut self.calendar.import {
+                    i.error = Some(format!("{}{e}", tr("保存失败：", "Could not save: ")).into());
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn calendar_import(&self, i: &Import, cx: &mut Context<Self>) -> Div {
+        let (events, skipped) = parse_import(&i.text.read(cx).text, year_of(self.calendar.selected));
+        let n = events.len();
+        let mut preview = div().flex().flex_col().gap(px(3.));
+        for e in events.iter().take(4) {
+            preview = preview.child(div().text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_caption()).truncate()
+                .child(format!("{} · {}", date_label(day_of(e.start)), e.title)));
+        }
+        if n > 4 {
+            preview = preview.child(div().text_size(px(11.)).text_color(Theme::text_placeholder())
+                .child(crate::localized_format!("还有 {} 条", "and {} more", n - 4)));
+        }
+        if skipped > 0 {
+            preview = preview.child(div().text_size(px(11.)).text_color(Theme::text_placeholder())
+                .child(crate::localized_format!("跳过 {} 行（找不到日期或标题）", "Skipped {} lines with no date or title", skipped)));
+        }
+        let run = div().id("cal-import-run").flex_1().h(px(28.)).flex().items_center().justify_center().rounded(px(7.))
+            .text_size(px(12.))
+            .when(n > 0, |d| d.cursor_pointer().bg(Theme::primary()).text_color(gpui::white())
+                .hover(|s| s.opacity(0.9))
+                .on_click(cx.listener(|w, _, _, cx| w.apply_import(cx))))
+            .when(n == 0, |d| d.bg(Theme::fill_hover()).text_color(Theme::text_placeholder()))
+            .child(if n > 0 {
+                crate::localized_format!("导入 {} 条", "Import {}", n)
+            } else {
+                tr("导入", "Import").to_string()
+            });
+        div().px(px(14.)).py(px(12.)).flex().flex_col().gap(px(10.))
+            .when(self.narrow, |d| d.child(self.calendar_detail_controls(cx)))
+            .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(Theme::text_caption())
+                .child(tr("每行一条：2026-03-08 生日。也接受 3月8日、03-08、表格行（| 1/2 | 姓名 |），或 AI 回复里的 JSON。",
+                    "One per line: 2026-03-08 Birthday. 3月8日, 03-08, table rows (| 1/2 | Name |) and the assistant's JSON also work.")))
+            .child(div().h(px(160.)).p(px(8.)).rounded(px(8.)).border_1().border_color(Theme::line_border())
+                .bg(Theme::fill_hover()).overflow_hidden().child(i.text.clone()))
+            .when_some(i.error.clone(), |d, e| d.child(div().text_size(px(11.)).text_color(Theme::danger()).child(e)))
+            .child(preview)
+            .child(div().flex().items_center().gap(px(8.))
+                .child(div().id("cal-import-cancel").h(px(28.)).px(px(12.)).flex().items_center().rounded(px(7.))
+                    .text_size(px(12.)).text_color(Theme::text_caption()).cursor_pointer()
+                    .hover(|s| s.bg(Theme::fill_hover()))
+                    .child(tr("取消", "Cancel"))
+                    .on_click(cx.listener(|w, _, _, cx| { w.calendar.import = None; cx.notify(); })))
+                .child(run))
     }
 
     fn open_new_event_at(&mut self, day: i64, start_min: u32, window: &mut Window, cx: &mut Context<Self>) {
@@ -1051,5 +1355,53 @@ impl Workspace {
         }
         self.calendar.draft = None;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::{parse_import, year_of};
+
+    fn civil(e: &super::Event) -> (i64, u32, u32) { crate::time::civil_from_days(super::day_of(e.start)) }
+
+    /// 导入 reads the shapes a note or the assistant hands over: ISO lines,
+    /// `3月8日`, `03-08`, markdown table rows, and a JSON block.
+    #[test]
+    fn reads_pasted_lists() {
+        let year = 2026;
+        let (e, skipped) = parse_import("2026-03-08 陈美蓉生日\n3月8日 复查\n03-08,李彬生日", year);
+        assert_eq!(e.len(), 3, "three dates");
+        assert_eq!(skipped, 0);
+        assert_eq!(e[0].title, "陈美蓉生日");
+        assert_eq!(civil(&e[0]), (2026, 3, 8));
+        assert!(e[0].all_day);
+        assert_eq!(e[1].title, "复查");
+        assert_eq!(civil(&e[1]), (2026, 3, 8), "a bare month-day uses the shown year");
+        assert_eq!(e[2].title, "李彬生日");
+
+        // A markdown table: header and rule are skipped, rows become events.
+        let table = "| 日期 | 姓名 | 营业部 |\n|---|---|---|\n| 1/2 | 陈美蓉 | 钦州 |\n| 1/5 | 刘夏冰 | 廖欣欣部 |";
+        let (e, _) = parse_import(table, year);
+        assert_eq!(e.len(), 2);
+        assert_eq!(civil(&e[0]), (2026, 1, 2));
+        assert_eq!(e[0].title, "陈美蓉 钦州");
+
+        // A time makes it a timed event; a line without a date is skipped.
+        let (e, skipped) = parse_import("2026-03-08 09:30 项目周会\n这一行没有日期", year);
+        assert_eq!(e.len(), 1);
+        assert_eq!(skipped, 1);
+        assert!(!e[0].all_day);
+        assert_eq!(e[0].end - e[0].start, 3600);
+        assert_eq!(e[0].title, "项目周会");
+
+        // The assistant's JSON goes through the same reader as 加入日程.
+        let json = "整理好了：\n```json\n{\"events\":[{\"title\":\"生日\",\"date\":\"2026-01-02\",\"all_day\":true}]}\n```";
+        let (e, _) = parse_import(json, year);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].title, "生日");
+
+        let (e, _) = parse_import("没有日期也没有内容", 2026);
+        assert!(e.is_empty());
+        assert_eq!(year_of(crate::time::days_from_civil(2026, 3, 8)), 2026);
     }
 }

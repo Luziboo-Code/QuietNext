@@ -165,18 +165,7 @@ impl Workspace {
             self.show_toast(tr("回复里没有可以加入的日程", "That reply has no events to add"), cx);
             return;
         }
-        let events: Vec<crate::calendar::Event> = proposed.into_iter().map(|p| crate::calendar::Event {
-            id: uuid::Uuid::new_v4().to_string(),
-            title: p.title,
-            start: p.start,
-            end: p.end,
-            all_day: p.all_day,
-            color: 0,
-            done: false,
-            content: String::new(),
-            notes: String::new(),
-            reminder_before: None,
-        }).collect();
+        let events: Vec<crate::calendar::Event> = proposed.into_iter().map(crate::calendar::event_from).collect();
         match self.calendar.add_events(events) {
             Ok(n) => self.show_toast(&crate::localized_format!("已加入 {} 个日程", "Added {} events", n), cx),
             Err(e) => self.show_toast_kind(ui::ToastKind::Error, &format!("{}{e}", tr("保存失败：", "Could not save: ")), cx),
@@ -486,7 +475,9 @@ impl Workspace {
                 {\"events\":[{\"title\":\"项目周会\",\"date\":\"2026-01-06\",\"start\":\"10:00\",\"end\":\"11:00\",\"all_day\":false}]}。\
                 日期为本地日期，start/end 为本地时间（可省略 end，默认一小时），all_day 为 true 时只用 date。\
                 日期必须能由今天推算出来；只列用户要求的事。\
-                需要整理的资料若已在上文随文档给出，就直接从中提取，不要再向用户索要同一份内容。");
+                需要整理的资料若已在上文随文档给出，就直接从中提取，不要再向用户索要同一份内容。\
+                本应用会把这段 JSON 变成「加入日程」按钮，用户点一次即写入日历；因此不要说「无法写入系统日历」。\
+                条目较多时只给 JSON，不要用表格或正文逐条罗列。");
         }
         let mut messages: Vec<(String, String)> = vec![("system".to_string(), system)];
         // The whole conversation: an answer that must not lose what was said

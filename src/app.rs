@@ -2929,6 +2929,7 @@ impl Render for Workspace {
                 }
                 // Esc closes the event editor; the calendar stays open.
                 if ev.keystroke.key == "escape" && w.view == View::Calendar {
+                    if w.calendar.import_open() { w.calendar.close_import(); cx.stop_propagation(); cx.notify(); return }
                     if w.calendar.draft_open() { w.calendar.close_draft(); cx.stop_propagation(); cx.notify(); }
                     return;
                 }
