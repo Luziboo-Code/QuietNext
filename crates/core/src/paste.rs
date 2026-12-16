@@ -630,6 +630,16 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Our Markdown save percent-escapes a local path's spaces and parentheses
+/// (`%20`, `%28`, `%29`); a URL keeps whatever escapes it came with.
+fn decode_local(src: &str) -> String {
+    if src.contains("://") || src.starts_with("data:") {
+        src.to_string()
+    } else {
+        percent_decode(src)
+    }
+}
+
 fn width_px(n: &Handle) -> Option<f32> {
     let st = style(n);
     let v = st.iter().find(|(k, _)| k == "width").map(|(_, v)| v.clone()).or_else(|| attr(n, "width"))?;
@@ -1109,12 +1119,12 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
         // is an attachment written by our own Markdown save: it comes back as
         // a file card, not as a link to retype.
         if off.file && let Some((name, src, view)) = file_link_line(body) {
-            let f = crate::model::FileBlock { src_kind: "path".into(), src: src.to_string(), name: name.to_string(), view };
+            let f = crate::model::FileBlock { src_kind: "path".into(), src: decode_local(src), name: name.to_string(), view };
             out.push(Block::new(BlockKind::File(f), RichText::default()));
             i += 1;
             continue;
         }
-        if off.file && let Some((alt, src, width)) = image_line(body).map(|(a, s)| (md_inline(a).text, s.to_string(), None)).or_else(|| html_image_line(body)) {
+        if off.file && let Some((alt, src, width)) = image_line(body).map(|(a, s)| (md_inline(a).text, decode_local(s), None)).or_else(|| html_image_line(body)) {
             let caption = (off.alt && !alt.is_empty()).then_some(alt);
             let mut b = Block::new(
                 BlockKind::Image { src_kind: "src".into(), src, width, height: None, caption, crop: None },

@@ -239,7 +239,7 @@ impl Writer<'_> {
         }
         let dir = self.opts.assets.filter(|_| file.src_kind == "path")?;
         let link = self.image(&file.src, dir);
-        (!link.is_empty()).then(|| link.replace(' ', "%20").replace(')', "%29").replace('(', "%28"))
+        (!link.is_empty()).then(|| link_target(&link))
     }
 
     /// A source as the file being written should say it: relative to the
@@ -324,9 +324,10 @@ impl Writer<'_> {
     }
 }
 
-/// A link target that survives the parser: spaces and parentheses escaped.
+/// A link target that survives the parser: spaces and parentheses escaped, and
+/// `%` first so a literal `%20` in a name is not read back as a space.
 fn link_target(s: &str) -> String {
-    s.replace(' ', "%20").replace('(', "%28").replace(')', "%29")
+    s.replace('%', "%25").replace(' ', "%20").replace('(', "%28").replace(')', "%29")
 }
 
 /// Splits off a leading YAML front matter block (`---` … `---`), kept
@@ -993,6 +994,27 @@ mod tests {
             let got = back.blocks.iter().find_map(|b| match &b.kind { BlockKind::File(f) => Some(f.view), _ => None });
             assert_eq!(got, Some(view), "{out}");
         }
+        crate::vfs::remove_dir_all(root).unwrap();
+    }
+
+    /// A path with spaces and parentheses is percent-escaped in the link, and
+    /// must come back literal: a file whose name holds `%20` after a save is a
+    /// file the viewer cannot find.
+    #[test]
+    fn an_attachment_path_with_spaces_and_parentheses_round_trips() {
+        let root = crate::vfs::temp_dir().join(format!("quiet-attach-space-{}", uuid::Uuid::new_v4()));
+        let dir = ".assets/files/14e719f2";
+        let name = "鑫恒盈（A款）-利益演示器-保护版(Crack） - Copy.xlsx";
+        crate::vfs::create_dir_all(root.join(dir)).unwrap();
+        crate::vfs::write(root.join(dir).join(name), b"xlsx").unwrap();
+        let f = FileBlock { src_kind: "path".into(), src: format!("{dir}/{name}"), name: name.into(), view: FileView::Preview };
+        let doc = Document { blocks: vec![Block::new(BlockKind::File(f), RichText::default())], ..Default::default() };
+        let out = write_file(&doc, "", None);
+        assert!(out.contains("%28Crack") && out.contains("%20-%20Copy"), "{out}");
+        let back = parse_file(&out, "t", None);
+        let got = back.blocks.iter().find_map(|b| match &b.kind { BlockKind::File(f) => Some(f.clone()), _ => None }).expect("a file block");
+        assert_eq!(got.src, format!("{dir}/{name}"), "the saved path is decoded back to the real name");
+        assert_eq!(got.view, FileView::Preview);
         crate::vfs::remove_dir_all(root).unwrap();
     }
 
