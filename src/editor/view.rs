@@ -1654,6 +1654,28 @@ impl Editor {
         self.goal_x = Some(goal);
     }
 
+    /// PageUp/PageDown: the caret crosses one screenful of rows, keeping its
+    /// column, so a long note is read through at page speed.
+    fn move_page(&mut self, down: bool, extend: bool) {
+        // A page is as many rows as the pane shows at the caret block's line
+        // height; the caret stops at either end of the document.
+        let vh = f32::from(self.list.viewport_bounds().size.height).max(1.);
+        let h = self.core.sel.head;
+        let lh = self
+            .cache
+            .borrow()
+            .get(&h.block)
+            .map(|l| f32::from(l.line_height))
+            .filter(|l| *l > 1.)
+            .unwrap_or(24.);
+        let rows = ((vh / lh).floor() as usize).clamp(1, 80);
+        for _ in 0..rows {
+            let before = self.core.sel.head;
+            self.move_v(down, extend);
+            if self.core.sel.head == before { break }
+        }
+    }
+
     fn line_edge(&mut self, end: bool, extend: bool) {
         let h = self.core.sel.head;
         let (o, at_row_end) = {
@@ -1858,6 +1880,50 @@ impl Editor {
         self.list_menu_key(ListKey::CloseAndPass, window, cx);
         self.goal_x = None;
         self.line_edge(true, true);
+        self.changed(window, cx);
+    }
+
+    fn on_page_up(&mut self, _: &k::PageUp, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard(window, cx) {
+            return;
+        }
+        self.list_menu_key(ListKey::CloseAndPass, window, cx);
+        if !self.core.in_block_mode() {
+            self.move_page(false, false);
+        }
+        self.changed(window, cx);
+    }
+
+    fn on_page_down(&mut self, _: &k::PageDown, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard(window, cx) {
+            return;
+        }
+        self.list_menu_key(ListKey::CloseAndPass, window, cx);
+        if !self.core.in_block_mode() {
+            self.move_page(true, false);
+        }
+        self.changed(window, cx);
+    }
+
+    fn on_select_page_up(&mut self, _: &k::SelectPageUp, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard(window, cx) {
+            return;
+        }
+        self.list_menu_key(ListKey::CloseAndPass, window, cx);
+        if !self.core.in_block_mode() {
+            self.move_page(false, true);
+        }
+        self.changed(window, cx);
+    }
+
+    fn on_select_page_down(&mut self, _: &k::SelectPageDown, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard(window, cx) {
+            return;
+        }
+        self.list_menu_key(ListKey::CloseAndPass, window, cx);
+        if !self.core.in_block_mode() {
+            self.move_page(true, true);
+        }
         self.changed(window, cx);
     }
 
@@ -2599,6 +2665,10 @@ impl Editor {
             .on_action(guard(cx, Self::on_line_end))
             .on_action(guard(cx, Self::on_select_line_start))
             .on_action(guard(cx, Self::on_select_line_end))
+            .on_action(guard(cx, Self::on_page_up))
+            .on_action(guard(cx, Self::on_page_down))
+            .on_action(guard(cx, Self::on_select_page_up))
+            .on_action(guard(cx, Self::on_select_page_down))
             .on_action(guard(cx, Self::on_doc_start))
             .on_action(guard(cx, Self::on_doc_end))
             .on_action(guard(cx, Self::on_select_to_doc_start))
