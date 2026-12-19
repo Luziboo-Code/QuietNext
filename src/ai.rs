@@ -175,24 +175,53 @@ pub fn docs_in_reply(text: &str) -> Vec<(String, String)> {
     vec![]
 }
 
-/// 引用文档: replies split into sections by title — `## 标题` followed by its
-/// body until the next heading that names another picked document. A heading
-/// that matches no title stays part of the body, so a rewrite may keep its own
-/// subheadings. The fallback for models that ignore the `docs` JSON.
+/// 引用文档: replies split into sections by title. A line that is *only* a
+/// picked document's title — with or without `##`, `**`, `《》`, `【】`,
+/// 「」 or a `1.` / `一、` number in front — starts that document's section;
+/// the body runs until the next such line. A `#`-heading that names no picked
+/// document stays inside the body, so a rewrite may keep its own subheadings.
+/// The fallback for models that ignore the `docs` JSON.
 pub fn sections_in_reply(text: &str, titles: &[String]) -> Vec<(String, String)> {
-    let norm = |s: &str| s.trim().trim_matches(|c: char| matches!(c, '#' | '*' | '《' | '》' | '「' | '」' | ' ')).to_string();
+    let norm = |s: &str| -> String {
+        let mut t = s.trim();
+        // A leading number: `1.` `1、` `1)` or `一、`.
+        let mut idx = 0usize;
+        let mut count = 0usize;
+        for (i, c) in t.char_indices() {
+            if count < 2 && (c.is_ascii_digit() || "一二三四五六七八九十".contains(c)) {
+                count += 1;
+                idx = i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if count > 0 {
+            let rest = t[idx..].trim_start_matches(['.', '、', ')', '．', ' ']);
+            if rest.len() < t.len() && !rest.is_empty() { t = rest }
+        }
+        t.trim_matches(|c: char| matches!(c, '#' | '*' | '《' | '》' | '「' | '」' | '【' | '】' | ' ' | '\t' | ':' | '：'))
+            .trim().to_string()
+    };
+    let find = |line: &str| -> Option<String> {
+        let t = line.trim();
+        if t.is_empty() { return None }
+        let head = norm(t);
+        if head.is_empty() { return None }
+        // Exact title wins; a `#` heading that contains a title also counts.
+        if let Some(m) = titles.iter().find(|x| norm(x) == head) { return Some(m.clone()) }
+        let hashes = t.chars().take_while(|c| *c == '#').count();
+        if hashes > 0 && let Some(m) = titles.iter().find(|x| { let n = norm(x); !n.is_empty() && head.contains(&n) }) {
+            return Some(m.clone())
+        }
+        None
+    };
     let mut out: Vec<(String, String)> = vec![];
     let mut cur: Option<(String, Vec<&str>)> = None;
     for line in text.lines() {
-        let t = line.trim_start();
-        let hashes = t.chars().take_while(|c| *c == '#').count();
-        if (1..=3).contains(&hashes) && !t[hashes..].trim().is_empty() {
-            let head = norm(&t[hashes..]);
-            if let Some(matched) = titles.iter().find(|x| { let n = norm(x); n == head || head.contains(&n) }) {
-                if let Some((title, body)) = cur.take() { out.push((title, body.join("\n").trim().to_string())) }
-                cur = Some((matched.clone(), vec![]));
-                continue;
-            }
+        if let Some(title) = find(line) {
+            if let Some((t, body)) = cur.take() { out.push((t, body.join("\n").trim().to_string())) }
+            cur = Some((title, vec![]));
+            continue;
         }
         if let Some((_, body)) = cur.as_mut() { body.push(line) }
     }
@@ -688,6 +717,8 @@ impl Workspace {
                 title 必须与上面引用的文档标题一字不差；\
                 二是为每篇文档单独起一个「## 原文档标题」小节，正文紧跟其下（小节内可再用 ### 小标题）。\
                 应用会据此分别替换对应文档。若用户要整体替换当前文档，直接给出改写后的全文即可。");
+            system.push_str("\n\n注意：只要引用了多篇文档，你的回答必须逐篇分开（每篇都要有它自己的「## 原文档标题」小节或 docs 条目），\
+                不能把几篇的内容混写成连续的一段话，否则应用无法把结果写回各自的文档。");
         }
         if calendar {
             system.push_str(&format!("\n\n今天是 {}。", crate::calendar::date_label(crate::calendar::today_day())));
@@ -1190,6 +1221,16 @@ mod tests {
         assert_eq!(out[1].0, "第二篇");
         assert_eq!(out[1].1, "正文二\n## 别的标题\n被忽略");
         assert!(super::sections_in_reply("没有小节的文章\n## 无关\n内容", &titles).is_empty());
+        // Bold, 书名号, 【】 and numbered lines name a section just as well.
+        let alt = "**第一篇**\n甲\n《第二篇》\n乙";
+        let out = super::sections_in_reply(alt, &titles);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].1, "甲");
+        assert_eq!(out[1].0, "第二篇");
+        let num = "1. 第一篇\n一\n2. 第二篇\n二";
+        let out = super::sections_in_reply(num, &titles);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].1, "二");
     }
 
     /// 引用文档 rewrites come back as a `docs` array; a reply without one
