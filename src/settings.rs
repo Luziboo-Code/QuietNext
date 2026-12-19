@@ -414,7 +414,7 @@ pub(crate) fn watch_themes(cx: &mut Context<Workspace>) {
 // ---- the view
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Page { #[default] General, Appearance, Templates, Review, Ai, Sync, Shortcuts, Random, Daily, Library, About }
+pub enum Page { #[default] General, Appearance, Templates, Review, Ai, Sync, Shortcuts, Random, Daily, Library, Plugins, About }
 
 impl Page {
     fn title(self) -> &'static str {
@@ -429,6 +429,7 @@ impl Page {
             Page::Random => tr("随机打开", "Random"),
             Page::Daily => tr("每日", "Daily"),
             Page::Library => tr("文档库", "Documents"),
+            Page::Plugins => tr("插件", "Plugins"),
             Page::About => tr("关于", "About"),
         }
     }
@@ -446,13 +447,14 @@ impl Page {
             Page::Random => "shuffle",
             Page::Daily => "calendar",
             Page::Library => "library-stack",
+            Page::Plugins => "batch",
             Page::About => "info",
         }
     }
 }
 
 /// The sidebar list, one evenly spaced run; `None` is 回收站 (its own view).
-const NAV: [Option<Page>; 12] = [Some(Page::General), Some(Page::Appearance), Some(Page::Templates), Some(Page::Review), Some(Page::Ai), Some(Page::Sync), Some(Page::Shortcuts), Some(Page::Random), Some(Page::Daily), Some(Page::Library), None, Some(Page::About)];
+const NAV: [Option<Page>; 13] = [Some(Page::General), Some(Page::Appearance), Some(Page::Templates), Some(Page::Review), Some(Page::Ai), Some(Page::Sync), Some(Page::Shortcuts), Some(Page::Random), Some(Page::Daily), Some(Page::Library), None, Some(Page::Plugins), Some(Page::About)];
 
 // ---- controls (switch on the accent, 30pt buttons, grouped rows)
 
@@ -473,7 +475,7 @@ pub(crate) fn caption(t: &'static str) -> Div {
 }
 
 /// One setting: title and an optional description on the left, the control on the right.
-fn row(title: impl Into<SharedString>, desc: Option<SharedString>, control: impl IntoElement) -> Div {
+pub(crate) fn row(title: impl Into<SharedString>, desc: Option<SharedString>, control: impl IntoElement) -> Div {
     // Wrapping: on a phone (or with longer labels) the control drops below the
     // text instead of squeezing it to a one-letter-wide column.
     div().w_full().min_h(px(48.)).px(px(16.)).py(px(10.)).flex().flex_wrap().items_center().justify_between().gap(px(24.))
@@ -1155,6 +1157,7 @@ impl Workspace {
             Page::Random => self.random_page(cx),
             Page::Daily => self.daily_page(cx),
             Page::Library => self.library_page(cx),
+            Page::Plugins => self.plugins_page(cx),
             Page::About => self.about_page(cx),
         };
         div().flex_1().min_w_0().h_full().flex().flex_col().bg(Theme::bg_body()).text_color(Theme::text()).font_family(theme::ui_family())

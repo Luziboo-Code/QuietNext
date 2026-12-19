@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 // The glob would bring gpui's own `#[gpui::test]` into scope and clash with
 // `#[test]` in the tests module, so the names the UI needs are listed.
-use gpui::{AnyElement, Context, Div, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, Entity, SharedString, Window, div, prelude::*, px};
 
 pub const BILIBILI: &str = "bilibili-subs";
 
@@ -16,7 +16,6 @@ pub struct Plugin {
     pub id: &'static str,
     pub name: &'static str,
     pub desc: &'static str,
-    pub icon: &'static str,
 }
 
 /// Every plugin, in the order the 插件 page lists them.
@@ -28,7 +27,6 @@ pub fn all() -> Vec<Plugin> {
             "粘贴 B 站视频链接，提取视频字幕并新建为一篇文档。字幕需要登录才能读取，请填写一次 Cookie。",
             "Paste a Bilibili video link to pull its subtitles into a new document. Subtitles need a signed-in session, so fill in your cookie once.",
         ),
-        icon: "batch",
     }]
 }
 
@@ -351,45 +349,28 @@ pub fn fetch(_input: &str, _cookie: &str) -> Result<(String, String), String> {
 }
 
 impl crate::app::Workspace {
-    /// 插件: every plugin as a card with a switch; an enabled one shows its form.
-    pub(crate) fn render_plugins(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let title = div().text_size(px(20.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD)
-            .child(crate::settings::tr("插件", "Plugins"));
-        let header = crate::trash::page_header_with(self, div().w_full().flex().items_center().child(title), 26., cx);
-        let mut col = div().w_full().flex().flex_col().gap(px(18.));
+    /// 设置 › 插件: a row per plugin with its switch (like Obsidian's plugin
+    /// page), then the settings of the plugins that are on.
+    pub(crate) fn plugins_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tr = crate::settings::tr;
+        let mut rows = vec![];
         for p in all() {
-            col = col.child(self.plugin_card(p, cx));
+            let id = p.id;
+            let on = enabled(id);
+            let switch: SharedString = format!("plugin-switch-{id}").into();
+            let switch = crate::settings::switch(switch, on)
+                .on_click(cx.listener(move |w, _, _, cx| w.toggle_plugin(id, cx)));
+            rows.push(crate::settings::row(p.name, Some(p.desc.into()), switch).into_any_element());
         }
-        div().flex_1().min_w_0().h_full().flex().flex_col().bg(crate::theme::Theme::bg_body())
-            .font_family(crate::theme::ui_family()).text_color(crate::theme::Theme::text())
-            .child(header)
-            .child(div().id("plugins-scroll").flex_1().min_h_0().overflow_y_scroll()
-                .child(div().w_full().flex().flex_col().items_center().px(px(32.)).pt(px(8.)).pb(px(48.))
-                    .child(div().w_full().max_w(px(680.)).child(col))))
-            .into_any_element()
-    }
-
-    fn plugin_card(&self, p: Plugin, cx: &mut Context<Self>) -> Div {
-        use crate::theme::Theme;
-        let on = enabled(p.id);
-        let id = p.id;
-        let switch_id: SharedString = format!("plug-switch-{id}").into();
-        let row = div().w_full().px(px(16.)).py(px(12.)).flex().items_center().gap(px(12.))
-            .child(div().size(px(34.)).flex_none().rounded(px(9.)).bg(Theme::fill_hover()).flex().items_center().justify_center()
-                .child(crate::ui::icon(p.icon, 18., Theme::icon())))
-            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(p.name))
-                .child(div().text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption()).child(p.desc)))
-            .child(crate::settings::switch(switch_id, on)
-                .on_click(cx.listener(move |w, _, _, cx| w.toggle_plugin(id, cx))));
-        let card = div().w_full().rounded(px(12.)).border_1().border_color(Theme::line_border())
-            .bg(crate::theme::raised(Theme::bg_body())).overflow_hidden().flex().flex_col().child(row);
-        if on && id == BILIBILI {
-            card.child(div().border_t_1().border_color(Theme::line_border()).px(px(16.)).py(px(14.)).flex().flex_col()
-                .child(self.bilibili_form(cx)))
-        } else {
-            card
+        let mut col = div().w_full().flex().flex_col().gap(px(28.)).child(crate::settings::group(None, rows));
+        if enabled(BILIBILI) {
+            col = col.child(div().w_full().flex().flex_col().gap(px(8.))
+                .child(crate::settings::caption(tr("B 站字幕设置", "Bilibili subtitle settings")))
+                .child(div().w_full().rounded(px(12.)).border_1().border_color(crate::theme::Theme::line_border())
+                    .bg(crate::theme::raised(crate::theme::Theme::bg_body())).px(px(16.)).py(px(14.))
+                    .child(self.bilibili_form(cx))));
         }
+        col.into_any_element()
     }
 
     fn bilibili_form(&self, cx: &mut Context<Self>) -> Div {

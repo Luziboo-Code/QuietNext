@@ -223,7 +223,6 @@ pub enum View {
     Settings,
     Calendar,
     Review,
-    Plugins,
     #[allow(dead_code)]
     Vault,
 }
@@ -2861,7 +2860,6 @@ impl Render for Workspace {
             View::Settings => self.render_settings(cx),
             View::Calendar => self.render_calendar(window, cx),
             View::Review => self.render_review(window, cx),
-            View::Plugins => self.render_plugins(cx),
             View::Vault => self.render_vault_page(window, cx),
         };
         let move_dlg = self.render_move_dialog(cx);

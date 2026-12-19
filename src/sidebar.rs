@@ -151,12 +151,11 @@ impl Workspace {
             .child(div().flex_1())
             .children(crate::settings::update_pill(cx));
 
-        // The nav is 主页, 日历, 复习 and 插件: 36px items, a blue tint when selected.
+        // The nav is 主页, 日历 and 复习: 36px items, a blue tint when selected.
         // Its icon column (x 17) is shared with 搜索 and the doc rows.
         let home_on = self.view == View::Home;
         let cal_on = self.view == View::Calendar;
         let rev_on = self.view == View::Review;
-        let plug_on = self.view == View::Plugins;
         let nav_row = |id: &'static str, glyph: &'static str, label: &'static str, on: bool, view: View, cx: &mut Context<Self>| {
             div()
                 .id(id)
@@ -184,8 +183,7 @@ impl Workspace {
         let nav = div().flex_none().pt(px(4.)).pb(px(4.)).px(px(SB_X)).flex().flex_col().gap(px(ROW_GAP))
             .child(nav_row("nav-home", "home", crate::settings::tr("主页", "Home"), home_on, View::Home, cx))
             .child(nav_row("nav-calendar", "calendar", crate::settings::tr("日历", "Calendar"), cal_on, View::Calendar, cx))
-            .child(nav_row("nav-review", "review", crate::settings::tr("复习", "Review"), rev_on, View::Review, cx))
-            .child(nav_row("nav-plugins", "batch", crate::settings::tr("插件", "Plugins"), plug_on, View::Plugins, cx));
+            .child(nav_row("nav-review", "review", crate::settings::tr("复习", "Review"), rev_on, View::Review, cx));
 
         let mut list = div().flex().flex_col().px(px(SB_X)).pb(px(8.));
         // Pinned docs are shortcuts: they stay in 我的文档 too.
