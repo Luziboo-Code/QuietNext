@@ -454,6 +454,13 @@ pub struct Workspace {
     /// The picker's search box and the folders whose children are folded.
     pub ai_pick_query: Entity<TextField>,
     pub ai_pick_shut: std::collections::HashSet<String>,
+    /// false: the merged reply replaces the current note; true: each picked
+    /// note is sent on its own and replaced in place.
+    pub ai_mode_each: bool,
+    /// The send in flight merges the picked notes and writes back on its own.
+    pub ai_auto_whole: bool,
+    /// Progress line while a per-note batch is running.
+    pub ai_status: Option<SharedString>,
     pub ai_busy: bool,
     pub ai_error: Option<SharedString>,
     pub ai_scroll: ScrollHandle,
@@ -1150,6 +1157,9 @@ impl Workspace {
             ai_pick: false,
             ai_pick_query,
             ai_pick_shut: std::collections::HashSet::new(),
+            ai_mode_each: false,
+            ai_auto_whole: false,
+            ai_status: None,
             ai_busy: false,
             ai_error: None,
             ai_scroll: ScrollHandle::new(),

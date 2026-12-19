@@ -266,11 +266,8 @@ impl Workspace {
                 self.entries.iter().any(|e| &e.id == *id && crate::settings::display_title(&e.title) == title)
             }).cloned();
             let Some(id) = id else { missed += 1; continue };
-            let Ok(old) = self.store.load(&id) else { missed += 1; continue };
-            let mut doc = crate::markdown::parse_file(&content, "", None);
-            doc.title = old.title;
-            match self.store.save(&id, &doc) {
-                Ok(_) => done += 1,
+            match self.replace_doc_body(&id, &content) {
+                Ok(()) => done += 1,
                 Err(_) => missed += 1,
             }
         }
@@ -677,6 +674,15 @@ impl Workspace {
             return;
         }
         self.ai_input.update(cx, |f, cx| f.set_text("", cx));
+        // 引用文档: what the picked notes get depends on the mode chosen before
+        // sending. 分别替换 sends each note on its own and replaces it in place;
+        // 整体替换 sends one merged request and replaces the current note when
+        // the reply arrives. The calendar view only reads them, never writes.
+        let picked = if self.view == crate::app::View::Calendar { Vec::new() } else { self.ai_extra_doc_ids() };
+        if self.ai_mode_each && !picked.is_empty() {
+            return self.ai_send_each(text, base, model, key, window, cx);
+        }
+        self.ai_auto_whole = !picked.is_empty();
         self.ai_messages.push(Msg { role: Role::User, text });
         let calendar = self.view == crate::app::View::Calendar;
         // 日历 AI: the assistant plans days instead of paragraphs.
@@ -712,13 +718,8 @@ impl Workspace {
             system.push_str(&format!("\n\n用户另外引用的文档《{title}》的内容：\n{body}"));
         }
         if !extras.is_empty() {
-            system.push_str("\n\n若用户要求改写这些引用的文档，请按文档分别输出，两种形式都可以：\
-                一是在回答的最后给出一个 JSON 代码块：{\"docs\":[{\"title\":\"原文档的标题\",\"content\":\"改写后的 Markdown 正文\"}]}，\
-                title 必须与上面引用的文档标题一字不差；\
-                二是为每篇文档单独起一个「## 原文档标题」小节，正文紧跟其下（小节内可再用 ### 小标题）。\
-                应用会据此分别替换对应文档。若用户要整体替换当前文档，直接给出改写后的全文即可。");
-            system.push_str("\n\n注意：只要引用了多篇文档，你的回答必须逐篇分开（每篇都要有它自己的「## 原文档标题」小节或 docs 条目），\
-                不能把几篇的内容混写成连续的一段话，否则应用无法把结果写回各自的文档。");
+            system.push_str("\n\n用户引用了多篇文档，并会把你的回答整体写入当前文档。\
+                请直接输出最终文档的完整正文（Markdown），不要输出 JSON、不要按文档标题分节，也不要额外解释。");
         }
         if calendar {
             system.push_str(&format!("\n\n今天是 {}。", crate::calendar::date_label(crate::calendar::today_day())));
@@ -759,19 +760,116 @@ impl Workspace {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            let _ = this.update_in(cx, |w, _, cx| {
+            let _ = this.update_in(cx, |w, window, cx| {
                 w.ai_busy = false;
                 match result {
                     Ok(text) if text.trim().is_empty() => w.ai_error = Some(tr("AI 没有返回内容", "The AI returned nothing").into()),
                     Ok(text) => {
                         w.ai_messages.push(Msg { role: Role::Assistant, text });
                         w.ai_scroll.scroll_to_bottom();
+                        // 整体替换: with notes picked, the merged answer goes
+                        // straight into the current note (one undo step).
+                        if w.ai_auto_whole {
+                            w.ai_auto_whole = false;
+                            let idx = w.ai_messages.len() - 1;
+                            w.ai_replace_doc(idx, window, cx);
+                        }
                     }
                     Err(e) => w.ai_error = Some(e.trim_start_matches(REASONING_ONLY).to_string().into()),
                 }
                 cx.notify();
             });
         }).detach();
+    }
+
+    /// 分别替换: one request per picked note, each answer written back to its
+    /// own note. Run one after another so a long selection never fires a
+    /// burst of requests; the composer shows which note is in flight.
+    fn ai_send_each(&mut self, text: String, base: String, model: String, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.ai_extra_doc_ids();
+        let skill = self.ai_skill.as_ref().map(|s| s.body.clone());
+        let docs: Vec<(String, String, String)> = ids.iter().filter_map(|id| {
+            let title = self.entries.iter().find(|e| e.id == *id).map(|e| crate::settings::display_title(&e.title)).unwrap_or_default();
+            let body = self.store.load(id).ok()?.plain_text();
+            (!body.trim().is_empty()).then(|| (id.clone(), title, body))
+        }).collect();
+        if docs.is_empty() {
+            self.ai_error = Some(tr("所选文档都是空的，没有可处理的内容", "The picked notes are empty").into());
+            return cx.notify();
+        }
+        self.ai_input.update(cx, |f, cx| f.set_text("", cx));
+        self.ai_messages.push(Msg { role: Role::User, text: text.clone() });
+        self.ai_busy = true;
+        self.ai_error = None;
+        self.ai_menu = None;
+        self.ai_pick = false;
+        self.ai_status = Some(crate::localized_format!("正在逐篇处理 0/{}…", "Processing 0/{}…", docs.len()).into());
+        self.ai_scroll.scroll_to_bottom();
+        cx.notify();
+        let total = docs.len();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut done: Vec<String> = vec![];
+            let mut failed: Vec<String> = vec![];
+            for (idx, (id, title, body)) in docs.into_iter().enumerate() {
+                let _ = this.update_in(cx, |w, _, cx| {
+                    w.ai_status = Some(crate::localized_format!("正在逐篇处理 {}/{}：《{}》…", "Processing {}/{}: {}…", idx + 1, total, title).into());
+                    cx.notify();
+                });
+                let (base, key, model, text, skill, title_c) = (base.clone(), key.clone(), model.clone(), text.clone(), skill.clone(), title.clone());
+                let work = cx.background_executor().spawn(async move {
+                    let mut system = String::from("你是 QuietNext 笔记应用内的 AI 写作助手。按用户要求处理下面这篇文档，直接输出处理后的完整正文（Markdown），不要包含文档标题、不要分节、不要额外解释。");
+                    if let Some(s) = skill { system.push_str("\n\n请严格遵循以下技能说明：\n"); system.push_str(&s); }
+                    system.push_str(&format!("\n\n文档《{title_c}》的内容：\n{body}"));
+                    let messages = vec![("system".to_string(), system), ("user".to_string(), text)];
+                    match complete(&base, &key, &model, &messages, 0.5, 8192) {
+                        Err(e) if is_reasoning_only(&e) => complete(&base, &key, &model, &messages, 0.5, 16384),
+                        other => other,
+                    }
+                });
+                match work.await {
+                    Ok(reply) if !reply.trim().is_empty() => {
+                        let ok = this.update_in(cx, |w, _, cx| {
+                            let ok = w.replace_doc_body(&id, &reply).is_ok();
+                            if ok { w.entries = w.store.list(); w.sort(); }
+                            cx.notify();
+                            ok
+                        }).unwrap_or(false);
+                        if ok { done.push(title) } else { failed.push(title) }
+                    }
+                    Ok(_) => failed.push(format!("{title}（空回复）")),
+                    Err(e) => failed.push(format!("{title}（{}）", e.lines().next().unwrap_or("失败"))),
+                }
+            }
+            let _ = this.update_in(cx, |w, _, cx| {
+                w.ai_busy = false;
+                w.ai_status = None;
+                let names = |v: &[String]| {
+                    let mut s: Vec<String> = v.iter().take(6).cloned().collect();
+                    if v.len() > 6 { s.push(format!("等 {} 篇", v.len())) }
+                    s.join("、")
+                };
+                let summary = if failed.is_empty() {
+                    crate::localized_format!("已分别替换 {} 篇文档：{}", "Replaced {} documents: {}", done.len(), names(&done))
+                } else if done.is_empty() {
+                    crate::localized_format!("分别替换失败：{}", "Replace failed: {}", names(&failed))
+                } else {
+                    crate::localized_format!("已替换 {} 篇：{}；失败 {} 篇：{}", "Replaced {}: {}; failed {}: {}", done.len(), names(&done), failed.len(), names(&failed))
+                };
+                w.ai_messages.push(Msg { role: Role::Assistant, text: summary.clone() });
+                w.ai_scroll.scroll_to_bottom();
+                w.show_toast(&summary, cx);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// Write `markdown` as the body of the note `id`, keeping its title.
+    fn replace_doc_body(&mut self, id: &str, markdown: &str) -> anyhow::Result<()> {
+        let old = self.store.load(id)?;
+        let mut doc = crate::markdown::parse_file(markdown, "", None);
+        doc.title = old.title;
+        self.store.save(id, &doc)?;
+        Ok(())
     }
 
     /// One skill in the sheet: a monogram tile, its name over its description,
@@ -985,8 +1083,9 @@ impl Workspace {
             }
         }
         if self.ai_busy {
+            let label = self.ai_status.clone().unwrap_or_else(|| tr("正在思考…", "Thinking…").into());
             body = body.child(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(Theme::text_caption())
-                .child(icon("restore", 13., Theme::icon())).child(tr("正在思考…", "Thinking…")));
+                .child(icon("restore", 13., Theme::icon())).child(label));
         }
         if let Some(error) = &self.ai_error {
             body = body.child(div().text_size(px(11.)).line_height(px(16.)).text_color(Theme::danger()).child(error.clone()));
@@ -1013,6 +1112,18 @@ impl Workspace {
                 .child(div().id("ai-chip-x-2").size(px(14.)).flex().items_center().justify_center().cursor_pointer().rounded(px(3.))
                     .hover(|s| s.bg(Theme::fill_hover_strong())).child(icon("x", 10., Theme::text_caption()))
                     .on_click(cx.listener(|w, _, _, cx| { w.ai_extra.clear(); w.ai_pick = false; cx.notify(); }))));
+            // 引用文档: chosen before sending — merge into one answer for the
+            // current note, or one request per picked note written back to it.
+            let seg = |key: &'static str, label: &'static str, on: bool, each: bool, cx: &mut Context<Self>| {
+                div().id(key).h(px(22.)).px(px(7.)).flex().items_center().rounded(px(5.)).cursor_pointer().text_size(px(11.))
+                    .when(on, |d| d.bg(Theme::primary()).text_color(gpui::white()))
+                    .when(!on, |d| d.text_color(Theme::text_caption()).hover(|s| s.bg(Theme::fill_hover())))
+                    .child(label)
+                    .on_click(cx.listener(move |w, _, _, cx| { w.ai_mode_each = each; cx.notify(); }))
+            };
+            chips = chips.child(div().h(px(24.)).p(px(1.)).flex().items_center().gap(px(1.)).rounded(px(7.)).bg(Theme::fill_hover_strong())
+                .child(seg("ai-mode-whole", tr("整体替换", "Merge"), !self.ai_mode_each, false, cx))
+                .child(seg("ai-mode-each", tr("分别替换", "One by one"), self.ai_mode_each, true, cx)));
         }
         chips = chips.child(div().id("ai-pick-btn").h(px(22.)).px(px(7.)).flex().items_center().gap(px(3.)).rounded(px(6.))
             .border_1().border_color(Theme::line_border()).cursor_pointer()
