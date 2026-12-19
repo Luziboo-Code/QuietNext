@@ -1890,6 +1890,10 @@ impl Workspace {
             return;
         }
         let model = p.models.first().copied().unwrap_or_default();
+        // A key file from before the picker has one key for the endpoint that is
+        // configured now; move it there before switching, or the new provider
+        // would show it as its own.
+        crate::review::migrate_legacy_key(&prefs().ai_base_url);
         self.ai_base_field.update(cx, |f, cx| f.set_text(p.base, cx));
         self.ai_model_field.update(cx, |f, cx| f.set_text(model, cx));
         // Each provider keeps its own key; show the one this endpoint has.

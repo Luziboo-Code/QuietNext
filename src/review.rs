@@ -319,13 +319,18 @@ fn ai_key_doc() -> serde_json::Value {
 }
 
 /// The key for `base`: its own entry, or — for a file written before providers
-/// existed — the single `api_key`, but only for the endpoint it belonged to.
+/// existed — the single `api_key`, but only while nothing has been saved per
+/// provider yet and only for the endpoint it was written under.
 fn load_ai_key_for(base: &str) -> String {
     let doc = ai_key_doc();
     let base = key_base(base);
     if let Some(k) = doc.get("keys").and_then(|k| k.get(&base)).and_then(|k| k.as_str()) {
         return k.to_string();
     }
+    // Once a per-provider map exists, a leftover `api_key` belongs to nobody.
+    // Nor does it belong to a provider the user picked by hand: a legacy file
+    // predates the picker, so its key is only trusted while none was chosen.
+    if doc.get("keys").is_some() || !crate::settings::prefs().ai_provider.is_empty() { return String::new() }
     let stored = doc.get("api_key").and_then(|k| k.as_str()).unwrap_or_default();
     if !stored.is_empty() && key_base(&crate::settings::prefs().ai_base_url) == base {
         return stored.to_string();
@@ -333,10 +338,43 @@ fn load_ai_key_for(base: &str) -> String {
     String::new()
 }
 
+/// A key file written before per-provider keys holds one `api_key`, which
+/// belonged to the endpoint configured at the time. Move it under that
+/// endpoint so switching provider later never shows it as the new one's key.
+/// `doc` is the file's JSON; returns whether it changed.
+fn migrate_key_doc(doc: &mut serde_json::Value, legacy_base: &str) -> bool {
+    let Some(legacy) = doc.get("api_key").and_then(|k| k.as_str()).map(str::to_string) else { return false };
+    if legacy.is_empty() || legacy_base.trim().is_empty() { return false }
+    if doc.get("keys").is_some() { return false }
+    let base = key_base(legacy_base);
+    doc["keys"] = serde_json::json!({ base: legacy });
+    if let Some(obj) = doc.as_object_mut() { obj.remove("api_key"); }
+    true
+}
+
+/// Move a legacy single key under the endpoint it belonged to (startup, once).
+pub(crate) fn migrate_legacy_key(legacy_base: &str) {
+    let mut doc = ai_key_doc();
+    if !migrate_key_doc(&mut doc, legacy_base) { return }
+    let p = ai_key_path();
+    let Ok(()) = (|| -> std::io::Result<()> {
+        if let Some(dir) = p.parent() { fdl_core::vfs::create_dir_all(dir)?; }
+        let tmp = p.with_extension("json.tmp");
+        let mut opts = fdl_core::vfs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt as _; opts.mode(0o600); }
+        let mut f = opts.open(&tmp)?;
+        std::io::Write::write_all(&mut f, doc.to_string().as_bytes())?;
+        f.sync_all()?;
+        fdl_core::vfs::rename(tmp, p)
+    })() else { return };
+}
+
 /// Write one provider's key, leaving the others alone.
 fn save_ai_key_for(base: &str, key: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut doc = ai_key_doc();
+    if let Some(obj) = doc.as_object_mut() { obj.remove("api_key"); }
     let map = doc.get_mut("keys").and_then(|k| k.as_object_mut());
     match map {
         Some(map) => {
@@ -2019,6 +2057,24 @@ mod tests {
         assert_eq!(k("https://api.openai.com/v1"), "https://api.openai.com/v1");
         assert_eq!(k("http://127.0.0.1:11434/v1/"), "http://127.0.0.1:11434/v1");
         assert_eq!(k(""), "");
+    }
+
+    /// A legacy single key is moved to the endpoint it was written under, so
+    /// picking another provider never shows it as that provider's key.
+    #[test]
+    fn the_legacy_key_moves_under_its_own_endpoint() {
+        let mut doc = serde_json::json!({ "api_key": "sk-old" });
+        assert!(super::migrate_key_doc(&mut doc, "https://api.openai.com/v1/"));
+        assert_eq!(doc["keys"]["https://api.openai.com/v1"], "sk-old");
+        assert!(doc.get("api_key").is_none());
+        // Idempotent: nothing left to move.
+        assert!(!super::migrate_key_doc(&mut doc, "https://api.commandcode.ai/provider/v1"));
+        assert!(doc["keys"].get("https://api.commandcode.ai/provider/v1").is_none());
+        // An empty file or an empty base changes nothing.
+        let mut empty = serde_json::json!({});
+        assert!(!super::migrate_key_doc(&mut empty, "https://api.openai.com/v1"));
+        let mut lone = serde_json::json!({ "api_key": "sk-old" });
+        assert!(!super::migrate_key_doc(&mut lone, "  "));
     }
 
     fn fronts(drafts: &[super::AiDraft]) -> Vec<&str> { drafts.iter().map(|d| d.front.as_str()).collect() }
