@@ -223,6 +223,7 @@ pub enum View {
     Settings,
     Calendar,
     Review,
+    Plugins,
     #[allow(dead_code)]
     Vault,
 }
@@ -437,6 +438,12 @@ pub struct Workspace {
     pub ai_open: bool,
     pub ai_messages: Vec<crate::ai::Msg>,
     pub ai_input: Entity<TextField>,
+    /// 插件: the form of the Bilibili subtitle plugin.
+    pub plugin_url: Entity<TextField>,
+    pub plugin_cookie: Entity<TextField>,
+    pub plugin_busy: bool,
+    /// (ok, message): the last fetch's status line.
+    pub plugin_msg: Option<(bool, SharedString)>,
     pub ai_menu: Option<crate::ai::Sheet>,
     pub ai_skills: Option<Vec<crate::ai::Skill>>,
     pub ai_skill: Option<crate::ai::Skill>,
@@ -885,6 +892,20 @@ impl Workspace {
             f.max_len = Some(8000);
             f
         });
+        let plugin_url = cx.new(|cx| {
+            let mut f = TextField::new(crate::settings::tr("粘贴 B 站视频链接…", "Paste a Bilibili video link…"), cx);
+            f.size = 13.;
+            f.line_height = 20.;
+            f
+        });
+        let plugin_cookie = cx.new(|cx| {
+            let mut f = TextField::new("SESSDATA", cx);
+            f.size = 12.;
+            f.line_height = 18.;
+            f.masked = true;
+            f.set_text(&crate::plugins::load_cookie(), cx);
+            f
+        });
         let template_name_field = cx.new(|cx| {
             let mut f = TextField::new(crate::settings::tr("模板名称", "Template name"), cx);
             f.size = 13.;
@@ -1105,6 +1126,10 @@ impl Workspace {
             ai_open: false,
             ai_messages: Vec::new(),
             ai_input,
+            plugin_url,
+            plugin_cookie,
+            plugin_busy: false,
+            plugin_msg: None,
             ai_menu: None,
             ai_skills: None,
             ai_skill: None,
@@ -2836,6 +2861,7 @@ impl Render for Workspace {
             View::Settings => self.render_settings(cx),
             View::Calendar => self.render_calendar(window, cx),
             View::Review => self.render_review(window, cx),
+            View::Plugins => self.render_plugins(cx),
             View::Vault => self.render_vault_page(window, cx),
         };
         let move_dlg = self.render_move_dialog(cx);
