@@ -345,12 +345,28 @@ impl Workspace {
         out
     }
 
-    /// The picked documents as (title, plain text), for the system prompt.
+    /// The picked documents as (title, plain text), for the system prompt. A
+    /// large selection is capped so the request stays sendable: each note keeps
+    /// its first 40 000 characters and the selection its first 120 000 in all,
+    /// with a note in the text where it was cut.
     fn ai_extra_docs(&self) -> Vec<(String, String)> {
+        const PER_DOC: usize = 40_000;
+        const TOTAL: usize = 120_000;
+        let mut left = TOTAL;
         self.ai_extra_doc_ids().into_iter().filter_map(|id| {
+            if left == 0 { return None }
             let title = self.entries.iter().find(|e| e.id == id).map(|e| crate::settings::display_title(&e.title)).unwrap_or_default();
             let text = self.store.load(&id).ok()?.plain_text();
-            (!text.trim().is_empty()).then_some((title, text))
+            if text.trim().is_empty() { return None }
+            let cap = PER_DOC.min(left);
+            let body = if text.chars().count() > cap {
+                let cut: String = text.chars().take(cap).collect();
+                format!("{cut}\n\n（文档过长，后面已截断）")
+            } else {
+                text.clone()
+            };
+            left = left.saturating_sub(body.chars().count().min(cap));
+            Some((title, body))
         }).collect()
     }
 
@@ -434,7 +450,9 @@ pub fn chat(base: &str, key: &str, model: &str, messages: &[(String, String)], t
     fdl_core::vfs::write(&header, format!("Authorization: Bearer {key}\n")).map_err(|e| format!("写入请求头失败：{e}"))?;
     let header_arg = format!("@{}", header.display());
     let mut cmd = std::process::Command::new("curl");
-    cmd.arg("-sS").arg("--max-time").arg("120").arg("-X").arg("POST").arg(&url)
+    // Several attached notes and a reasoning model can take well over two
+    // minutes before the first byte; 120 s cut those requests off.
+    cmd.arg("-sS").arg("--connect-timeout").arg("15").arg("--max-time").arg("300").arg("-X").arg("POST").arg(&url)
         .arg("-H").arg("Content-Type: application/json")
         .arg("-H").arg(&header_arg)
         .arg("--data-binary").arg("@-")
