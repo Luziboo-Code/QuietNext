@@ -158,6 +158,44 @@ fn event_of(v: &serde_json::Value) -> Option<Proposed> {
 
 /// 日历 AI: put the events the reply at `index` proposed on the calendar.
 impl Workspace {
+    /// 引用文档: ids of the documents the picked entries stand for — picked
+    /// documents, plus every document under a picked folder — without the one
+    /// open in the editor (it is attached by its own chip).
+    pub(crate) fn ai_extra_doc_ids(&self) -> Vec<String> {
+        let inside = |id: &str, folder: &str| -> bool {
+            let mut cur = self.entries.iter().find(|e| e.id == id).and_then(|e| e.meta.parent.clone());
+            let mut hops = 0;
+            while let Some(p) = cur {
+                if p == folder { return true }
+                hops += 1;
+                if hops > 64 { break }
+                cur = self.entries.iter().find(|e| e.id == p).and_then(|e| e.meta.parent.clone());
+            }
+            false
+        };
+        let folders: Vec<&str> = self.ai_extra.iter()
+            .filter(|id| self.entries.iter().any(|e| &e.id == *id && e.meta.folder.is_some()))
+            .map(String::as_str).collect();
+        let current = self.current.as_deref();
+        let mut out = vec![];
+        for e in &self.entries {
+            if e.meta.folder.is_some() || Some(e.id.as_str()) == current { continue }
+            if self.ai_extra.contains(&e.id) || folders.iter().any(|f| inside(&e.id, f)) {
+                out.push(e.id.clone());
+            }
+        }
+        out
+    }
+
+    /// The picked documents as (title, plain text), for the system prompt.
+    fn ai_extra_docs(&self) -> Vec<(String, String)> {
+        self.ai_extra_doc_ids().into_iter().filter_map(|id| {
+            let title = self.entries.iter().find(|e| e.id == id).map(|e| crate::settings::display_title(&e.title)).unwrap_or_default();
+            let text = self.store.load(&id).ok()?.plain_text();
+            (!text.trim().is_empty()).then_some((title, text))
+        }).collect()
+    }
+
     pub(crate) fn apply_proposed(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(m) = self.ai_messages.get(index) else { return };
         let proposed = proposed_events(&m.text);
@@ -462,6 +500,11 @@ impl Workspace {
                 system.push_str(&format!("\n\n用户当前选中的文字：\n{selected}"));
             }
         }
+        // 引用文档: documents and folders picked beside the open note, for
+        // working over several notes at once.
+        for (title, body) in self.ai_extra_docs() {
+            system.push_str(&format!("\n\n用户另外引用的文档《{title}》的内容：\n{body}"));
+        }
         if calendar {
             system.push_str(&format!("\n\n今天是 {}。", crate::calendar::date_label(crate::calendar::today_day())));
             let upcoming = crate::calendar::upcoming_for_ai(60, 40);
@@ -716,7 +759,7 @@ impl Workspace {
         let chip = |id: (&'static str, usize), label: String| {
             div().id(id).h(px(22.)).max_w(px(196.)).pl(px(8.)).pr(px(5.)).flex().items_center().gap(px(3.)).rounded(px(6.))
                 .bg(Theme::fill_hover()).text_size(px(11.)).text_color(Theme::text_caption())
-                .child(div().min_w_0().truncate().child(label))
+                .child(div().min_w(px(0.)).truncate().child(label))
         };
         if self.ai_attach_doc {
             chips = chips.child(chip(("ai-chip", 0), tr("引用当前文档", "This document").to_string())
@@ -724,14 +767,70 @@ impl Workspace {
                     .hover(|s| s.bg(Theme::fill_hover_strong())).child(icon("x", 10., Theme::text_caption()))
                     .on_click(cx.listener(|w, _, _, cx| { w.ai_attach_doc = false; cx.notify(); }))));
         }
+        // 引用文档: more notes (or whole folders) sent along with the current one.
+        let extra_n = self.ai_extra_doc_ids().len();
+        if extra_n > 0 {
+            chips = chips.child(chip(("ai-chip", 2), crate::localized_format!("另选 {} 篇", "{} more", extra_n))
+                .child(div().id("ai-chip-x-2").size(px(14.)).flex().items_center().justify_center().cursor_pointer().rounded(px(3.))
+                    .hover(|s| s.bg(Theme::fill_hover_strong())).child(icon("x", 10., Theme::text_caption()))
+                    .on_click(cx.listener(|w, _, _, cx| { w.ai_extra.clear(); w.ai_pick = false; cx.notify(); }))));
+        }
+        chips = chips.child(div().id("ai-pick-btn").h(px(22.)).px(px(7.)).flex().items_center().gap(px(3.)).rounded(px(6.))
+            .border_1().border_color(Theme::line_border()).cursor_pointer()
+            .when(self.ai_pick, |d| d.bg(Theme::fill_hover()).text_color(Theme::text()))
+            .when(!self.ai_pick, |d| d.text_color(Theme::text_caption()))
+            .hover(|s| s.bg(Theme::fill_hover()))
+            .text_size(px(11.))
+            .child(icon("plus", 10., Theme::text_caption()))
+            .child(tr("选择文档", "Pick documents"))
+            .on_click(cx.listener(|w, _, _, cx| {
+                w.ai_menu = None;
+                w.ai_pick = !w.ai_pick;
+                cx.notify();
+            })));
         if let Some(skill) = &self.ai_skill {
             chips = chips.child(chip(("ai-chip", 1), skill.name.clone())
                 .child(div().id("ai-chip-x-1").size(px(14.)).flex().items_center().justify_center().cursor_pointer().rounded(px(3.))
                     .hover(|s| s.bg(Theme::fill_hover_strong())).child(icon("x", 10., Theme::text_caption()))
                     .on_click(cx.listener(|w, _, _, cx| { w.ai_skill = None; cx.notify(); }))));
         }
-        let has_chips = self.ai_attach_doc || self.ai_skill.is_some();
-        if has_chips { area = area.child(chips); }
+        area = area.child(chips);
+        if self.ai_pick {
+            let entries: Vec<(String, String, bool)> = self.entries.iter()
+                .map(|e| (e.id.clone(), crate::settings::display_title(&e.title), e.meta.folder.is_some())).collect();
+            let mut rows = div().id("ai-pick-list").max_h(px(220.)).overflow_y_scroll().flex().flex_col().gap(px(1.)).p(px(4.));
+            if entries.is_empty() {
+                rows = rows.child(div().px(px(8.)).py(px(8.)).text_size(px(11.5)).text_color(Theme::text_placeholder())
+                    .child(tr("文档库里还没有文档", "No documents yet")));
+            }
+            for (id, title, folder) in entries {
+                let on = self.ai_extra.contains(&id);
+                let key = id.clone();
+                rows = rows.child(div().id(SharedString::from(format!("ai-pick-{id}"))).h(px(28.)).px(px(6.)).flex().items_center().gap(px(6.)).rounded(px(6.))
+                    .cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+                    .child(div().size(px(14.)).flex_none().rounded(px(3.)).border_1()
+                        .border_color(if on { Theme::primary() } else { Theme::line_border() })
+                        .when(on, |d| d.bg(Theme::primary())).flex().items_center().justify_center()
+                        .children(on.then(|| icon("check", 10., gpui::white()))))
+                    .child(icon(if folder { "folder" } else { "doc" }, 13., Theme::icon()))
+                    .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(12.)).child(title))
+                    .when(folder, |d| d.child(div().text_size(px(10.)).text_color(Theme::text_placeholder()).child(tr("文件夹", "Folder"))))
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        if let Some(i) = w.ai_extra.iter().position(|x| x == &key) { w.ai_extra.remove(i); } else { w.ai_extra.push(key.clone()); }
+                        cx.notify();
+                    })));
+            }
+            area = area.child(div().rounded(px(10.)).border_1().border_color(Theme::line_border())
+                .bg(theme::raised(Theme::bg_body())).flex().flex_col().overflow_hidden()
+                .child(div().h(px(30.)).px(px(10.)).flex_none().flex().items_center().justify_between()
+                    .border_b_1().border_color(Theme::line_divider())
+                    .child(div().text_size(px(11.5)).text_color(Theme::text_caption())
+                        .child(tr("勾选要一起交给 AI 的文档或文件夹", "Tick documents or folders to send along")))
+                    .child(div().id("ai-pick-close").size(px(20.)).flex().items_center().justify_center().rounded(px(5.)).cursor_pointer()
+                        .hover(|s| s.bg(Theme::fill_hover())).child(icon("x", 11., Theme::text_caption()))
+                        .on_click(cx.listener(|w, _, _, cx| { w.ai_pick = false; cx.notify(); }))))
+                .child(rows));
+        }
 
         let input_empty = self.ai_input.read(cx).text.trim().is_empty();
         let send_on = !input_empty && !self.ai_busy;

@@ -447,6 +447,10 @@ pub struct Workspace {
     pub ai_skills: Option<Vec<crate::ai::Skill>>,
     pub ai_skill: Option<crate::ai::Skill>,
     pub ai_attach_doc: bool,
+    /// 引用文档: ids of the documents and folders chosen beside the current one.
+    pub ai_extra: Vec<String>,
+    /// The picker listing every document and folder is open.
+    pub ai_pick: bool,
     pub ai_busy: bool,
     pub ai_error: Option<SharedString>,
     pub ai_scroll: ScrollHandle,
@@ -1133,6 +1137,8 @@ impl Workspace {
             ai_skills: None,
             ai_skill: None,
             ai_attach_doc: true,
+            ai_extra: Vec::new(),
+            ai_pick: false,
             ai_busy: false,
             ai_error: None,
             ai_scroll: ScrollHandle::new(),

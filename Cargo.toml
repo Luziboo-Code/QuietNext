@@ -1,6 +1,6 @@
 [package]
 name = "quietnext"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 autobins = false
 description = "A fast, local-first rich text notes app for macOS and Windows, drawn with GPUI and compatible with Feishu DocxXML"
@@ -122,8 +122,10 @@ windows = { version = "0.61", features = ["Data_Pdf", "Foundation", "Storage", "
 # the raw addresses a panic logs can still be resolved (src/logging.rs).
 [profile.dist]
 inherits = "release"
-lto = "fat"
-codegen-units = 1
+# Thin LTO with several codegen units: a full link used to sit on fat LTO for
+# minutes; this keeps most cross-crate inlining for a fraction of the time.
+lto = "thin"
+codegen-units = 16
 strip = "symbols"
 debug = "line-tables-only"
 split-debuginfo = "packed"
