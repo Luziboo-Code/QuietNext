@@ -451,6 +451,9 @@ pub struct Workspace {
     pub ai_extra: Vec<String>,
     /// The picker listing every document and folder is open.
     pub ai_pick: bool,
+    /// The picker's search box and the folders whose children are folded.
+    pub ai_pick_query: Entity<TextField>,
+    pub ai_pick_shut: std::collections::HashSet<String>,
     pub ai_busy: bool,
     pub ai_error: Option<SharedString>,
     pub ai_scroll: ScrollHandle,
@@ -895,6 +898,12 @@ impl Workspace {
             f.max_len = Some(8000);
             f
         });
+        let ai_pick_query = cx.new(|cx| {
+            let mut f = TextField::new(crate::settings::tr("搜索文档或文件夹…", "Search documents or folders…"), cx);
+            f.size = 12.;
+            f.line_height = 18.;
+            f
+        });
         let plugin_url = cx.new(|cx| {
             let mut f = TextField::new(crate::settings::tr("粘贴 B 站视频链接…", "Paste a Bilibili video link…"), cx);
             f.size = 13.;
@@ -1139,6 +1148,8 @@ impl Workspace {
             ai_attach_doc: true,
             ai_extra: Vec::new(),
             ai_pick: false,
+            ai_pick_query,
+            ai_pick_shut: std::collections::HashSet::new(),
             ai_busy: false,
             ai_error: None,
             ai_scroll: ScrollHandle::new(),

@@ -156,8 +156,130 @@ fn event_of(v: &serde_json::Value) -> Option<Proposed> {
     (end > start).then_some(Proposed { title, start, end, all_day })
 }
 
+/// 引用文档: per-document rewrites the assistant proposed —
+/// `{"docs":[{"title","content"}]}` — so several picked notes can be replaced
+/// one by one.
+pub fn docs_in_reply(text: &str) -> Vec<(String, String)> {
+    for block in blocks(text, b'{', b'}') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(block)
+            && let Some(items) = v.get("docs").and_then(|d| d.as_array())
+        {
+            let out: Vec<(String, String)> = items.iter().filter_map(|it| {
+                let title = it.get("title").and_then(|t| t.as_str())?.trim().to_string();
+                let content = it.get("content").and_then(|c| c.as_str())?.to_string();
+                (!title.is_empty() && !content.trim().is_empty()).then_some((title, content))
+            }).collect();
+            if !out.is_empty() { return out }
+        }
+    }
+    vec![]
+}
+
+/// 引用文档 picker row: one document or folder, indented by its depth.
+pub struct PickRow {
+    pub id: String,
+    pub title: String,
+    pub folder: bool,
+    pub depth: usize,
+    /// A folder whose children are folded away.
+    pub shut: bool,
+    /// Ticked: a document or folder in `ai_extra`.
+    pub picked: bool,
+}
+
 /// 日历 AI: put the events the reply at `index` proposed on the calendar.
 impl Workspace {
+    /// 引用文档: write each rewritten document back to the note it came from,
+    /// matching by title among the picked documents.
+    pub(crate) fn ai_replace_picked(&mut self, index: usize, cx: &mut Context<Self>) {
+        let docs = self.ai_messages.get(index).map(|m| docs_in_reply(&m.text)).unwrap_or_default();
+        if docs.is_empty() { return }
+        let picks = self.ai_extra_doc_ids();
+        let (mut done, mut missed) = (0usize, 0usize);
+        for (title, content) in docs {
+            let id = picks.iter().find(|id| {
+                self.entries.iter().any(|e| &e.id == *id && crate::settings::display_title(&e.title) == title)
+            }).cloned();
+            let Some(id) = id else { missed += 1; continue };
+            let Ok(old) = self.store.load(&id) else { missed += 1; continue };
+            let mut doc = crate::markdown::parse_file(&content, "", None);
+            doc.title = old.title;
+            match self.store.save(&id, &doc) {
+                Ok(_) => done += 1,
+                Err(_) => missed += 1,
+            }
+        }
+        if done > 0 {
+            self.entries = self.store.list();
+            self.sort();
+        }
+        if done == 0 {
+            self.show_toast(tr("回复里的标题与所选文档对不上，没有替换", "No picked document matched the titles in the reply"), cx);
+        } else if missed > 0 {
+            self.show_toast(&crate::localized_format!("已替换 {} 篇，{} 篇未找到", "Replaced {}; {} not found", done, missed), cx);
+        } else {
+            self.show_toast(&crate::localized_format!("已替换 {} 篇文档", "Replaced {} documents", done), cx);
+        }
+    }
+
+    /// 引用文档's tree: folders nest their documents, folders first at each
+    /// level. A search keeps the matches and the folders leading to them,
+    /// opened regardless of what was folded.
+    pub(crate) fn ai_pick_rows(&self, query: &str) -> Vec<PickRow> {
+        use std::collections::HashMap;
+        let q = query.trim().to_lowercase();
+        let entries = &self.entries;
+        let mut index: HashMap<&str, usize> = HashMap::new();
+        for (i, e) in entries.iter().enumerate() { index.insert(e.id.as_str(), i); }
+        let mut kids: Vec<Vec<usize>> = vec![vec![]; entries.len()];
+        let mut roots: Vec<usize> = vec![];
+        for (i, e) in entries.iter().enumerate() {
+            match e.meta.parent.as_deref().and_then(|p| index.get(p).copied()) {
+                Some(pi) => kids[pi].push(i),
+                None => roots.push(i),
+            }
+        }
+        fn title(entries: &[crate::store::Entry], i: usize) -> String {
+            crate::settings::display_title(&entries[i].title)
+        }
+        let order = |i: &usize, entries: &[crate::store::Entry]| (!entries[*i].meta.folder.is_some(), title(entries, *i).to_lowercase());
+        for list in &mut kids { list.sort_by_key(|i| order(i, entries)); }
+        roots.sort_by_key(|i| order(i, entries));
+        fn matched(i: usize, kids: &[Vec<usize>], entries: &[crate::store::Entry], q: &str) -> bool {
+            if q.is_empty() { return true }
+            if title(entries, i).to_lowercase().contains(q) { return true }
+            entries[i].meta.folder.is_some() && kids[i].iter().any(|&c| matched(c, kids, entries, q))
+        }
+        fn emit(
+            i: usize, depth: usize, out: &mut Vec<PickRow>, kids: &[Vec<usize>], entries: &[crate::store::Entry],
+            q: &str, shut: &std::collections::HashSet<String>, picks: &[String],
+        ) {
+            if !matched(i, kids, entries, q) { return }
+            let folder = entries[i].meta.folder.is_some();
+            let id = entries[i].id.clone();
+            // A document under a ticked folder reads as ticked too.
+            let mut picked = picks.contains(&id);
+            if !picked && !folder {
+                let mut cur = entries[i].meta.parent.clone();
+                let mut hops = 0;
+                while let Some(p) = cur {
+                    if picks.iter().any(|x| x == &p) { picked = true; break }
+                    hops += 1;
+                    if hops > 64 { break }
+                    cur = entries.iter().find(|e| e.id == p).and_then(|e| e.meta.parent.clone());
+                }
+            }
+            let closed = folder && q.is_empty() && shut.contains(&id);
+            out.push(PickRow { picked, title: title(entries, i), id, folder, depth, shut: closed });
+            if folder && !closed {
+                for &c in &kids[i] { emit(c, depth + 1, out, kids, entries, q, shut, picks); }
+            }
+        }
+        let mut out = vec![];
+        for &r in &roots { emit(r, 0, &mut out, &kids, entries, &q, &self.ai_pick_shut, &self.ai_extra); }
+        out
+    }
+
     /// 引用文档: ids of the documents the picked entries stand for — picked
     /// documents, plus every document under a picked folder — without the one
     /// open in the editor (it is attached by its own chip).
@@ -502,8 +624,15 @@ impl Workspace {
         }
         // 引用文档: documents and folders picked beside the open note, for
         // working over several notes at once.
-        for (title, body) in self.ai_extra_docs() {
+        let extras = self.ai_extra_docs();
+        for (title, body) in &extras {
             system.push_str(&format!("\n\n用户另外引用的文档《{title}》的内容：\n{body}"));
+        }
+        if !extras.is_empty() {
+            system.push_str("\n\n若用户要求改写这些引用的文档，请在回答的最后给出一个 JSON 代码块，形如：\
+                {\"docs\":[{\"title\":\"原文档的标题\",\"content\":\"改写后的 Markdown 正文\"}]}，\
+                应用会据此分别替换对应文档；title 必须与上面引用的文档标题一字不差。\
+                用户也可以选择整体替换当前文档，此时直接给出改写后的全文即可。");
         }
         if calendar {
             system.push_str(&format!("\n\n今天是 {}。", crate::calendar::date_label(crate::calendar::today_day())));
@@ -715,6 +844,8 @@ impl Workspace {
                 Role::Assistant => {
                     // 日历 AI: a reply that proposes events offers them here.
                     let proposed = if self.view == crate::app::View::Calendar { proposed_events(&m.text).len() } else { 0 };
+                    // 引用文档: a reply that rewrites picked documents offers 分别替换.
+                    let rewrites = if self.view == crate::app::View::Calendar { 0 } else { docs_in_reply(&m.text).len() };
                     let mut actions = div().flex().items_center().gap(px(2.))
                         .child(div().id(("ai-copy", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
                             .tip(tr("复制", "Copy"), None).child(icon("copy", 14., Theme::icon()))
@@ -726,8 +857,19 @@ impl Workspace {
                                 .tip(tr("插入到光标处", "Insert at the caret"), None).child(icon("import", 14., Theme::icon()))
                                 .on_click(cx.listener(move |w, _, window, cx| w.ai_insert(i, window, cx))))
                             .child(div().id(("ai-replace", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
-                                .tip(tr("替换整篇文档", "Replace the whole note"), None).child(icon("note-replace", 14., Theme::icon()))
+                                .tip(tr("整体替换当前文档", "Replace the whole current note"), None).child(icon("note-replace", 14., Theme::icon()))
                                 .on_click(cx.listener(move |w, _, window, cx| w.ai_replace_doc(i, window, cx))));
+                    }
+                    // 引用文档: each document the reply rewrote can go back to its own note.
+                    if rewrites > 0 {
+                        actions = actions.child(
+                            div().id(("ai-replace-picked", i)).h(px(22.)).ml(px(4.)).px(px(7.)).flex().items_center().gap(px(4.))
+                                .rounded(px(6.)).cursor_pointer().bg(Theme::primary().opacity(0.12))
+                                .hover(|s| s.bg(Theme::primary().opacity(0.2)))
+                                .text_size(px(11.)).text_color(Theme::primary())
+                                .child(icon("note-replace", 12., Theme::primary()))
+                                .child(crate::localized_format!("分别替换所选（{}）", "Replace picked ({})", rewrites))
+                                .on_click(cx.listener(move |w, _, _, cx| w.ai_replace_picked(i, cx))));
                     }
                     if proposed > 0 {
                         actions = actions.child(
@@ -796,27 +938,43 @@ impl Workspace {
         }
         area = area.child(chips);
         if self.ai_pick {
-            let entries: Vec<(String, String, bool)> = self.entries.iter()
-                .map(|e| (e.id.clone(), crate::settings::display_title(&e.title), e.meta.folder.is_some())).collect();
-            let mut rows = div().id("ai-pick-list").max_h(px(220.)).overflow_y_scroll().flex().flex_col().gap(px(1.)).p(px(4.));
-            if entries.is_empty() {
-                rows = rows.child(div().px(px(8.)).py(px(8.)).text_size(px(11.5)).text_color(Theme::text_placeholder())
-                    .child(tr("文档库里还没有文档", "No documents yet")));
+            // 引用文档: a searchable folder tree; a folder's tick covers everything under it.
+            let query = self.ai_pick_query.read(cx).text.clone();
+            let rows = self.ai_pick_rows(&query);
+            let mut list = div().id("ai-pick-list").max_h(px(240.)).overflow_y_scroll().flex().flex_col().gap(px(1.)).p(px(4.));
+            if rows.is_empty() {
+                list = list.child(div().px(px(8.)).py(px(8.)).text_size(px(11.5)).text_color(Theme::text_placeholder())
+                    .child(tr("没有匹配的文档或文件夹", "No matching documents or folders")));
             }
-            for (id, title, folder) in entries {
-                let on = self.ai_extra.contains(&id);
+            for r in rows {
+                let id = r.id.clone();
                 let key = id.clone();
-                rows = rows.child(div().id(SharedString::from(format!("ai-pick-{id}"))).h(px(28.)).px(px(6.)).flex().items_center().gap(px(6.)).rounded(px(6.))
+                let depth_px = px(6. + r.depth as f32 * 14.);
+                let chevron: AnyElement = if r.folder {
+                    div().id(SharedString::from(format!("ai-pick-shut-{id}"))).size(px(14.)).flex_none().flex().items_center().justify_center()
+                        .rounded(px(3.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover_strong()))
+                        .child(icon("disclosure", 10., Theme::text_caption())
+                            .with_transformation(gpui::Transformation::rotate(gpui::radians(if r.shut { 0. } else { std::f32::consts::FRAC_PI_2 }))))
+                        .on_click(cx.listener(move |w, _, _, cx| {
+                            cx.stop_propagation();
+                            if !w.ai_pick_shut.remove(&key) { w.ai_pick_shut.insert(key.clone()); }
+                            cx.notify();
+                        })).into_any_element()
+                } else {
+                    div().size(px(14.)).flex_none().into_any_element()
+                };
+                list = list.child(div().id(SharedString::from(format!("ai-pick-{id}"))).h(px(28.)).pl(depth_px).pr(px(6.))
+                    .flex().items_center().gap(px(5.)).rounded(px(6.))
                     .cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+                    .child(chevron)
                     .child(div().size(px(14.)).flex_none().rounded(px(3.)).border_1()
-                        .border_color(if on { Theme::primary() } else { Theme::line_border() })
-                        .when(on, |d| d.bg(Theme::primary())).flex().items_center().justify_center()
-                        .children(on.then(|| icon("check", 10., gpui::white()))))
-                    .child(icon(if folder { "folder" } else { "doc" }, 13., Theme::icon()))
-                    .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(12.)).child(title))
-                    .when(folder, |d| d.child(div().text_size(px(10.)).text_color(Theme::text_placeholder()).child(tr("文件夹", "Folder"))))
+                        .border_color(if r.picked { Theme::primary() } else { Theme::line_border() })
+                        .when(r.picked, |d| d.bg(Theme::primary())).flex().items_center().justify_center()
+                        .children(r.picked.then(|| icon("check", 10., gpui::white()))))
+                    .child(icon(if r.folder { "folder" } else { "doc" }, 13., Theme::icon()))
+                    .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(12.)).child(r.title))
                     .on_click(cx.listener(move |w, _, _, cx| {
-                        if let Some(i) = w.ai_extra.iter().position(|x| x == &key) { w.ai_extra.remove(i); } else { w.ai_extra.push(key.clone()); }
+                        if let Some(i) = w.ai_extra.iter().position(|x| x == &id) { w.ai_extra.remove(i); } else { w.ai_extra.push(id.clone()); }
                         cx.notify();
                     })));
             }
@@ -829,7 +987,11 @@ impl Workspace {
                     .child(div().id("ai-pick-close").size(px(20.)).flex().items_center().justify_center().rounded(px(5.)).cursor_pointer()
                         .hover(|s| s.bg(Theme::fill_hover())).child(icon("x", 11., Theme::text_caption()))
                         .on_click(cx.listener(|w, _, _, cx| { w.ai_pick = false; cx.notify(); }))))
-                .child(rows));
+                .child(div().h(px(30.)).px(px(8.)).flex_none().flex().items_center().gap(px(6.))
+                    .border_b_1().border_color(Theme::line_divider())
+                    .child(icon("search", 12., Theme::text_placeholder()))
+                    .child(div().flex_1().min_w(px(0.)).child(self.ai_pick_query.clone())))
+                .child(list));
         }
 
         let input_empty = self.ai_input.read(cx).text.trim().is_empty();
@@ -941,6 +1103,19 @@ mod tests {
         assert!(skill_matches(&skill, "ICON"));
         assert!(skill_matches(&skill, "android"));
         assert!(!skill_matches(&skill, "unsplash"));
+    }
+
+    /// 引用文档 rewrites come back as a `docs` array; a reply without one
+    /// proposes none, and a title without content is dropped.
+    #[test]
+    fn reads_document_rewrites_from_a_reply() {
+        let text = "改写好了：\n```json\n{\"docs\":[{\"title\":\"第一篇\",\"content\":\"新的正文\"},{\"title\":\"空\",\"content\":\"   \"}]}\n```\n完成。";
+        let out = super::docs_in_reply(text);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "第一篇");
+        assert_eq!(out[0].1, "新的正文");
+        assert!(super::docs_in_reply("普通的回答，没有 JSON。").is_empty());
+        assert!(super::docs_in_reply(r#"{"events":[{"title":"x","date":"2026-01-01"}]}"#).is_empty());
     }
 
     /// 日历 AI reads the events out of a reply however it is wrapped, and drops
