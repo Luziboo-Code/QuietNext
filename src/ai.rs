@@ -175,6 +175,32 @@ pub fn docs_in_reply(text: &str) -> Vec<(String, String)> {
     vec![]
 }
 
+/// 引用文档: replies split into sections by title — `## 标题` followed by its
+/// body until the next heading that names another picked document. A heading
+/// that matches no title stays part of the body, so a rewrite may keep its own
+/// subheadings. The fallback for models that ignore the `docs` JSON.
+pub fn sections_in_reply(text: &str, titles: &[String]) -> Vec<(String, String)> {
+    let norm = |s: &str| s.trim().trim_matches(|c: char| matches!(c, '#' | '*' | '《' | '》' | '「' | '」' | ' ')).to_string();
+    let mut out: Vec<(String, String)> = vec![];
+    let mut cur: Option<(String, Vec<&str>)> = None;
+    for line in text.lines() {
+        let t = line.trim_start();
+        let hashes = t.chars().take_while(|c| *c == '#').count();
+        if (1..=3).contains(&hashes) && !t[hashes..].trim().is_empty() {
+            let head = norm(&t[hashes..]);
+            if let Some(matched) = titles.iter().find(|x| { let n = norm(x); n == head || head.contains(&n) }) {
+                if let Some((title, body)) = cur.take() { out.push((title, body.join("\n").trim().to_string())) }
+                cur = Some((matched.clone(), vec![]));
+                continue;
+            }
+        }
+        if let Some((_, body)) = cur.as_mut() { body.push(line) }
+    }
+    if let Some((title, body)) = cur.take() { out.push((title, body.join("\n").trim().to_string())) }
+    out.retain(|(_, b)| !b.trim().is_empty());
+    out
+}
+
 /// 引用文档 picker row: one document or folder, indented by its depth.
 pub struct PickRow {
     pub id: String,
@@ -189,12 +215,22 @@ pub struct PickRow {
 
 /// 日历 AI: put the events the reply at `index` proposed on the calendar.
 impl Workspace {
-    /// 引用文档: write each rewritten document back to the note it came from,
-    /// matching by title among the picked documents.
+    /// 引用文档: write each rewritten document back to the note it came from.
+    /// Matches the `docs` JSON first, then `## 标题` sections among the picked
+    /// documents' titles.
     pub(crate) fn ai_replace_picked(&mut self, index: usize, cx: &mut Context<Self>) {
-        let docs = self.ai_messages.get(index).map(|m| docs_in_reply(&m.text)).unwrap_or_default();
-        if docs.is_empty() { return }
+        let text = self.ai_messages.get(index).map(|m| m.text.clone()).unwrap_or_default();
         let picks = self.ai_extra_doc_ids();
+        let titles: Vec<String> = picks.iter().filter_map(|id| {
+            self.entries.iter().find(|e| &e.id == id).map(|e| crate::settings::display_title(&e.title))
+        }).collect();
+        let mut docs = docs_in_reply(&text);
+        if docs.is_empty() { docs = sections_in_reply(&text, &titles); }
+        if docs.is_empty() {
+            self.show_toast(tr("回复里没有按文档分开的内容：可让 AI 在每篇前加「## 标题」，或给出 docs JSON",
+                "The reply has no per-document sections: ask the AI for a `## title` per document, or the docs JSON"), cx);
+            return;
+        }
         let (mut done, mut missed) = (0usize, 0usize);
         for (title, content) in docs {
             let id = picks.iter().find(|id| {
@@ -629,10 +665,11 @@ impl Workspace {
             system.push_str(&format!("\n\n用户另外引用的文档《{title}》的内容：\n{body}"));
         }
         if !extras.is_empty() {
-            system.push_str("\n\n若用户要求改写这些引用的文档，请在回答的最后给出一个 JSON 代码块，形如：\
-                {\"docs\":[{\"title\":\"原文档的标题\",\"content\":\"改写后的 Markdown 正文\"}]}，\
-                应用会据此分别替换对应文档；title 必须与上面引用的文档标题一字不差。\
-                用户也可以选择整体替换当前文档，此时直接给出改写后的全文即可。");
+            system.push_str("\n\n若用户要求改写这些引用的文档，请按文档分别输出，两种形式都可以：\
+                一是在回答的最后给出一个 JSON 代码块：{\"docs\":[{\"title\":\"原文档的标题\",\"content\":\"改写后的 Markdown 正文\"}]}，\
+                title 必须与上面引用的文档标题一字不差；\
+                二是为每篇文档单独起一个「## 原文档标题」小节，正文紧跟其下（小节内可再用 ### 小标题）。\
+                应用会据此分别替换对应文档。若用户要整体替换当前文档，直接给出改写后的全文即可。");
         }
         if calendar {
             system.push_str(&format!("\n\n今天是 {}。", crate::calendar::date_label(crate::calendar::today_day())));
@@ -801,6 +838,53 @@ impl Workspace {
         }
     }
 
+    /// The action row under a reply: copy, insert, replace the current note,
+    /// replace the picked notes, and (calendar) add events. The latest reply's
+    /// row is pinned under the message list; older ones keep it inline.
+    fn ai_actions(&self, i: usize, cx: &mut Context<Self>) -> Div {
+        let text = self.ai_messages.get(i).map(|m| m.text.as_str()).unwrap_or("");
+        let calendar = self.view == crate::app::View::Calendar;
+        let proposed = if calendar { proposed_events(text).len() } else { 0 };
+        let picked = if calendar { 0 } else { self.ai_extra_doc_ids().len() };
+        let mut actions = div().flex().items_center().flex_wrap().gap(px(2.))
+            .child(div().id(("ai-copy", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+                .tip(tr("复制", "Copy"), None).child(icon("copy", 14., Theme::icon()))
+                .on_click(cx.listener(move |w, _, _, cx| w.ai_copy(i, cx))));
+        // The document actions belong to the note, not the calendar.
+        if !calendar {
+            actions = actions
+                .child(div().id(("ai-insert", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+                    .tip(tr("插入到光标处", "Insert at the caret"), None).child(icon("import", 14., Theme::icon()))
+                    .on_click(cx.listener(move |w, _, window, cx| w.ai_insert(i, window, cx))))
+                .child(div().id(("ai-replace", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+                    .tip(tr("整体替换当前文档", "Replace the whole current note"), None).child(icon("note-replace", 14., Theme::icon()))
+                    .on_click(cx.listener(move |w, _, window, cx| w.ai_replace_doc(i, window, cx))));
+        }
+        // 引用文档: shown whenever notes are picked, whether the reply used the
+        // docs JSON or `## 标题` sections.
+        if picked > 0 {
+            actions = actions.child(
+                div().id(("ai-replace-picked", i)).h(px(22.)).ml(px(4.)).px(px(7.)).flex().items_center().gap(px(4.))
+                    .rounded(px(6.)).cursor_pointer().bg(Theme::primary().opacity(0.12))
+                    .hover(|s| s.bg(Theme::primary().opacity(0.2)))
+                    .text_size(px(11.)).text_color(Theme::primary())
+                    .child(icon("note-replace", 12., Theme::primary()))
+                    .child(crate::localized_format!("分别替换所选（{}）", "Replace picked ({})", picked))
+                    .on_click(cx.listener(move |w, _, _, cx| w.ai_replace_picked(i, cx))));
+        }
+        if proposed > 0 {
+            actions = actions.child(
+                div().id(("ai-calendar-add", i)).h(px(22.)).ml(px(4.)).px(px(7.)).flex().items_center().gap(px(4.))
+                    .rounded(px(6.)).cursor_pointer().bg(Theme::primary().opacity(0.12))
+                    .hover(|s| s.bg(Theme::primary().opacity(0.2)))
+                    .text_size(px(11.)).text_color(Theme::primary())
+                    .child(icon("calendar", 12., Theme::primary()))
+                    .child(crate::localized_format!("加入日程（{}）", "Add {} events", proposed))
+                    .on_click(cx.listener(move |w, _, _, cx| w.apply_proposed(i, cx))));
+        }
+        actions
+    }
+
     pub(crate) fn render_ai(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let model = crate::settings::prefs().ai_model;
         let header = div().h(px(48.)).px(px(12.)).flex_none().flex().items_center().gap(px(2.))
@@ -837,53 +921,17 @@ impl Workspace {
                 .child(div().w(px(232.)).text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption()).text_center()
                     .child(tr("提问、润色、改写，结果可以插入文档。", "Ask, polish or rewrite, then insert the result."))));
         }
+        let last_assistant = self.ai_messages.iter().rposition(|m| m.role == Role::Assistant);
         for (i, m) in self.ai_messages.iter().enumerate() {
             match m.role {
                 Role::User => body = body.child(div().w_full().flex().justify_end().child(
                     div().flex_none().min_w_0().max_w(px(250.)).p(px(9.)).rounded(px(10.)).bg(Theme::fill_hover_strong()).child(text_block(&m.text, Theme::text(), false)))),
                 Role::Assistant => {
-                    // 日历 AI: a reply that proposes events offers them here.
-                    let proposed = if self.view == crate::app::View::Calendar { proposed_events(&m.text).len() } else { 0 };
-                    // 引用文档: a reply that rewrites picked documents offers 分别替换.
-                    let rewrites = if self.view == crate::app::View::Calendar { 0 } else { docs_in_reply(&m.text).len() };
-                    let mut actions = div().flex().items_center().gap(px(2.))
-                        .child(div().id(("ai-copy", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
-                            .tip(tr("复制", "Copy"), None).child(icon("copy", 14., Theme::icon()))
-                            .on_click(cx.listener(move |w, _, _, cx| w.ai_copy(i, cx))));
-                    // The document actions belong to the note, not the calendar.
-                    if self.view != crate::app::View::Calendar {
-                        actions = actions
-                            .child(div().id(("ai-insert", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
-                                .tip(tr("插入到光标处", "Insert at the caret"), None).child(icon("import", 14., Theme::icon()))
-                                .on_click(cx.listener(move |w, _, window, cx| w.ai_insert(i, window, cx))))
-                            .child(div().id(("ai-replace", i)).p(px(3.)).rounded(px(4.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
-                                .tip(tr("整体替换当前文档", "Replace the whole current note"), None).child(icon("note-replace", 14., Theme::icon()))
-                                .on_click(cx.listener(move |w, _, window, cx| w.ai_replace_doc(i, window, cx))));
-                    }
-                    // 引用文档: each document the reply rewrote can go back to its own note.
-                    if rewrites > 0 {
-                        actions = actions.child(
-                            div().id(("ai-replace-picked", i)).h(px(22.)).ml(px(4.)).px(px(7.)).flex().items_center().gap(px(4.))
-                                .rounded(px(6.)).cursor_pointer().bg(Theme::primary().opacity(0.12))
-                                .hover(|s| s.bg(Theme::primary().opacity(0.2)))
-                                .text_size(px(11.)).text_color(Theme::primary())
-                                .child(icon("note-replace", 12., Theme::primary()))
-                                .child(crate::localized_format!("分别替换所选（{}）", "Replace picked ({})", rewrites))
-                                .on_click(cx.listener(move |w, _, _, cx| w.ai_replace_picked(i, cx))));
-                    }
-                    if proposed > 0 {
-                        actions = actions.child(
-                            div().id(("ai-calendar-add", i)).h(px(22.)).ml(px(4.)).px(px(7.)).flex().items_center().gap(px(4.))
-                                .rounded(px(6.)).cursor_pointer().bg(Theme::primary().opacity(0.12))
-                                .hover(|s| s.bg(Theme::primary().opacity(0.2)))
-                                .text_size(px(11.)).text_color(Theme::primary())
-                                .child(icon("calendar", 12., Theme::primary()))
-                                .child(crate::localized_format!("加入日程（{}）", "Add {} events", proposed))
-                                .on_click(cx.listener(move |w, _, _, cx| w.apply_proposed(i, cx))));
-                    }
-                    body = body.child(div().w_full().flex().flex_col().gap(px(5.))
-                        .child(text_block(&m.text, Theme::text(), true))
-                        .child(actions));
+                    let mut block = div().w_full().flex().flex_col().gap(px(5.)).child(text_block(&m.text, Theme::text(), true));
+                    // The latest reply's actions stay pinned under the list
+                    // (the footer); older replies keep theirs inline.
+                    if Some(i) != last_assistant { block = block.child(self.ai_actions(i, cx)); }
+                    body = body.child(block);
                 }
             }
         }
@@ -1036,11 +1084,17 @@ impl Workspace {
                 .child(div().text_size(px(10.)).text_color(Theme::text_placeholder()).child(tr("⌘↩ 发送", "⌘↩ to send")))
                 .child(div().text_size(px(10.)).text_color(Theme::text_placeholder()).child(model)));
 
+        // The latest reply's actions sit here, fixed above the composer, so
+        // they stay in reach however long the conversation is.
+        let footer = last_assistant.map(|i| {
+            div().flex_none().px(px(12.)).py(px(6.)).border_t_1().border_color(Theme::line_divider())
+                .child(self.ai_actions(i, cx))
+        });
         div().w(px(AI_W)).min_w(px(AI_W)).max_w(px(AI_W)).flex_none().h_full().flex().flex_col().border_l_1().border_color(Theme::line_border())
             .bg(Theme::bg_body())
             // A press anywhere outside the panel puts its open sheet away.
             .on_mouse_down_out(cx.listener(|w, _, _, cx| if w.ai_menu.take().is_some() { cx.notify(); }))
-            .child(header).child(body).child(area)
+            .child(header).child(body).children(footer).child(area)
             .into_any_element()
     }
 }
@@ -1103,6 +1157,21 @@ mod tests {
         assert!(skill_matches(&skill, "ICON"));
         assert!(skill_matches(&skill, "android"));
         assert!(!skill_matches(&skill, "unsplash"));
+    }
+
+    /// 引用文档 sections: `## 标题` per picked document; a subheading that
+    /// names no picked document stays inside the body.
+    #[test]
+    fn reads_sections_by_picked_titles() {
+        let titles: Vec<String> = vec!["第一篇".into(), "第二篇".into()];
+        let text = "好的：\n## 第一篇\n正文一\n### 小标题\n更多\n## 第二篇\n正文二\n## 别的标题\n被忽略";
+        let out = super::sections_in_reply(text, &titles);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0, "第一篇");
+        assert!(out[0].1.contains("正文一") && out[0].1.contains("### 小标题") && out[0].1.contains("更多"));
+        assert_eq!(out[1].0, "第二篇");
+        assert_eq!(out[1].1, "正文二\n## 别的标题\n被忽略");
+        assert!(super::sections_in_reply("没有小节的文章\n## 无关\n内容", &titles).is_empty());
     }
 
     /// 引用文档 rewrites come back as a `docs` array; a reply without one
