@@ -1084,8 +1084,10 @@ impl Workspace {
         }
         if self.ai_busy {
             let label = self.ai_status.clone().unwrap_or_else(|| tr("正在思考…", "Thinking…").into());
-            body = body.child(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(Theme::text_caption())
-                .child(icon("restore", 13., Theme::icon())).child(label));
+            body = body.child(div().w_full().min_w(px(0.)).flex().items_center().gap(px(6.))
+                .text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption())
+                .child(icon("restore", 13., Theme::icon()))
+                .child(div().flex_1().min_w(px(0.)).truncate().child(label)));
         }
         if let Some(error) = &self.ai_error {
             body = body.child(div().text_size(px(11.)).line_height(px(16.)).text_color(Theme::danger()).child(error.clone()));
@@ -1093,58 +1095,78 @@ impl Workspace {
 
         let mut area = div().flex_none().px(px(10.)).pt(px(8.)).pb(px(10.)).flex().flex_col().gap(px(6.));
         if let Some(sheet) = self.ai_menu { area = area.child(self.render_ai_sheet(sheet, cx)); }
-        let mut chips = div().flex().flex_wrap().items_center().gap(px(4.));
-        let chip = |id: (&'static str, usize), label: String| {
-            div().id(id).h(px(22.)).max_w(px(196.)).pl(px(8.)).pr(px(5.)).flex().items_center().gap(px(3.)).rounded(px(6.))
-                .bg(Theme::fill_hover()).text_size(px(11.)).text_color(Theme::text_caption())
-                .child(div().min_w(px(0.)).truncate().child(label))
-        };
-        if self.ai_attach_doc {
-            chips = chips.child(chip(("ai-chip", 0), tr("引用当前文档", "This document").to_string())
-                .child(div().id("ai-chip-x-0").size(px(14.)).flex().items_center().justify_center().cursor_pointer().rounded(px(3.))
-                    .hover(|s| s.bg(Theme::fill_hover_strong())).child(icon("x", 10., Theme::text_caption()))
-                    .on_click(cx.listener(|w, _, _, cx| { w.ai_attach_doc = false; cx.notify(); }))));
-        }
-        // 引用文档: more notes (or whole folders) sent along with the current one.
+        // 引用上下文: one tidy block above the composer. A row of pills for
+        // what travels with the prompt, and — when notes are picked — a
+        // "写回方式" row with the merge / one-by-one switch.
         let extra_n = self.ai_extra_doc_ids().len();
+        let pill = |id: (&'static str, usize)| {
+            div().id(id).h(px(26.)).flex().items_center().gap(px(5.)).pl(px(9.)).pr(px(4.))
+                .rounded_full().border_1().border_color(Theme::line_border()).bg(theme::raised(Theme::bg_body()))
+                .text_size(px(11.5)).text_color(Theme::text_caption())
+        };
+        let xbtn = |id: (&'static str, usize)| {
+            div().id(id).size(px(18.)).flex_none().flex().items_center().justify_center().rounded_full().cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover_strong())).child(icon("x", 10., Theme::text_placeholder()))
+        };
+        let mut row = div().flex().flex_wrap().items_center().gap(px(6.));
+        if self.ai_attach_doc {
+            row = row.child(pill(("ai-chip", 0))
+                .child(icon("doc", 12., Theme::icon()))
+                .child(tr("当前文档", "This document"))
+                .child(xbtn(("ai-chip-x", 0)).on_click(cx.listener(|w, _, _, cx| { w.ai_attach_doc = false; cx.notify(); }))));
+        }
         if extra_n > 0 {
-            chips = chips.child(chip(("ai-chip", 2), crate::localized_format!("另选 {} 篇", "{} more", extra_n))
-                .child(div().id("ai-chip-x-2").size(px(14.)).flex().items_center().justify_center().cursor_pointer().rounded(px(3.))
-                    .hover(|s| s.bg(Theme::fill_hover_strong())).child(icon("x", 10., Theme::text_caption()))
-                    .on_click(cx.listener(|w, _, _, cx| { w.ai_extra.clear(); w.ai_pick = false; cx.notify(); }))));
-            // 引用文档: chosen before sending — merge into one answer for the
+            let picked = crate::localized_format!("另选 {} 篇", "{} picked", extra_n);
+            row = row.child(pill(("ai-chip", 2))
+                .when(self.ai_pick, |d| d.border_color(Theme::primary()).text_color(Theme::text()))
+                .child(icon("folder", 12., Theme::icon()))
+                .child(div().id(SharedString::from("ai-chip-open")).cursor_pointer().child(picked)
+                    .on_click(cx.listener(|w, _, _, cx| { w.ai_menu = None; w.ai_pick = !w.ai_pick; cx.notify(); })))
+                .child(xbtn(("ai-chip-x", 2)).on_click(cx.listener(|w, _, _, cx| { w.ai_extra.clear(); w.ai_pick = false; cx.notify(); }))));
+            // A round "+" reopens the picker; when nothing is picked it is the
+            // labelled way in.
+            row = row.child(div().id("ai-pick-btn").size(px(26.)).flex_none().flex().items_center().justify_center()
+                .rounded_full().border_1().border_color(Theme::line_border()).cursor_pointer()
+                .when(self.ai_pick, |d| d.bg(Theme::fill_hover()).border_color(Theme::primary()))
+                .hover(|s| s.bg(Theme::fill_hover()))
+                .tip(tr("选择文档", "Pick documents"), None)
+                .child(icon("plus", 12., Theme::text_caption()))
+                .on_click(cx.listener(|w, _, _, cx| { w.ai_menu = None; w.ai_pick = !w.ai_pick; cx.notify(); })));
+        } else {
+            row = row.child(div().id("ai-pick-btn").h(px(26.)).pl(px(9.)).pr(px(11.)).flex().items_center().gap(px(4.))
+                .rounded_full().border_1().border_color(Theme::line_border()).cursor_pointer()
+                .when(self.ai_pick, |d| d.bg(Theme::fill_hover()).border_color(Theme::primary()))
+                .hover(|s| s.bg(Theme::fill_hover()))
+                .text_size(px(11.5)).text_color(Theme::text_caption())
+                .child(icon("plus", 11., Theme::text_caption()))
+                .child(tr("选择文档", "Add documents"))
+                .on_click(cx.listener(|w, _, _, cx| { w.ai_menu = None; w.ai_pick = !w.ai_pick; cx.notify(); })));
+        }
+        if let Some(skill) = &self.ai_skill {
+            row = row.child(pill(("ai-chip", 1))
+                .child(icon("braces", 12., Theme::icon()))
+                .child(div().max_w(px(120.)).truncate().child(skill.name.clone()))
+                .child(xbtn(("ai-chip-x", 1)).on_click(cx.listener(|w, _, _, cx| { w.ai_skill = None; cx.notify(); }))));
+        }
+        let mut ctx = div().flex().flex_col().gap(px(8.)).child(row);
+        if extra_n > 0 {
+            // 写回方式: chosen before sending — merge into one answer for the
             // current note, or one request per picked note written back to it.
             let seg = |key: &'static str, label: &'static str, on: bool, each: bool, cx: &mut Context<Self>| {
-                div().id(key).h(px(22.)).px(px(7.)).flex().items_center().rounded(px(5.)).cursor_pointer().text_size(px(11.))
+                div().id(key).h(px(22.)).px(px(10.)).flex().items_center().rounded_full().cursor_pointer().text_size(px(11.))
                     .when(on, |d| d.bg(Theme::primary()).text_color(gpui::white()))
                     .when(!on, |d| d.text_color(Theme::text_caption()).hover(|s| s.bg(Theme::fill_hover())))
                     .child(label)
                     .on_click(cx.listener(move |w, _, _, cx| { w.ai_mode_each = each; cx.notify(); }))
             };
-            chips = chips.child(div().h(px(24.)).p(px(1.)).flex().items_center().gap(px(1.)).rounded(px(7.)).bg(Theme::fill_hover_strong())
-                .child(seg("ai-mode-whole", tr("整体替换", "Merge"), !self.ai_mode_each, false, cx))
-                .child(seg("ai-mode-each", tr("分别替换", "One by one"), self.ai_mode_each, true, cx)));
+            ctx = ctx.child(div().flex().items_center().gap(px(8.))
+                .child(div().text_size(px(10.5)).line_height(px(14.)).text_color(Theme::text_placeholder())
+                    .child(tr("写回方式", "Write back")))
+                .child(div().h(px(26.)).p(px(2.)).flex().items_center().gap(px(2.)).rounded_full().bg(Theme::fill_hover_strong())
+                    .child(seg("ai-mode-whole", tr("整体替换", "Merge"), !self.ai_mode_each, false, cx))
+                    .child(seg("ai-mode-each", tr("分别替换", "One by one"), self.ai_mode_each, true, cx))));
         }
-        chips = chips.child(div().id("ai-pick-btn").h(px(22.)).px(px(7.)).flex().items_center().gap(px(3.)).rounded(px(6.))
-            .border_1().border_color(Theme::line_border()).cursor_pointer()
-            .when(self.ai_pick, |d| d.bg(Theme::fill_hover()).text_color(Theme::text()))
-            .when(!self.ai_pick, |d| d.text_color(Theme::text_caption()))
-            .hover(|s| s.bg(Theme::fill_hover()))
-            .text_size(px(11.))
-            .child(icon("plus", 10., Theme::text_caption()))
-            .child(tr("选择文档", "Pick documents"))
-            .on_click(cx.listener(|w, _, _, cx| {
-                w.ai_menu = None;
-                w.ai_pick = !w.ai_pick;
-                cx.notify();
-            })));
-        if let Some(skill) = &self.ai_skill {
-            chips = chips.child(chip(("ai-chip", 1), skill.name.clone())
-                .child(div().id("ai-chip-x-1").size(px(14.)).flex().items_center().justify_center().cursor_pointer().rounded(px(3.))
-                    .hover(|s| s.bg(Theme::fill_hover_strong())).child(icon("x", 10., Theme::text_caption()))
-                    .on_click(cx.listener(|w, _, _, cx| { w.ai_skill = None; cx.notify(); }))));
-        }
-        area = area.child(chips);
+        area = area.child(ctx);
         if self.ai_pick {
             // 引用文档: a searchable folder tree; a folder's tick covers everything under it.
             let query = self.ai_pick_query.read(cx).text.clone();
