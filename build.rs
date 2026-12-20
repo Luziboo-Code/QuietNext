@@ -19,6 +19,9 @@ fn windows_resources() {
     let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let icon = root.join("assets/branding/app-icon.ico").to_string_lossy().replace('\\', "/");
+    // Linked in as a resource rather than read by Rust: watch it so any edited
+    // icon recompiles the .res on incremental builds.
+    println!("cargo:rerun-if-changed=assets/branding/app-icon.ico");
     let version = std::env::var("CARGO_PKG_VERSION").unwrap();
     let numbers = format!("{},0", version.replace('.', ","));
     let rc = format!(r#"1 ICON "{icon}"
