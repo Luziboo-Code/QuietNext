@@ -566,6 +566,11 @@ pub struct Workspace {
     pub row_sub_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// 批量操作 mode: the checked docs of 我的文档, in check order.
     pub batch: Option<Vec<String>>,
+    /// 我的文档: Shift/Ctrl multi-selection (ids) — a highlight selection with
+    /// no checkboxes; 批量操作 takes it over when its button is clicked.
+    pub pick: Vec<String>,
+    /// The row a Shift-click selects a range from.
+    pub pick_anchor: Option<String>,
     /// The open confirmation dialog.
     pub confirm: Option<Confirm>,
     pub view: View,
@@ -1244,6 +1249,8 @@ impl Workspace {
             search_cache: Default::default(),
             row_sub_bounds: Rc::new(Cell::new(None)),
             batch: None,
+            pick: Vec::new(),
+            pick_anchor: None,
             confirm: None,
             view: View::Doc,
             vault: Default::default(),
@@ -1602,6 +1609,8 @@ impl Workspace {
         let all: std::collections::HashSet<String> = all.into_iter().collect();
         self.entries.retain(|e| !all.contains(&e.id));
         self.batch = None;
+        self.pick.clear();
+        self.pick_anchor = None;
         self.row_menu = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -1701,6 +1710,9 @@ impl Workspace {
             self.trash = self.store.list_trash();
         }
         self.view = view;
+        // The sidebar selection belongs to the page it was made on.
+        self.pick.clear();
+        self.pick_anchor = None;
         // A phone's sidebar is a drawer: choosing a page puts it away.
         if self.narrow { self.sidebar_open = false; }
         self.row_menu = None;
@@ -3079,6 +3091,7 @@ impl Render for Workspace {
                     w.row_menu = None;
                 } else {
                     w.batch = None;
+                    w.pick_anchor = None;
                 }
                 cx.stop_propagation();
                 cx.notify();

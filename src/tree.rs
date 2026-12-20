@@ -486,6 +486,8 @@ impl Workspace {
                         let Some(target) = d.target.clone() else { return };
                         let ids = d.ids.clone();
                         w.batch = None;
+                        w.pick.clear();
+                        w.pick_anchor = None;
                         w.move_docs(&ids, target, cx);
                         w.close_move(window, cx);
                     }))),

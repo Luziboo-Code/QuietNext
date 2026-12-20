@@ -410,6 +410,7 @@ impl Workspace {
                         .tip(crate::settings::text("退出批量操作"), None)
                         .on_click(cx.listener(|w, _, _, cx| {
                             w.batch = None;
+                            w.pick_anchor = None;
                             w.row_menu = None;
                             cx.notify();
                         })),
@@ -459,7 +460,10 @@ impl Workspace {
                 cx.notify();
             })))
             .child(trigger("section-batch", "batch").tip(crate::settings::text("批量操作"), None).on_click(cx.listener(|w, _, _, cx| {
-                w.batch = Some(vec![]);
+                // Rows picked with Shift/Ctrl move straight into 批量操作.
+                let picked = std::mem::take(&mut w.pick);
+                w.batch = Some(picked.into_iter().take(BATCH_LIMIT).collect());
+                w.pick_anchor = None;
                 w.folded[1] = false;
                 w.row_menu = None;
                 cx.notify();
@@ -485,9 +489,41 @@ impl Workspace {
         true
     }
 
-    /// The checked docs, in list order.
+    /// 我的文档 rows in display order, for Shift range selection.
+    fn doc_order(&self) -> Vec<String> {
+        let tree = crate::tree::Tree::new(&self.entries);
+        tree.rows(|id| self.expanded.contains(id)).into_iter().map(|(e, _)| e.id.clone()).collect()
+    }
+
+    /// Shift-click: select every row from the anchor through `id`. With Ctrl
+    /// also held (`extend`) the range is added to the current selection.
+    pub(crate) fn pick_range(&mut self, id: &str, extend: bool) {
+        let order = self.doc_order();
+        let Some(ci) = order.iter().position(|x| x == id) else {
+            if !self.pick.iter().any(|x| x == id) { self.pick.push(id.to_string()); }
+            return;
+        };
+        let ai = self.pick_anchor.as_deref().and_then(|a| order.iter().position(|x| x == a)).unwrap_or(ci);
+        let (lo, hi) = if ai <= ci { (ai, ci) } else { (ci, ai) };
+        if !extend { self.pick.clear(); }
+        for row in &order[lo..=hi] {
+            if !self.pick.iter().any(|x| x == row) { self.pick.push(row.clone()); }
+        }
+    }
+
+    /// Ctrl-click: add the row to the Shift/Ctrl selection, or take it out.
+    pub(crate) fn toggle_pick(&mut self, id: &str) {
+        if let Some(i) = self.pick.iter().position(|x| x == id) { self.pick.remove(i); } else { self.pick.push(id.to_string()); }
+        self.pick_anchor = Some(id.to_string());
+    }
+
+    /// The checked docs (批量操作) or the picked docs (Shift/Ctrl), in list order.
     fn checked(&self) -> Vec<String> {
-        let Some(sel) = &self.batch else { return vec![] };
+        let sel: &[String] = match &self.batch {
+            Some(b) => b,
+            None if !self.pick.is_empty() => &self.pick,
+            None => return vec![],
+        };
         self.entries.iter().filter(|e| sel.contains(&e.id)).map(|e| e.id.clone()).collect()
     }
 
@@ -504,6 +540,8 @@ impl Workspace {
         self.entries = self.store.list();
         self.sort();
         self.batch = None;
+        self.pick.clear();
+        self.pick_anchor = None;
         self.row_menu = None;
         self.remember_files(file_before, crate::settings::tr("批量创建副本", "Duplicate selection"));
         cx.notify();
@@ -542,13 +580,27 @@ impl Workspace {
                         return;
                     }
                     w.row_menu = None;
-                    // In 批量操作 a click checks the row; Shift-click enters it.
-                    if in_lib && (w.batch.is_some() || ev.modifiers.shift) {
+                    // 批量操作: a click checks the row.
+                    if in_lib && w.batch.is_some() {
                         w.toggle_check(&id);
                         cx.notify();
                         return;
                     }
-                    if in_lib { w.arm_folder_drag(&id, ev.position, cx); }
+                    // 我的文档: Shift picks a range, Ctrl adds or removes a row.
+                    // Neither opens the page nor shows checkboxes; 批量操作 does.
+                    if in_lib {
+                        let shift = ev.modifiers.shift;
+                        let ctrl = ev.modifiers.secondary(cx);
+                        if shift || ctrl {
+                            if shift { w.pick_range(&id, ctrl); } else { w.toggle_pick(&id); }
+                            cx.notify();
+                            return;
+                        }
+                        // A plain press collapses the selection and becomes its anchor.
+                        w.pick.clear();
+                        w.pick_anchor = Some(id.clone());
+                        w.arm_folder_drag(&id, ev.position, cx);
+                    }
                     // A 置顶 row opens on press, as it did before 本机文件 rows moved to click (#272).
                     else if pinned { w.open(&id, window, cx); }
                 }),
@@ -572,9 +624,15 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
-                    let batch = in_lib && w.batch.is_some();
-                    if batch && !w.batch.as_ref().is_some_and(|b| b.contains(&id2)) && !w.toggle_check(&id2) {
+                    let in_pick = in_lib && w.batch.is_none() && !w.pick.is_empty() && w.pick.contains(&id2);
+                    let batch = in_lib && (w.batch.is_some() || in_pick);
+                    if w.batch.is_some() && !w.batch.as_ref().is_some_and(|b| b.contains(&id2)) && !w.toggle_check(&id2) {
                         return;
+                    }
+                    // A right-click outside the picked rows drops that selection.
+                    if w.batch.is_none() && !in_pick && !w.pick.is_empty() {
+                        w.pick.clear();
+                        w.pick_anchor = Some(id2.clone());
                     }
                     w.row_menu = Some(RowMenu { id: id2.clone(), pos: ev.position, corner: Anchor::TopLeft, sub: false, rate: false, batch });
                     cx.notify();
@@ -666,6 +724,11 @@ impl Workspace {
         let menu_open = self.row_menu.as_ref().is_some_and(|m| m.id == e.id && !m.batch && m.pos.x < px(0.)) || (folder && self.create_menu.as_ref().is_some_and(|(p, _)| p.as_deref() == Some(e.id.as_str())));
         let give = if float { (if folder { 74. } else { 28. }) * if menu_open { 1. } else { self.folder_drag.reveal(&e.id) } } else { 0. };
         let selected = (self.view == View::Doc && self.open_docs().iter().any(|(_, id)| id == &e.id)) || (self.view == View::Folder && self.folder_current.as_deref() == Some(e.id.as_str()));
+        // 批量操作: 我的文档 rows get a checkbox and lose "…"; checked rows are tinted.
+        // Shift/Ctrl picks are tinted too, without a checkbox column.
+        let batch = self.batch.as_ref().filter(|_| key == "doc");
+        let checked = batch.is_some_and(|b| b.contains(&e.id));
+        let picked = key == "doc" && batch.is_none() && self.pick.contains(&e.id);
         let renaming = self.rename.as_ref().filter(|r| r.id == e.id).map(|r| r.field.clone());
         let title = match renaming {
             // The field opens with the text exactly where the name was (2 + 1 + 6 = the
@@ -710,14 +773,11 @@ impl Workspace {
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .mr(px(give))
-                .text_color(if drop_target || selected { Theme::text() } else { Theme::sidebar_text() })
+                .text_color(if drop_target || selected || checked || picked { Theme::text() } else { Theme::sidebar_text() })
                 .child(ui_text(display_title(&e.title)))
                 .into_any_element(),
         };
         let renaming = self.rename.as_ref().is_some_and(|r| r.id == e.id);
-        // 批量操作: 我的文档 rows get a checkbox and lose "…"; checked rows are tinted.
-        let batch = self.batch.as_ref().filter(|_| key == "doc");
-        let checked = batch.is_some_and(|b| b.contains(&e.id));
         let blocked = batch.is_some_and(|b| !checked && b.len() >= BATCH_LIMIT);
         self.row_base(e, key, cx)
             .h(px(DOC_ROW_H))
@@ -726,8 +786,8 @@ impl Workspace {
             .flex()
             .items_center()
             // In 我的文档 the selection pill and the hover wash are drawn under the row (`sidebar_drag.rs`).
-            .when(checked || (selected && key != "doc"), |d| d.bg(Theme::sidebar_selected()))
-            .when(!selected && !checked && !drop_target && key != "doc", |d| d.hover(|s| s.bg(Theme::sidebar_hover())))
+            .when(checked || picked || (selected && key != "doc"), |d| d.bg(Theme::sidebar_selected()))
+            .when(!selected && !checked && !picked && !drop_target && key != "doc", |d| d.hover(|s| s.bg(Theme::sidebar_hover())))
             .pl(px(6. + 18. * depth as f32))
             .when(batch.is_some(), |d| {
                 d.child(
@@ -820,8 +880,8 @@ impl Workspace {
         let item = |id, ic, label| item_c(id, ic, label, Theme::text(), Theme::icon());
         let divider = || div().mx(px(8.)).my(px(5.)).h(px(1.)).bg(Theme::line_border());
         if m.batch {
-            // Right-click in 批量操作: the batch menu minus 添加快捷方式到, 转移所有权.
-            let n = self.batch.as_ref().map_or(0, |b| b.len());
+            // Right-click in 批量操作 (or on picked rows): the batch menu minus 添加快捷方式到, 转移所有权.
+            let n = self.checked().len();
             let menu = popover()
                 .id("batch-menu")
                 .occlude()

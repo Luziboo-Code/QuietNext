@@ -785,6 +785,7 @@ impl Workspace {
             container = container.child(div().absolute().left(px(x)).top(px(y)).w(px(w)).h(row_h).rounded(radius).bg(Theme::sidebar_drop_slot().opacity(a.unit())));
         }
         let batch = self.batch.clone();
+        let pick = self.pick.clone();
         // Landing cards last, so a dropped folder sinks over the rows opening under it.
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by_key(|&i| fd.fx[&rows[i].entry.id].lift.p > 0.005);
@@ -793,7 +794,7 @@ impl Workspace {
             let id = r.entry.id.clone();
             let [x, y, w] = drawn[i];
             let fx = fd.fx[&id];
-            let quiet = fd.pill.as_ref().is_some_and(|p| p.id == id) || batch.as_ref().is_some_and(|b| b.contains(&id)) || self.folder_drop_target(&id);
+            let quiet = fd.pill.as_ref().is_some_and(|p| p.id == id) || batch.as_ref().is_some_and(|b| b.contains(&id)) || pick.contains(&id) || self.folder_drop_target(&id);
             let hover = if quiet { 0. } else { fx.hover.unit() };
             let lift = fx.lift.unit();
             // A landing card is never clipped: it is still above the list.
