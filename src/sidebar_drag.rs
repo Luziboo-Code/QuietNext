@@ -125,6 +125,9 @@ struct Pill { id: String, pos: Spring, travel: bool }
 
 pub(crate) struct Drag {
     id: String,
+    /// Every top-level row being carried: the single row, or the picked docs
+    /// (a picked descendant rides with its picked ancestor).
+    ids: Vec<String>,
     start: Point<Pixels>,
     at: Point<Pixels>,
     offset: Point<Pixels>,
@@ -229,13 +232,37 @@ impl Workspace {
 
     pub(crate) fn arm_folder_drag(&mut self, id: &str, at: Point<Pixels>, cx: &mut Context<Self>) {
         let rows = self.drag_rows();
-        let Some(index) = rows.iter().position(|r| r.entry.id == id) else { return };
+        let Some(scroll_index) = rows.iter().position(|r| r.entry.id == id) else { return };
         let Some(bounds) = self.folder_drag.bounds.get() else { return };
-        let Some(s) = self.folder_drag.springs.get(id) else { return };
+        // Shift/Ctrl picks move together: dragging any picked row carries the
+        // whole selection (top-level rows in display order).
+        let mut ids: Vec<String> = vec![id.to_string()];
+        if self.pick.len() > 1 && self.pick.iter().any(|p| p == id) {
+            let sel: std::collections::HashSet<&str> = self.pick.iter().map(String::as_str).collect();
+            let mut top: Vec<String> = vec![];
+            for r in &rows {
+                if !sel.contains(r.entry.id.as_str()) { continue }
+                let mut cur = r.entry.meta.parent.clone();
+                let mut nested = false;
+                while let Some(p) = cur {
+                    if sel.contains(p.as_str()) { nested = true; break }
+                    cur = self.entries.iter().find(|e| e.id == p).and_then(|e| e.meta.parent.clone());
+                }
+                if !nested { top.push(r.entry.id.clone()); }
+            }
+            if !top.is_empty() { ids = top; }
+        }
+        let lead = if ids.iter().any(|x| x == id) { id.to_string() } else { ids[0].clone() };
+        let index = rows.iter().position(|r| r.entry.id == lead).unwrap_or(scroll_index);
+        let Some(s) = self.folder_drag.springs.get(&lead) else { return };
         let origin = bounds.origin + point(px(s.p[0]), px(s.p[1]));
+        let mut excluded: std::collections::HashSet<String> = Default::default();
+        {
+            let tree = crate::tree::Tree::new(&self.entries);
+            for d in &ids { excluded.extend(tree.subtree(d)); }
+        }
         self.folder_drag.active = Some(Drag {
-            id: id.to_string(), start: at, at, offset: at - origin, started: false,
-            excluded: crate::tree::Tree::new(&self.entries).subtree(id).into_iter().collect(),
+            id: lead, ids, start: at, at, offset: at - origin, started: false, excluded,
             index, depth: rows[index].depth, initial_depth: rows[index].depth, parent: rows[index].entry.meta.parent.clone(),
             original_index: index, original_depth: rows[index].depth, hover: None,
             ghost: Spring::new([f32::from(origin.x), f32::from(origin.y), s.p[2]]), lift: Fade::new(0., 520., 24.),
@@ -339,8 +366,10 @@ impl Workspace {
         if !d.started { self.folder_drag.active = None; cx.notify(); return; }
         let b = self.list_scroll.bounds();
         let cancel = cancel || d.at.x < b.left() || d.at.x > b.right() || d.at.y < b.top() || d.at.y > b.bottom();
-        let before = rows.get(d.index).filter(|r| r.entry.meta.parent == d.parent).map(|r| r.entry.id.clone());
-        let mut movement = PendingMove { id: d.id.clone(), parent: d.parent.clone(), before, history: 0 };
+        let before = rows.get(d.index).filter(|r| r.entry.meta.parent == d.parent && !d.ids.contains(&r.entry.id)).map(|r| r.entry.id.clone());
+        let ids = d.ids.clone();
+        let mut movements: Vec<PendingMove> = ids.iter().map(|mid| PendingMove { id: mid.clone(), parent: d.parent.clone(), before: before.clone(), history: 0 }).collect();
+        let mut movement = movements.remove(0);
         let depth = if cancel { d.original_depth } else { d.depth };
         let index = if cancel { d.original_index } else { d.index };
         // Drop the overlay immediately: normal row color and hit testing resume this frame.
@@ -367,10 +396,16 @@ impl Workspace {
             if let Some(parent) = &movement.parent { self.expanded.insert(parent.clone()); }
             let file_before = self.entries.clone();
             self.apply_tree_move(&movement);
+            for m in movements.iter_mut() { self.apply_tree_move(m); }
             movement.history = self.remember_tree_move(file_before, crate::settings::tr("拖拽移动", "Drag move"));
             self.folder_drag.pending.push_back(movement);
+            for m in movements { self.folder_drag.pending.push_back(m); }
             self.save_next_tree_move(cx);
             self.sync_sub_pages(cx);
+            // The carried selection landed: the pick moves on with its pages.
+            self.pick.clear();
+            self.pick_anchor = None;
+            if !ids.is_empty() { self.pick_anchor = Some(ids[0].clone()); }
         }
         cx.notify();
     }
@@ -844,6 +879,11 @@ impl Workspace {
     /// its chevron (or clicking the folder already shown) only folds and unfolds
     /// it, and ⌥ on the chevron does the same to every folder inside.
     fn sidebar_click(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // A click (no drag) ends the Shift/Ctrl selection and becomes its anchor.
+        if !self.pick.is_empty() {
+            self.pick.clear();
+            self.pick_anchor = Some(id.to_string());
+        }
         let on_icon = std::mem::take(&mut self.folder_drag.icon_press) && self.folder_drag.has_children(id);
         let all = std::mem::take(&mut self.folder_drag.icon_alt);
         if self.entries.iter().any(|e| e.id == id && e.meta.folder.is_some()) {
@@ -918,7 +958,7 @@ impl Workspace {
             // Lifted: a touch wider and higher than the row, with a shadow that grows in.
             let [x, y, width] = d.ghost.p;
             let l = d.lift.p.max(0.);
-            let inside = d.excluded.len().saturating_sub(1);
+            let inside = if d.ids.len() > 1 { d.excluded.len() } else { d.excluded.len().saturating_sub(1) };
             layer = layer.child(div().absolute().left(px(x - 3. * l)).top(px(y - l)).w(px(width + 6. * l)).h(px(crate::sidebar::ROW_H)).pr(px(6.)).rounded(px(crate::sidebar::ROW_R))
                 .bg(theme::raised(Theme::bg_body())).shadow(faded(theme::shadow_panel(), l.min(1.))).flex().items_center().text_color(Theme::text())
                 .child(row_face(e, self.expanded.contains(&e.id)).flex_1().min_w_0().pl(px(6. + 3. * l)))

@@ -596,9 +596,12 @@ impl Workspace {
                             cx.notify();
                             return;
                         }
-                        // A plain press collapses the selection and becomes its anchor.
-                        w.pick.clear();
-                        w.pick_anchor = Some(id.clone());
+                        // A plain press on a picked row keeps the selection so the
+                        // drag carries all of it; a press elsewhere collapses it.
+                        if !w.pick.contains(&id) {
+                            w.pick.clear();
+                            w.pick_anchor = Some(id.clone());
+                        }
                         w.arm_folder_drag(&id, ev.position, cx);
                     }
                     // A 置顶 row opens on press, as it did before 本机文件 rows moved to click (#272).
