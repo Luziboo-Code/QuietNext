@@ -443,6 +443,8 @@ pub struct Workspace {
     pub prof_base_field: Entity<TextField>,
     pub prof_model_field: Entity<TextField>,
     pub prof_form: bool,
+    /// 外观 › 侧栏颜色: the hex field beside the swatches.
+    pub sidebar_color_field: Entity<TextField>,
     /// 插件: the form of the Bilibili subtitle plugin.
     pub plugin_url: Entity<TextField>,
     pub plugin_cookie: Entity<TextField>,
@@ -940,6 +942,15 @@ impl Workspace {
             f.line_height = 18.;
             f
         });
+        let sidebar_color_field = cx.new(|cx| {
+            let mut f = TextField::new("#RRGGBB", cx);
+            f.size = 12.;
+            f.line_height = 18.;
+            if !crate::settings::prefs().sidebar_color.is_empty() {
+                f.set_text(&crate::settings::prefs().sidebar_color, cx);
+            }
+            f
+        });
         let plugin_url = cx.new(|cx| {
             let mut f = TextField::new(crate::settings::tr("粘贴 B 站视频链接…", "Paste a Bilibili video link…"), cx);
             f.size = 13.;
@@ -1182,6 +1193,7 @@ impl Workspace {
             prof_base_field,
             prof_model_field,
             prof_form: false,
+            sidebar_color_field,
             ai_menu: None,
             ai_skills: None,
             ai_skill: None,

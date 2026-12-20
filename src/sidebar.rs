@@ -192,7 +192,7 @@ impl Workspace {
             list = list.child(self.section(0, crate::settings::text("置顶"), cx));
             if !self.folded[0] {
                 for e in pinned {
-                    list = list.child(self.doc_row(e, "pinned", 0, false, cx));
+                    list = list.child(self.doc_row(e, "pinned", 0, false, window, cx));
                 }
             }
             list = list.child(div().h(px(GROUP_GAP - SECTION_TOP)));
@@ -217,7 +217,7 @@ impl Workspace {
                 .child(self.section(2, crate::settings::tr("本机文件", "Files on this computer"), cx));
             if !self.folded[2] {
                 for (e, depth) in local {
-                    section = section.child(self.doc_row(e, "local", depth, false, cx));
+                    section = section.child(self.doc_row(e, "local", depth, false, window, cx));
                 }
             }
             list = list.child(div().h(px(GROUP_GAP - SECTION_TOP))).child(section);
@@ -273,12 +273,15 @@ impl Workspace {
                 )
             });
 
+        // 外观 › 侧栏颜色: a custom surface over the window background when set.
+        let custom_bg = crate::theme::sidebar_custom();
         div()
             .w(px(self.sidebar_w(window)))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
+            .when(custom_bg.is_some(), |d| d.bg(custom_bg.unwrap()))
             .child(header)
             .child(nav)
             .child(self.sidebar_drop_zone(div().id("doc-list").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.list_scroll).child(list), cx))
@@ -717,11 +720,15 @@ impl Workspace {
             }))
     }
 
-    pub(crate) fn doc_row(&self, e: &Entry, key: &str, depth: usize, _kids: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn doc_row(&self, e: &Entry, key: &str, depth: usize, _kids: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let drop_target = self.folder_drop_target(&e.id);
         // 我的文档 rows float their buttons over the row's right end instead of reserving
         // the room: at rest the name runs to the edge, and it gives way as they fade in.
         let folder = e.meta.folder.is_some();
+        // 图标色彩 › 文件夹: neighbouring folders never share a colour.
+        let folder_tint = folder.then(|| crate::theme::folder_tint_in(&self.entries, &e.id));
+        let hovered = self.folder_drag.hovered.as_deref() == Some(e.id.as_str());
+        let shown_title = display_title(&e.title);
         let lib_batch = self.batch.is_some() && key == "doc";
         let float = key == "doc" && !lib_batch && self.rename.as_ref().is_none_or(|r| r.id != e.id);
         let menu_open = self.row_menu.as_ref().is_some_and(|m| m.id == e.id && !m.batch && m.pos.x < px(0.)) || (folder && self.create_menu.as_ref().is_some_and(|(p, _)| p.as_deref() == Some(e.id.as_str())));
@@ -766,23 +773,64 @@ impl Workspace {
                     )
                     .into_any_element()
             }
-            None => div()
-                .pl(px(9.))
-                .flex_1()
-                .min_w_0()
-                .text_size(px(theme::ui_font()))
-                .line_height(px(DOC_ROW_H))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .mr(px(give))
-                .text_color(if drop_target || selected || checked || picked { Theme::text() } else { Theme::sidebar_text() })
-                .child(ui_text(display_title(&e.title)))
-                .into_any_element(),
+            None => {
+                let text_color = if drop_target || selected || checked || picked { Theme::text() } else { Theme::sidebar_text() };
+                // A title cut short by the ellipsis scrolls across on hover so
+                // the whole name can be read.
+                let shift = if hovered {
+                    let font = theme::ui_font();
+                    let mut style = window.text_style();
+                    style.font_family = theme::ui_family().into();
+                    let text: SharedString = shown_title.clone().into();
+                    let runs = ui_text(text.clone()).runs(&style);
+                    let text_w = f32::from(window.text_system().shape_line(text, px(font), &runs, None).width);
+                    let avail = self.sidebar_w(window) - 2. * SB_X - (6. + 18. * depth as f32) - 20. - 9. - give;
+                    (text_w > avail + 2.).then(|| (text_w - avail + 14.).min(600.))
+                } else { None };
+                let base = div()
+                    .pl(px(9.))
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(theme::ui_font()))
+                    .line_height(px(DOC_ROW_H))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(text_color)
+                    .when(shift.is_some(), |d| d.opacity(0.))
+                    .child(ui_text(shown_title.clone()));
+                let mut inner = div().relative().flex_1().min_w_0().h_full().flex().items_center().mr(px(give)).child(base);
+                if let Some(shift) = shift {
+                    let dur = std::time::Duration::from_secs_f32((shift / 26. + 2.2).max(1.6));
+                    let text: SharedString = shown_title.clone().into();
+                    let key = SharedString::from(format!("marquee-{}", e.id));
+                    let moving = div()
+                        .relative()
+                        .flex_none()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .with_animation(key, Animation::new(dur).repeat(), move |d, t| {
+                            let off = if t < 0.15 { 0. } else if t < 0.55 { shift * (t - 0.15) / 0.4 } else if t < 0.8 { shift } else if t < 0.95 { shift * (1. - (t - 0.8) / 0.15) } else { 0. };
+                            d.ml(px(-off))
+                        })
+                        .child(ui_text(text));
+                    inner = inner.child(div().absolute().inset_0().pl(px(9.)).overflow_hidden().flex().items_center()
+                        .text_size(px(theme::ui_font())).line_height(px(DOC_ROW_H)).whitespace_nowrap().text_color(text_color)
+                        .child(moving));
+                }
+                inner.into_any_element()
+            }
         };
         let renaming = self.rename.as_ref().is_some_and(|r| r.id == e.id);
         let blocked = batch.is_some_and(|b| !checked && b.len() >= BATCH_LIMIT);
+        let hover_id = e.id.clone();
         self.row_base(e, key, cx)
+            // Pinned and 本机文件 rows track hover here too, for the title marquee.
+            .when(key != "doc", |d| d.on_hover(cx.listener(move |w, on: &bool, _, cx| {
+                if *on && w.folder_drag.hovered.as_ref() != Some(&hover_id) { w.folder_drag.hovered = Some(hover_id.clone()); cx.notify(); }
+                else if !*on && w.folder_drag.hovered.as_ref() == Some(&hover_id) { w.folder_drag.hovered = None; cx.notify(); }
+            })))
             .h(px(DOC_ROW_H))
             .w_full()
             .relative()
@@ -825,17 +873,20 @@ impl Workspace {
                             w.folder_drag.icon_alt = ev.modifiers.alt;
                         })))
                     .map(|d| match &e.icon {
-                    _ if local_toggle => d
-                        .child(div().absolute().inset_0().flex().items_center().justify_center().group_hover("doc-row", |s| s.opacity(0.))
-                            .child(crate::ui::folder_icon(open, ROW_ICON, &e.id)))
+                    _ if local_toggle => {
+                        let tint = folder_tint.unwrap_or_else(|| crate::theme::folder_tint(&e.id));
+                        d.child(div().absolute().inset_0().flex().items_center().justify_center().group_hover("doc-row", |s| s.opacity(0.))
+                            .child(crate::ui::folder_icon_coloured(open, ROW_ICON, tint)))
                         .child(div().absolute().inset_0().flex().items_center().justify_center().opacity(0.).group_hover("doc-row", |s| s.opacity(1.))
-                            .child(icon("disclosure", ROW_ICON, Theme::icon()).with_transformation(Transformation::rotate(radians(if open { std::f32::consts::FRAC_PI_2 } else { 0. }))))),
+                            .child(icon("disclosure", ROW_ICON, Theme::icon()).with_transformation(Transformation::rotate(radians(if open { std::f32::consts::FRAC_PI_2 } else { 0. })))))
+                    }
                     _ if folder => {
                         let s = if key == "doc" { self.folder_drag.pop(&e.id) } else { 1. };
+                        let tint = folder_tint.unwrap_or_else(|| crate::theme::folder_tint(&e.id));
                         let face = if drop_target {
-                            crate::ui::folder_input_icon(ROW_ICON, &e.id)
+                            crate::ui::folder_input_icon_coloured(ROW_ICON, tint)
                         } else {
-                            crate::ui::folder_icon(open, ROW_ICON, &e.id)
+                            crate::ui::folder_icon_coloured(open, ROW_ICON, tint)
                         };
                         d.child(div().absolute().inset_0().flex().items_center().justify_center().opacity(1. - chevron)
                             .child(face.with_transformation(Transformation::scale(size(s, s)))))

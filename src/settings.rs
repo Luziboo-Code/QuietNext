@@ -123,6 +123,10 @@ pub struct Preferences {
     /// most recent first.
     #[serde(default)]
     pub move_recent: Vec<String>,
+    /// 外观 › 侧栏颜色: a hex colour for the sidebar surface; empty keeps
+    /// the window background showing through.
+    #[serde(default)]
+    pub sidebar_color: String,
     /// 插件: the ids switched off (see `plugins`). Empty means every plugin is
     /// on, so one added in a later release is available until turned off.
     #[serde(default)]
@@ -261,7 +265,7 @@ pub struct AiProfile {
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), icon_color: true, ai_provider: String::new(), ai_profiles: Vec::new(), move_recent: Vec::new(), plugins_off: Vec::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ai_recent_skills: Vec::new(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), icon_color: true, ai_provider: String::new(), ai_profiles: Vec::new(), move_recent: Vec::new(), sidebar_color: String::new(), plugins_off: Vec::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ai_recent_skills: Vec::new(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
     }
 }
 
@@ -1478,6 +1482,39 @@ impl Workspace {
                             w.set_pref(|p| p.opaque_window = !p.opaque_window, cx);
                             window.refresh();
                         }))).into_any_element(),
+                    // 侧栏颜色: the sidebar's own surface; 默认 keeps the
+                    // window background (glass or opaque) showing through.
+                    row(tr("侧栏颜色", "Sidebar colour"), Some(tr("默认透出窗口背景；可点色块或输入 #RRGGBB 自定义底色。", "The default shows the window background; pick a swatch or enter #RRGGBB.").into()), {
+                        const SWATCHES: [(&str, &str); 8] = [("", "默认"), ("#eef1f5", "雾灰"), ("#e8eefc", "浅蓝"), ("#e7f4ee", "浅绿"), ("#fdf2e2", "暖杏"), ("#fdeaf1", "浅粉"), ("#f1eafd", "浅紫"), ("#f5f0e6", "米色")];
+                        let cur = prefs().sidebar_color.trim().to_lowercase();
+                        let mut sw = div().flex().items_center().gap(px(6.));
+                        for (hex, name) in SWATCHES {
+                            let active = cur == hex;
+                            let target = hex.to_string();
+                            let el = if hex.is_empty() {
+                                div().id("sidebar-swatch-default").h(px(22.)).px(px(9.)).flex().items_center().rounded(px(11.)).border_1()
+                                    .border_color(if active { Theme::primary() } else { Theme::line_border() })
+                                    .when(active, |d| d.text_color(Theme::primary())).when(!active, |d| d.text_color(Theme::text_caption()))
+                                    .cursor_pointer().text_size(px(11.)).child(tr("默认", "Default"))
+                            } else {
+                                let col = crate::themes::parse_color(hex).unwrap_or(Theme::line_border());
+                                div().id(SharedString::from(format!("sidebar-swatch-{name}")))
+                                    .size(px(22.)).rounded_full().border_1().border_color(if active { Theme::primary() } else { Theme::line_border() })
+                                    .when(active, |d| d.border_2())
+                                    .bg(col).cursor_pointer()
+                            };
+                            sw = sw.child(el.tip(name, None).on_click(cx.listener(move |w, _, window, cx| {
+                                let target = target.clone();
+                                w.sidebar_color_field.update(cx, |f, cx| f.set_text(&target, cx));
+                                w.set_pref(|p| p.sidebar_color = target, cx);
+                                window.refresh();
+                                cx.notify();
+                            })));
+                        }
+                        let field = div().w(px(92.)).h(px(26.)).px(px(6.)).flex().items_center().rounded(px(7.)).bg(Theme::fill_hover()).child(self.sidebar_color_field.clone());
+                        div().flex().items_center().gap(px(8.)).child(sw).child(field)
+                            .child(button("sidebar-color-apply", tr("应用", "Apply")).on_click(cx.listener(|w, _, window, cx| w.apply_sidebar_color(window, cx))))
+                    }).into_any_element(),
                     // 页宽设置: the default for documents that have not picked
                     // their own width; the document menu still overrides it.
                     row(tr("页宽设置", "Page width"), Some(tr("新文档的默认页宽。", "The default page width for new documents.").into()), {
@@ -1702,6 +1739,21 @@ impl Workspace {
             if p.ai_provider == id { p.ai_provider = crate::providers::CUSTOM.into(); }
         }, cx);
         self.show_toast(tr("已删除该配置（密钥仍保留在本机）", "Profile deleted (its key stays on this computer)"), cx);
+    }
+
+    /// 外观 › 侧栏颜色 › 应用: store the typed colour (empty: back to the
+    /// window background); anything that is not a colour is refused.
+    pub(crate) fn apply_sidebar_color(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.sidebar_color_field.read(cx).text.trim().to_string();
+        if !text.is_empty() && crate::themes::parse_color(&text).is_none() {
+            self.show_toast_kind(ui::ToastKind::Error, tr("请输入有效的颜色，例如 #E8EEFC", "Enter a valid colour, such as #E8EEFC"), cx);
+            return;
+        }
+        let stored = text.to_lowercase();
+        self.sidebar_color_field.update(cx, |f, cx| f.set_text(&stored, cx));
+        self.set_pref(|p| p.sidebar_color = stored, cx);
+        window.refresh();
+        cx.notify();
     }
 
     /// 设置 › 同步: WebDAV or S3, manual both ways, and a periodic two-way run.

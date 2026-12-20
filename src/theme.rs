@@ -93,13 +93,43 @@ pub fn icon_tint(name: &str) -> Option<Hsla> {
     Some(c(hex))
 }
 
-/// 图标色彩 › 文件夹: each folder takes one hue from the same palette, picked by
-/// its id so it holds as folders are added, renamed or reordered around it.
-pub fn folder_tint(seed: &str) -> Hsla {
-    const HUES: [u32; 8] = [0x336df4, 0x2dbeab, 0x35bd4b, 0xffc60a, 0xff811a, 0xd14345, 0x5b65f5, 0xe255a0];
+/// 图标色彩 › 文件夹: each folder takes one hue from the palette, picked by its
+/// id so it holds as folders are added, renamed or reordered around it.
+const FOLDER_HUES: [u32; 8] = [0x336df4, 0x2dbeab, 0x35bd4b, 0xffc60a, 0xff811a, 0xd14345, 0x5b65f5, 0xe255a0];
+fn folder_hue(seed: &str) -> usize {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in seed.as_bytes() { h ^= u64::from(*b); h = h.wrapping_mul(0x0000_0100_0000_01b3); }
-    crate::feishu_theme::c(HUES[(h % HUES.len() as u64) as usize])
+    (h % FOLDER_HUES.len() as u64) as usize
+}
+pub fn folder_tint(seed: &str) -> Hsla { crate::feishu_theme::c(FOLDER_HUES[folder_hue(seed)]) }
+
+/// 侧栏文件夹的颜色: the id hash hue, nudged along the palette whenever it
+/// would match the folder before it — its previous sibling, or the parent
+/// folder just above the first child — so neighbouring folders never share a
+/// colour. Deterministic for the current tree.
+pub fn folder_tint_in(entries: &[crate::store::Entry], id: &str) -> Hsla {
+    let tree = crate::tree::Tree::new(entries);
+    let mut stack: Vec<(Option<String>, Option<usize>)> = vec![(None, None)];
+    while let Some((parent, seed)) = stack.pop() {
+        let mut prev = seed;
+        for e in tree.children(parent.as_deref()) {
+            if e.meta.folder.is_none() { continue }
+            let mut idx = folder_hue(&e.id);
+            if prev == Some(idx) { idx = (idx + 1) % FOLDER_HUES.len(); }
+            if e.id == id { return crate::feishu_theme::c(FOLDER_HUES[idx]) }
+            prev = Some(idx);
+            stack.push((Some(e.id.clone()), Some(idx)));
+        }
+    }
+    folder_tint(id)
+}
+
+/// 外观 › 侧栏颜色: the custom sidebar surface when one is set and valid.
+pub fn sidebar_custom() -> Option<Hsla> {
+    let value = crate::settings::prefs().sidebar_color;
+    let value = value.trim();
+    if value.is_empty() { return None }
+    crate::themes::parse_color(value).map(adapt)
 }
 
 /// Full screen: no desktop behind the window, so the sidebar is a solid colour, not glass.

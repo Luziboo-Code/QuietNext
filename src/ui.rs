@@ -26,9 +26,17 @@ pub fn folder_icon(open: bool, size: f32, seed: &str) -> Svg {
     icon(name, size, color)
 }
 
+/// A folder's icon with an explicit colour (侧栏: neighbouring folders never
+/// share one, see `theme::folder_tint_in`).
+pub fn folder_icon_coloured(open: bool, size: f32, tint: Hsla) -> Svg {
+    let name = if open { "folder-open" } else { "folder" };
+    let color = if theme::icons_in_colour() { tint } else { Theme::icon() };
+    icon(name, size, color)
+}
+
 /// A folder's icon with the 拖入 state drawn instead.
-pub fn folder_input_icon(size: f32, seed: &str) -> Svg {
-    let color = if theme::icons_in_colour() { theme::folder_tint(seed) } else { Theme::icon() };
+pub fn folder_input_icon_coloured(size: f32, tint: Hsla) -> Svg {
+    let color = if theme::icons_in_colour() { tint } else { Theme::icon() };
     icon("folder-input", size, color)
 }
 
@@ -628,7 +636,7 @@ impl UiText {
         self
     }
 
-    fn runs(&self, style: &TextStyle) -> Vec<TextRun> {
+    pub(crate) fn runs(&self, style: &TextStyle) -> Vec<TextRun> {
         match &self.hit {
             Some((r, c)) => ui_runs(&self.text, style, std::slice::from_ref(r), *c),
             None => ui_runs(&self.text, style, &[], style.color),

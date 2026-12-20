@@ -158,7 +158,7 @@ pub(crate) struct SidebarDrag {
     fx: HashMap<String, RowFx>,
     shown: Vec<Row>,
     leaving: HashMap<String, Leaving>,
-    hovered: Option<String>,
+    pub(crate) hovered: Option<String>,
     primed: bool,
     pill: Option<Pill>,
     zone: Option<(Spring<4>, Fade)>,
@@ -847,7 +847,7 @@ impl Workspace {
                     .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.entry.title.clone()))
                     .into_any_element()
             } else {
-                self.doc_row(&r.entry, "doc", 0, r.entry.meta.folder.is_some(), cx).into_any_element()
+                self.doc_row(&r.entry, "doc", 0, r.entry.meta.folder.is_some(), window, cx).into_any_element()
             };
             let el = div().id(SharedString::from(format!("frow-{id}"))).h(row_h)
                 .opacity(fx.show.unit() * a)
