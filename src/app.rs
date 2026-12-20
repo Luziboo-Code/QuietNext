@@ -25,7 +25,7 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 const SAVE_MAX_DELAY: Duration = Duration::from_secs(2);
 
 actions!(workspace, [NewDoc, OpenFile, OpenFolder, ImportDoc, ImportFolder, ToggleSidebar, FocusSearch, FindInDoc, ReplaceInDoc, OpenSettings, OpenAbout, CheckForUpdates, GoHome, RandomDoc, CloseWindow, Quit,
-    HideApp, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, SplitView]);
+    HideApp, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, SplitView, MoveTo]);
 
 /// The menu bar, in the interface language.
 pub fn set_menus(cx: &mut App) {
@@ -104,6 +104,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-n", crate::quick_note::QuickNew, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-shift-i", ImportDoc, None),
+        KeyBinding::new("cmd-alt-m", MoveTo, None),
         KeyBinding::new("cmd-o", OpenFile, None),
         KeyBinding::new("cmd-shift-o", OpenFolder, None),
         KeyBinding::new("cmd-alt-home", GoHome, None),
@@ -442,8 +443,6 @@ pub struct Workspace {
     pub prof_base_field: Entity<TextField>,
     pub prof_model_field: Entity<TextField>,
     pub prof_form: bool,
-    /// 移动到: the recent folder whose shortcut is being recorded.
-    pub move_key_rec: Option<String>,
     /// 插件: the form of the Bilibili subtitle plugin.
     pub plugin_url: Entity<TextField>,
     pub plugin_cookie: Entity<TextField>,
@@ -1178,7 +1177,6 @@ impl Workspace {
             prof_base_field,
             prof_model_field,
             prof_form: false,
-            move_key_rec: None,
             ai_menu: None,
             ai_skills: None,
             ai_skill: None,
@@ -2970,6 +2968,14 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &CheckForUpdates, _, cx| { w.open_settings(crate::settings::Page::About, cx); crate::update::check(true, cx); }))
             .on_action(cx.listener(|w, _: &GoHome, _, cx| w.show_view(View::Home, cx)))
             .on_action(cx.listener(|w, _: &RandomDoc, window, cx| w.open_random_doc(window, cx)))
+            .on_action(cx.listener(|w, _: &MoveTo, window, cx| {
+                // 移动到: the open document's destination picker (also in 设置 › 快捷键).
+                if w.view == View::Doc && w.rename.is_none() && w.move_dlg.is_none()
+                    && let Some(id) = w.pane_doc(w.active_second).map(str::to_string) {
+                    w.batch = None;
+                    w.open_move(vec![id], window, cx);
+                }
+            }))
             .on_action(cx.listener(|w, _: &NewDoc, window, cx| w.new_doc(window, cx)))
             .on_action(cx.listener(|w, _: &ImportDoc, window, cx| w.open_import(window, cx)))
             .on_action(cx.listener(|w, _: &OpenFile, window, cx| w.open_file_dialog(window, cx)))
@@ -3026,7 +3032,7 @@ impl Render for Workspace {
                 }
             }))
             // Esc leaves 批量操作 (closing its menu or confirmation first), even from the editor.
-            .capture_key_down(cx.listener(|w, ev: &KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(|w, ev: &KeyDownEvent, _, cx| {
                 // A required update waits for 立即重启更新 (↩): no key reaches the window beneath.
                 if crate::update::blocking(cx) {
                     if ev.keystroke.key == "enter" { crate::update::install(cx); }
@@ -3035,8 +3041,6 @@ impl Render for Workspace {
                 }
                 let undo = ev.keystroke.modifiers.secondary(cx) && matches!(ev.keystroke.key.as_str(), "z" | "y");
                 if w.store.file_task_busy() || (w.file_history.busy && !undo) { cx.stop_propagation(); return; }
-                // 移动到: recording a folder shortcut takes the next stroke first.
-                if w.record_move_key(ev, window, cx) { return; }
                 // 版本历史: the editor keeps the caret, so Esc has to be taken
                 // before it reaches the read-only key handler.
                 if ev.keystroke.key == "escape" && w.preview.is_some() {
@@ -3052,8 +3056,6 @@ impl Render for Workspace {
                     w.end_folder_drag(true, cx); cx.stop_propagation(); return;
                 }
                 if w.record_shortcut(ev, cx) { return; }
-                // 移动到: a saved folder shortcut moves the open note there.
-                if w.try_move_key(ev, cx) { return; }
                 // Esc closes 每日.
                 if ev.keystroke.key == "escape" && w.daily.is_some() {
                     w.daily = None;
