@@ -1,16 +1,1 @@
-<svg
-  class="lucide lucide-baseline"
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="1.6"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M4 20h16" />
-  <path d="m6 16 6-12 6 12" />
-  <path d="M8 12h8" />
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.05" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20.4h16M6.2 16.4 12 4.4l5.8 12M8.8 12.2h6.4"/></svg>

@@ -1,18 +1,2 @@
-<svg
-  class="lucide lucide-list-todo"
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="1.6"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M13 5h8" />
-  <path d="M13 12h8" />
-  <path d="M13 19h8" />
-  <path d="m3 17 2 2 4-4" />
-  <rect x="3" y="4" width="6" height="6" rx="1" />
-</svg>
+<!-- iconfont 7077 · 5387664 · 待办任务 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 1024 1024" fill="currentColor"><path d="M503.466667 644.266667l-115.2-110.933334 59.733333-59.733333 55.466667 55.466667 98.133333-98.133334 59.733333 59.733334-157.866666 153.6zM384 256h256V213.333333h85.333333v42.666667h128v554.666667H170.666667V256h128V213.333333h85.333333v42.666667zM256 341.333333v384h512V341.333333H256z" fill="currentColor" /></svg>

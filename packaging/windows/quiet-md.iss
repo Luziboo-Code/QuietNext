@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.4.15"
+  #define AppVersion "0.4.16"
 #endif
 #ifndef AppSource
   #define AppSource "..\..\target\dist"

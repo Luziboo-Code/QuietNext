@@ -1,30 +1,41 @@
 # Interface icon style
 
-Every icon under `assets/icons/` follows one style. `tools/branding/normalize_ui_icons.py`
-enforces the mechanical parts; run it with `--write` after adding an icon.
+Every icon under `assets/icons/` and `assets/editor-icons/` is a single-ink linear
+glyph taken from iconfont line sets (the SVG header names the collection, id
+and original name), re-inked to `currentColor`. The shell tints each SVG as an
+alpha mask, so the geometry carries the look; a literal colour would not tint.
+
+## Sources
+
+- 线性图标库 — iconfont collection `43593` (微钉科技集团, free): primary set for
+  interface and editor icons.
+- Ant Design 官方图标库 — iconfont collection `9402` (typography, tables, file
+  types, alignment, arrows, folders, files).
+- Rookie 3.0 官方图标库 — iconfont collection `7077` (keyboard, history, todo
+  list, palette, check boxes and radio marks).
+- 阿里巴巴国际站官方图标库 — iconfont collection `19238` (editor cells, text
+  fields).
+- 阿里云控制台官方图标库 — iconfont collection `11607` (drag handle, misc).
+- 阿里妈妈图标库 — iconfont collection `20` (crop).
+- A few glyphs no iconfont set offers (H1–H6, quote marks, sidebar toggles,
+  table header toggles, button variants, baseline, wrap-text, swatch-none,
+  slash overlays, dot) are project line artwork.
 
 ## The rules
 
 | Property | Value | Why |
 |---|---|---|
-| Canvas | `viewBox="0 0 18 18"` | One grid, so glyphs share optical weight. |
-| Primary stroke | `1.5` | The outline of every shape. |
-| Detail stroke | `1.4` | Inner lines only (text rules, MD lettering, list markers). |
-| Caps and joins | `round` | Set on the root `<svg>`, inherited by every path. |
-| Fill | `none` on outlines, `currentColor` on solid marks | The shell tints each SVG as an alpha mask, so the geometry carries the look. A literal colour would not tint. |
-| Ink | one colour | No two-tone, no gradients, no shadows. |
-| Visual weight | 68–78 % of the canvas | Keeps a consistent margin across the set. |
-
-Two stroke weights, not one, because collapsing 1.4 to 1.5 thickens small glyphs
-such as `doc-md`'s lettering past legibility. Anything below 1.45 is detail.
+| Canvas | `viewBox="0 0 1024 1024"` for iconfont artwork | Source geometry is kept intact; GPUI scales it to the requested size. |
+| Line weight | about 42–56 units on 1024 | Matches iconfont's line sets, roughly 0.75–1.0 px at an 18 px display size — light, not heavy. |
+| Project line artwork | `viewBox="0 0 24 24"`, `stroke-width="1.05"`, round caps and joins | Same optical weight as the iconfont line sets. |
+| Fill | `currentColor` (iconfont glyphs are filled outlines; project artwork uses stroke `currentColor` with `fill="none"`) | One ink only: no two-tone, gradients or shadows. Faint dual-tone paths from Ant Design are dropped. |
 
 ## Checklist for a new icon
 
-1. Draw on the 18 px grid, centred, inside a 2.4–15.6 box.
-2. Start from a root `<svg>` that sets `stroke="currentColor"`, `stroke-width="1.5"`,
-   `stroke-linecap="round"`, `stroke-linejoin="round"`, `fill="none"`.
-3. Mark detail paths with `stroke-width="1.4"`; leave everything else to inherit 1.5.
-4. Add the `<!-- Project artwork (MIT). <semantic>: <what it is>. -->` header.
-5. Run `python tools/branding/normalize_ui_icons.py` and confirm it reports nothing.
-6. Render the contact sheet (`target/icon_sheet.py`) and check 18, 24 and 64 px.
-7. Update counts in `THIRD_PARTY.md` if the set size changed.
+1. Pick a linear glyph from the iconfont collections above; avoid filled (`-fill`) variants.
+2. Update the header comment: `<!-- iconfont <cid> · <id> · <name> -->`. For project
+   artwork use a short `<!-- Project artwork (MIT)... -->` line instead.
+3. Keep the geometry in its original viewBox; strip `class`/`style` and replace
+   any literal `fill`/`stroke` colour with `currentColor`.
+4. Render the contact sheet and check 18, 24 and 64 px before committing.
+5. Update counts in `THIRD_PARTY.md` if the set size changed.
