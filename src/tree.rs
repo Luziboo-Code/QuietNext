@@ -219,6 +219,7 @@ impl Workspace {
 
     fn close_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.move_dlg = None;
+        self.move_key_rec = None;
         if let Some(ed) = &self.editor {
             { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); }
         }
@@ -244,6 +245,15 @@ impl Workspace {
                 Err(e) => { failed = true; self.status = crate::app::SaveStatus::Failed(crate::localized_format!("移动失败：{}", "Could not move document: {}", crate::settings::diagnostic(&e.to_string()))); },
             }
         }
+        if !failed {
+            // 最近移动到: remember the destination so the move dialog can offer it.
+            let key = target.clone().unwrap_or_default();
+            self.set_pref(|p| {
+                p.move_recent.retain(|x| x != &key);
+                p.move_recent.insert(0, key.clone());
+                p.move_recent.truncate(8);
+            }, cx);
+        }
         if let Some(t) = &target {
             self.expanded.insert(t.clone());
             self.reveal_in_tree(&t.clone());
@@ -255,6 +265,85 @@ impl Workspace {
         cx.notify();
     }
 
+    /// 移动到: stop recording a shortcut, restoring the normal key bindings.
+    pub(crate) fn cancel_move_key_rec(&mut self, cx: &mut Context<Self>) {
+        if self.move_key_rec.take().is_some() {
+            crate::shortcuts::rebuild(cx);
+            cx.notify();
+        }
+    }
+
+    /// 移动到: record the next stroke as the shortcut for `id` (a folder id, or
+    /// `""` for 我的文档). Keystrokes come through `record_move_key` at the
+    /// workspace root while this is set.
+    pub(crate) fn start_move_key_rec(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_shortcut_recording(cx);
+        self.move_key_rec = Some(id.to_string());
+        window.focus(&self.focus, cx);
+        cx.clear_key_bindings();
+        cx.notify();
+    }
+
+    /// Keys while recording a move shortcut: Esc cancels, Backspace clears,
+    /// a stroke with ⌘ / Ctrl / Alt is kept (never a plain key that typing uses).
+    pub(crate) fn record_move_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.move_key_rec.clone() else { return false };
+        cx.stop_propagation();
+        if ev.is_held { return true; }
+        let k = &ev.keystroke;
+        let plain = k.modifiers == Modifiers::default();
+        let mut finish = |w: &mut Self, cx: &mut Context<Self>| {
+            w.move_key_rec = None;
+            crate::shortcuts::rebuild(cx);
+            if let Some(d) = &w.move_dlg {
+                let f = d.search.focus_handle(cx);
+                window.focus(&f, cx);
+            }
+            cx.notify();
+        };
+        if plain && k.key == "escape" { finish(self, cx); return true; }
+        if plain && k.key == "backspace" {
+            self.set_pref(|p| { p.move_keys.remove(&id); }, cx);
+            finish(self, cx);
+            self.show_toast(crate::settings::tr("已清除快捷键", "Shortcut cleared"), cx);
+            return true;
+        }
+        if matches!(k.key.as_str(), "shift" | "alt" | "ctrl" | "cmd" | "fn" | "control" | "platform" | "function") { return true; }
+        let m = k.modifiers;
+        if !(m.platform || m.control || m.alt) {
+            self.show_toast_kind(crate::ui::ToastKind::Error, crate::settings::tr("请与 ⌘ / Ctrl / Alt 一起按下", "Hold ⌘ / Ctrl / Alt with the key"), cx);
+            return true;
+        }
+        let stroke = k.unparse(crate::shortcuts::HOST_OS);
+        self.set_pref(|p| {
+            // One folder per stroke: drop it from any other destination.
+            p.move_keys.retain(|_, v| v != &stroke);
+            p.move_keys.insert(id.clone(), stroke.clone());
+        }, cx);
+        finish(self, cx);
+        self.show_toast(&crate::localized_format!("已设置快捷键 {}", "Shortcut set: {}", crate::shortcuts::pretty(&stroke)), cx);
+        true
+    }
+
+    /// 移动到: a saved folder shortcut pressed in an open note moves it there.
+    pub(crate) fn try_move_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if self.move_key_rec.is_some() || self.move_dlg.is_some() || self.view != crate::app::View::Doc
+            || self.rename.is_some() || self.confirm.is_some() { return false; }
+        if ev.keystroke.modifiers == Modifiers::default() { return false; }
+        let keys = crate::settings::prefs().move_keys;
+        if keys.is_empty() { return false; }
+        let stroke = ev.keystroke.unparse(crate::shortcuts::HOST_OS);
+        let Some(target) = keys.iter().find(|(_, v)| **v == stroke).map(|(k, _)| k.clone()) else { return false };
+        // A destination removed since: ignore the shortcut.
+        if !target.is_empty() && !self.entries.iter().any(|e| e.id == target && e.meta.folder.is_some()) { return false; }
+        let Some(doc) = self.pane_doc(self.active_second).map(str::to_string) else { return false };
+        cx.stop_propagation();
+        let ids = [doc];
+        let target = if target.is_empty() { None } else { Some(target) };
+        self.move_docs(&ids, target, cx);
+        true
+    }
+
     /// The 移动到 dialog: 我的文档 on the left, its page tree on the right.
     /// Quiet selection fills, a 30pt search field, the modal buttons.
     pub(crate) fn render_move_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -263,6 +352,25 @@ impl Workspace {
         let hidden: HashSet<String> = dlg.ids.iter().flat_map(|id| tree.subtree(id)).collect();
         let q = dlg.search.read(cx).text.trim().to_lowercase();
         let border = Theme::line_border();
+        let row = |key: String, selected: bool| {
+            div()
+                .id(SharedString::from(key))
+                .h(px(30.))
+                .mb(px(2.))
+                .pr(px(5.))
+                .flex()
+                .items_center()
+                .rounded(px(ROW_RADIUS))
+                .cursor_pointer()
+                .when(selected, |d| d.bg(Theme::fill_hover_strong()))
+                .when(!selected, |d| d.hover(|s| s.bg(Theme::fill_hover())))
+        };
+        let title = |t: String| div().ml(px(9.)).flex_1().min_w_0().text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(t));
+        let page_icon = |e: &Entry| match &e.icon {
+            _ if e.meta.folder.is_some() => crate::ui::folder_icon(false, 16., &e.id).into_any_element(),
+            Some(em) => div().size(px(16.)).flex_none().flex().items_center().justify_center().text_size(px(14.)).child(em.clone()).into_any_element(),
+            None => icon(crate::search::file_glyph(&e.meta), 16., Theme::icon()).into_any_element(),
+        };
 
         let search = div()
             .mt(px(12.))
@@ -282,6 +390,61 @@ impl Workspace {
             .child(div().flex_1().min_w_0().ml(px(6.)).flex().child(dlg.search.clone()));
         // The location column reads like a sidebar: a grey surface and
         // a quiet pill for the selected location.
+        // 最近移动到: destinations used before, with an optional shortcut that
+        // moves the open note straight there without opening this dialog.
+        let prefs = crate::settings::prefs();
+        let recent: Vec<String> = if q.is_empty() {
+            prefs.move_recent.iter().filter(|id| id.is_empty() || self.entries.iter().any(|e| &e.id == *id && e.meta.folder.is_some())).cloned().collect()
+        } else {
+            vec![]
+        };
+        let mut recent_rows: Vec<AnyElement> = vec![];
+        if !recent.is_empty() {
+            recent_rows.push(div().px(px(14.)).mt(px(12.)).mb(px(4.)).text_size(px(10.5)).text_color(Theme::text_placeholder())
+                .child(crate::settings::tr("最近移动", "Recent targets")).into_any_element());
+        }
+        for rid in recent {
+            let label = if rid.is_empty() { crate::settings::tr("我的文档", "My documents").to_string() } else { self.entries.iter().find(|e| e.id == rid).map(|e| display_title(&e.title)).unwrap_or_default() };
+            let sel = dlg.target.as_ref().is_some_and(|t| if rid.is_empty() { t.is_none() } else { t.as_deref() == Some(rid.as_str()) });
+            let pick = rid.clone();
+            let (rid_key, rid_badge) = (rid.clone(), rid.clone());
+            let recording = self.move_key_rec.as_deref() == Some(rid.as_str());
+            let key = prefs.move_keys.get(&rid).cloned().unwrap_or_default();
+            let badge_text = if recording { crate::settings::tr("按下组合键…", "Press a key…").to_string() } else if key.is_empty() { crate::settings::tr("设快捷键", "Set key").to_string() } else { crate::shortcuts::pretty(&key) };
+            let badge = div().id(SharedString::from(format!("move-key-{rid_key}"))).flex_none().h(px(20.)).px(px(6.)).flex().items_center()
+                .rounded(px(5.)).border_1().cursor_pointer().text_size(px(10.))
+                .border_color(if recording { Theme::primary() } else { Theme::line_border() })
+                .when(recording, |d| d.bg(Theme::fill_hover()).text_color(Theme::text()))
+                .when(!recording && key.is_empty(), |d| d.text_color(Theme::text_placeholder()))
+                .when(!recording && !key.is_empty(), |d| d.text_color(Theme::text_caption()).bg(crate::theme::raised(Theme::bg_body())))
+                .hover(|s| s.bg(Theme::fill_hover_strong()))
+                .child(badge_text)
+                .on_click(cx.listener(move |w, _, window, cx| {
+                    cx.stop_propagation();
+                    if w.move_key_rec.as_deref() == Some(rid_badge.as_str()) {
+                        w.cancel_move_key_rec(cx);
+                    } else {
+                        w.start_move_key_rec(&rid_badge, window, cx);
+                    }
+                    cx.notify();
+                }));
+            recent_rows.push(
+                row(format!("move-recent-{rid_key}"), sel)
+                    .pl(px(10.))
+                    .pr(px(4.))
+                    .gap(px(2.))
+                    .child(icon(if rid_key.is_empty() { "library" } else { "folder" }, 15., Theme::icon()))
+                    .child(title(label))
+                    .child(badge)
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        if let Some(d) = w.move_dlg.as_mut() {
+                            d.target = Some(if pick.is_empty() { None } else { Some(pick.clone()) });
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
         let left = div()
             .w(px(240.))
             .flex_none()
@@ -302,27 +465,9 @@ impl Workspace {
                     .bg(Theme::fill_hover_strong())
                     .child(icon("library", 15., Theme::icon()))
                     .child(div().ml(px(8.)).text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).child(crate::settings::tr("我的文档", "My documents"))),
-            );
+            )
+            .children(recent_rows);
 
-        let row = |key: String, selected: bool| {
-            div()
-                .id(SharedString::from(key))
-                .h(px(30.))
-                .mb(px(2.))
-                .pr(px(5.))
-                .flex()
-                .items_center()
-                .rounded(px(ROW_RADIUS))
-                .cursor_pointer()
-                .when(selected, |d| d.bg(Theme::fill_hover_strong()))
-                .when(!selected, |d| d.hover(|s| s.bg(Theme::fill_hover())))
-        };
-        let title = |t: String| div().ml(px(9.)).flex_1().min_w_0().text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(t));
-        let page_icon = |e: &Entry| match &e.icon {
-            _ if e.meta.folder.is_some() => crate::ui::folder_icon(false, 16., &e.id).into_any_element(),
-            Some(em) => div().size(px(16.)).flex_none().flex().items_center().justify_center().text_size(px(14.)).child(em.clone()).into_any_element(),
-            None => icon(crate::search::file_glyph(&e.meta), 16., Theme::icon()).into_any_element(),
-        };
         let mut list = div().id("move-tree").flex_1().min_w_0().px(px(8.)).py(px(12.)).overflow_y_scroll().track_scroll(&dlg.scroll);
         if q.is_empty() {
             list = list.child(

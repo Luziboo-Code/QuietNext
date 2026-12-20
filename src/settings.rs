@@ -116,6 +116,16 @@ pub struct Preferences {
     /// which are matched on the endpoint instead.
     #[serde(default)]
     pub ai_provider: String,
+    /// 设置 › AI 配置 › 新建配置: profiles the user saved (name, endpoint, model).
+    #[serde(default)]
+    pub ai_profiles: Vec<AiProfile>,
+    /// 移动到: folders (ids, `""` for 我的文档) picked as move targets before,
+    /// most recent first.
+    #[serde(default)]
+    pub move_recent: Vec<String>,
+    /// 移动到: per-folder move shortcuts — folder id (or `""`) → keystroke.
+    #[serde(default)]
+    pub move_keys: std::collections::BTreeMap<String, String>,
     /// 插件: the ids switched off (see `plugins`). Empty means every plugin is
     /// on, so one added in a later release is available until turned off.
     #[serde(default)]
@@ -242,10 +252,19 @@ fn keep_blank_lines_default() -> bool { true }
 /// rest of this build shows.
 fn colour_icons_default() -> bool { true }
 
+/// 设置 › AI 配置: a provider profile the user created and saved.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AiProfile {
+    pub id: String,
+    pub name: String,
+    pub base: String,
+    pub model: String,
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), icon_color: true, ai_provider: String::new(), plugins_off: Vec::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ai_recent_skills: Vec::new(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), icon_color: true, ai_provider: String::new(), ai_profiles: Vec::new(), move_recent: Vec::new(), move_keys: std::collections::BTreeMap::new(), plugins_off: Vec::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ai_recent_skills: Vec::new(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
     }
 }
 
@@ -503,7 +522,7 @@ const THEME_CSS: bool = false;
 /// is picked and which is highlighted, and what picking one does.
 pub struct PrefMenu {
     id: &'static str,
-    labels: Vec<&'static str>,
+    labels: Vec<String>,
     selected: usize,
     focused: usize,
     on: std::rc::Rc<dyn Fn(&mut Workspace, usize, &mut Context<Workspace>)>,
@@ -754,11 +773,11 @@ impl Workspace {
     }
 
     /// A choice as a dropdown button, like 界面语言's: the picked label, a menu of the rest.
-    fn select(&self, id: &'static str, labels: Vec<&'static str>, selected: usize, on: impl Fn(&mut Workspace, usize, &mut Context<Workspace>) + 'static, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn select(&self, id: &'static str, labels: Vec<String>, selected: usize, on: impl Fn(&mut Workspace, usize, &mut Context<Workspace>) + 'static, cx: &mut Context<Self>) -> Stateful<Div> {
         let open = self.pref_menu.as_ref().is_some_and(|m| m.id == id);
         let anchors = self.pref_anchors.clone();
         let on: std::rc::Rc<dyn Fn(&mut Workspace, usize, &mut Context<Workspace>)> = std::rc::Rc::new(on);
-        popup_button(id, labels.get(selected).copied().unwrap_or_default(), open)
+        popup_button(id, labels.get(selected).cloned().unwrap_or_default(), open)
             .child(canvas(move |b, _, _| { anchors.borrow_mut().insert(id, b); }, |_, _, _, _| {}).absolute().inset_0())
             .relative()
             .on_click(cx.listener(move |w, _, _, cx| {
@@ -777,7 +796,7 @@ impl Workspace {
             let g = SharedString::from(format!("{}-opt-{i}", m.id));
             ui::menu_row(g.clone(), g.clone())
                 .when(i == m.focused, |d| d.bg(Theme::fill_hover()))
-                .child(div().flex_1().min_w_0().overflow_hidden().child(ui::menu_label(*label, g.clone(), gpui::white())))
+                .child(div().flex_1().min_w_0().overflow_hidden().child(ui::menu_label(label.clone(), g.clone(), gpui::white())))
                 .child(div().flex_none().w(px(14.)).when(i == m.selected, |d| d.child(ui::menu_glyph("check", 14., g.clone()))))
                 .on_hover(cx.listener(move |w, hovered: &bool, _, cx| if *hovered && let Some(m) = &mut w.pref_menu && m.focused != i { m.focused = i; cx.notify(); }))
                 .on_click(cx.listener(move |w, _, _, cx| w.pick_pref(i, cx)))
@@ -1193,7 +1212,7 @@ impl Workspace {
             vec![]
         } else {
             let sel = browsers.iter().position(|b| *b == p.browser).map_or(0, |i| i + 1);
-            let labels: Vec<&'static str> = std::iter::once(tr("系统默认", "Default")).chain(browsers.iter().copied()).collect();
+            let labels: Vec<String> = std::iter::once(tr("系统默认", "Default")).chain(browsers.iter().copied()).map(str::to_string).collect();
             vec![row(tr("打开链接", "Open links"), desc(tr("链接与网页搜索使用的浏览器。", "The browser that opens links and web searches.")), {
                 self.select("browser", labels, sel, |w, i, cx| {
                     let app = crate::settings::browser_at(i);
@@ -1230,14 +1249,14 @@ impl Workspace {
                 // The key as bound (Ctrl+N off macOS, or the user's own), in every language's text.
                 row(tr("快捷新建默认类型", "Quick new (⌘N)").replace("⌘N", new_key), Some(tr("⌘N 新建的内容；「记住上次」沿用上次的选择。", "What ⌘N creates; “Last used” repeats the last choice.").replace("⌘N", new_key).into()), {
                     let sel = match p.new_default.as_str() { "doc" => 1, "markdown" => 2, _ => 0 };
-                    self.select("quick-new", vec![tr("记住上次", "Last used"), tr("文档", "Document"), "Markdown"], sel,
+                    self.select("quick-new", vec![tr("记住上次", "Last used").to_string(), tr("文档", "Document").to_string(), "Markdown".to_string()], sel,
                         |w, i, cx| w.set_pref(|p| p.new_default = ["", "doc", "markdown"][i].into(), cx), cx)
                 }).into_any_element(),
                 // 网页搜索 opens the selection in the browser; which site is the
                 // user's habit, so it is a preference rather than a constant.
                 row(tr("网页搜索", "Web search"), desc(tr("搜索选中文字时使用的网站。", "The site used to search selected text.")), {
                     let sel = match p.search_engine.as_str() { "baidu" => 1, "bing" => 2, "duckduckgo" => 3, _ => 0 };
-                    self.select("search-engine", vec!["Google", tr("百度", "Baidu"), "Bing", "DuckDuckGo"], sel,
+                    self.select("search-engine", vec!["Google".to_string(), tr("百度", "Baidu").to_string(), "Bing".to_string(), "DuckDuckGo".to_string()], sel,
                         |w, i, cx| w.set_pref(|p| p.search_engine = ["", "baidu", "bing", "duckduckgo"][i].into(), cx), cx)
                 }).into_any_element(),
                 row(tr("随机打开文档", "Random document"), desc(tr("在所选范围内随机打开一篇。", "Opens a random document from the chosen scope.")),
@@ -1562,22 +1581,55 @@ impl Workspace {
         let p = prefs();
         let list = crate::providers::all();
         let (picked, known) = crate::providers::index_of(&p.ai_provider, &p.ai_base_url);
-        let names: Vec<&'static str> = list.iter().map(|p| p.name).collect();
+        let names: Vec<String> = list.iter().map(|p| p.name.clone()).collect();
         // 服务商: filling the endpoint and model is what picking one does; both
         // stay editable, and 自定义 leaves them as they are.
-        let provider = self.select("ai-provider", names.clone(), picked,
+        let provider = self.select("ai-provider", names, picked,
             |w, i, cx| w.pick_ai_provider(i, cx), cx);
+        let selected_id = list.get(picked).map(|p| p.id.clone()).unwrap_or_default();
+        let is_user = selected_id.starts_with(crate::providers::USER_PREFIX);
+        // 新建配置…: name a provider of your own and keep it in the list; a
+        // saved profile can also be removed again.
+        let mut provider_ctrl = div().flex().items_center().gap(px(8.)).child(provider)
+            .child(button("new-ai-profile", tr("新建配置…", "New profile…"))
+                .on_click(cx.listener(|w, _, _, cx| w.open_profile_form(cx))));
+        if is_user {
+            let id = selected_id.clone();
+            provider_ctrl = provider_ctrl.child(button("del-ai-profile", tr("删除", "Delete"))
+                .on_click(cx.listener(move |w, _, _, cx| w.delete_profile(&id, cx))));
+        }
         // 模型: when the chosen provider lists a few, a menu beside the field
         // saves typing the exact id. Free text is still the field's.
-        let models: Vec<&'static str> = if known { list[picked].models.to_vec() } else { vec![] };
+        let models: Vec<String> = if known { list[picked].models.clone() } else { vec![] };
         let model_pick = (models.len() > 1).then(|| {
-            let sel = models.iter().position(|m| *m == prefs().ai_model).unwrap_or(0);
+            let current = prefs().ai_model;
+            let sel = models.iter().position(|m| m == &current).unwrap_or(0);
             self.select("ai-model-pick", models, sel, |w, i, cx| w.pick_ai_model(i, cx), cx)
+        });
+        let form = self.prof_form.then(|| {
+            let small = |e: Entity<TextField>| div().w(px(260.)).h(px(30.)).px(px(8.)).flex().items_center().rounded(px(8.)).bg(Theme::fill_hover()).child(e);
+            div().w_full().flex().flex_col().gap(px(8.))
+                .child(caption(tr("新建 AI 配置", "New AI profile")))
+                .child(group(None, vec![
+                    row(tr("配置名称", "Profile name"), desc(tr("显示在服务商下拉里的名字。", "The name shown in the provider list.")),
+                        small(self.prof_name_field.clone())).into_any_element(),
+                    row(tr("接口地址", "Endpoint"), desc(tr("OpenAI 兼容接口地址，例如 https://api.example.com/v1。", "An OpenAI-compatible endpoint, such as https://api.example.com/v1.")),
+                        small(self.prof_base_field.clone())).into_any_element(),
+                    row(tr("模型", "Model"), desc(tr("默认模型 id，例如 gpt-4o-mini。", "The default model id, such as gpt-4o-mini.")),
+                        small(self.prof_model_field.clone())).into_any_element(),
+                    row(tr("保存配置", "Save profile"), desc(tr("保存后自动选中，并填入上方接口、模型与密钥输入框。", "Saving selects it and fills the endpoint, model and key fields above.")),
+                        div().flex().items_center().gap(px(8.))
+                            .child(button("prof-cancel", tr("取消", "Cancel"))
+                                .on_click(cx.listener(|w, _, _, cx| { w.prof_form = false; cx.notify(); })))
+                            .child(button("prof-save", tr("保存", "Save"))
+                                .on_click(cx.listener(|w, _, _, cx| w.save_profile(cx)))))
+                        .into_any_element(),
+                ]))
         });
         div().w_full().flex().flex_col().gap(px(28.))
             .child(group(None, vec![
-                row(tr("服务商", "Provider"), desc(tr("选一个预设即可填入接口与模型，仍可手动修改；选「自定义」保留当前内容。", "Picking a preset fills in the endpoint and model; both stay editable, and 自定义 keeps what is there.")),
-                    provider).into_any_element(),
+                row(tr("服务商", "Provider"), desc(tr("选一个预设或已保存的配置即可填入接口与模型，仍可手动修改；选「自定义」保留当前内容。", "Picking a preset or a saved profile fills in the endpoint and model; both stay editable, and 自定义 keeps what is there.")),
+                    provider_ctrl).into_any_element(),
                 row(tr("接口地址", "Endpoint"), desc(tr("OpenAI 兼容接口，例如 https://api.openai.com/v1。", "An OpenAI-compatible endpoint, such as https://api.openai.com/v1.")),
                     field(self.ai_base_field.clone())).into_any_element(),
                 row(tr("模型", "Model"), desc(tr("例如 gpt-4o-mini 或 deepseek-chat。", "For example gpt-4o-mini or deepseek-chat.")),
@@ -1600,9 +1652,59 @@ impl Workspace {
                         .when(self.ai_test_result.as_ref().is_some_and(|(ok, _)| !*ok), |d| d.text_color(Theme::danger()))
                         .on_click(cx.listener(|w, _, window, cx| w.test_ai_connection(window, cx)))).into_any_element(),
             ]))
+            .children(form)
             .child(div().px(px(4.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption())
                 .child(tr("这一组设置由 AI 助手与复习的卡片生成共用，密钥只保存在本机。", "Shared by the AI assistant and review card generation; the key stays on this computer.")))
             .into_any_element()
+    }
+
+    /// 设置 › AI 配置 › 新建配置…: open the form, prefilled from what is in use.
+    pub(crate) fn open_profile_form(&mut self, cx: &mut Context<Self>) {
+        let p = prefs();
+        self.prof_form = true;
+        self.prof_name_field.update(cx, |f, cx| f.set_text("", cx));
+        self.prof_base_field.update(cx, |f, cx| f.set_text(&p.ai_base_url, cx));
+        self.prof_model_field.update(cx, |f, cx| f.set_text(&p.ai_model, cx));
+        cx.notify();
+    }
+
+    /// 设置 › AI 配置 › 新建配置 › 保存: keep the name, endpoint and model as a
+    /// profile in the dropdown and switch to it, with its key already filled in.
+    pub(crate) fn save_profile(&mut self, cx: &mut Context<Self>) {
+        let name = self.prof_name_field.read(cx).text.trim().to_string();
+        let base = self.prof_base_field.read(cx).text.trim().to_string();
+        let model = self.prof_model_field.read(cx).text.trim().to_string();
+        if name.is_empty() || base.is_empty() || model.is_empty() {
+            self.show_toast_kind(ui::ToastKind::Error, tr("请填写名称、接口地址和模型", "Fill in the name, endpoint and model"), cx);
+            return;
+        }
+        let id = format!("{}{}", crate::providers::USER_PREFIX, uuid::Uuid::new_v4());
+        let profile = AiProfile { id: id.clone(), name: name.clone(), base: base.clone(), model: model.clone() };
+        let key = crate::review::ai_key_for(&base);
+        self.ai_base_field.update(cx, |f, cx| f.set_text(&base, cx));
+        self.ai_model_field.update(cx, |f, cx| f.set_text(&model, cx));
+        self.ai_key_field.update(cx, |f, cx| f.set_text(&key, cx));
+        self.prof_form = false;
+        self.ai_test_result = None;
+        self.set_pref(|p| {
+            p.ai_profiles.retain(|x| x.id != id);
+            p.ai_profiles.push(profile);
+            p.ai_provider = id.clone();
+            p.ai_base_url = base;
+            p.ai_model = model;
+        }, cx);
+        self.show_toast(&crate::localized_format!("已保存配置「{}」", "Saved profile “{}”", name), cx);
+    }
+
+    /// 设置 › AI 配置 › 删除: drop a user profile from the list; its key stays on
+    /// the computer and comes back if the same endpoint is added again.
+    pub(crate) fn delete_profile(&mut self, id: &str, cx: &mut Context<Self>) {
+        let id = id.to_string();
+        self.set_pref(|p| {
+            p.ai_profiles.retain(|x| x.id != id);
+            if p.ai_provider == id { p.ai_provider = crate::providers::CUSTOM.into(); }
+        }, cx);
+        self.show_toast(tr("已删除该配置（密钥仍保留在本机）", "Profile deleted (its key stays on this computer)"), cx);
     }
 
     /// 设置 › 同步: WebDAV or S3, manual both ways, and a periodic two-way run.
@@ -1886,24 +1988,24 @@ impl Workspace {
     pub(crate) fn pick_ai_provider(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(p) = crate::providers::all().into_iter().nth(i) else { return };
         if p.base.is_empty() {
-            self.set_pref(|pref| pref.ai_provider = p.id.into(), cx);
+            self.set_pref(|pref| pref.ai_provider = p.id, cx);
             return;
         }
-        let model = p.models.first().copied().unwrap_or_default();
+        let model = p.models.first().cloned().unwrap_or_default();
         // A key file from before the picker has one key for the endpoint that is
         // configured now; move it there before switching, or the new provider
         // would show it as its own.
         crate::review::migrate_legacy_key(&prefs().ai_base_url);
-        self.ai_base_field.update(cx, |f, cx| f.set_text(p.base, cx));
-        self.ai_model_field.update(cx, |f, cx| f.set_text(model, cx));
+        self.ai_base_field.update(cx, |f, cx| f.set_text(&p.base, cx));
+        self.ai_model_field.update(cx, |f, cx| f.set_text(&model, cx));
         // Each provider keeps its own key; show the one this endpoint has.
-        let key = crate::review::ai_key_for(p.base);
+        let key = crate::review::ai_key_for(&p.base);
         self.ai_key_field.update(cx, |f, cx| f.set_text(&key, cx));
         self.ai_test_result = None;
         self.set_pref(|pref| {
-            pref.ai_provider = p.id.into();
-            pref.ai_base_url = p.base.into();
-            if !model.is_empty() { pref.ai_model = model.into(); }
+            pref.ai_provider = p.id;
+            pref.ai_base_url = p.base;
+            if !model.is_empty() { pref.ai_model = model; }
         }, cx);
     }
 
@@ -1911,10 +2013,10 @@ impl Workspace {
     pub(crate) fn pick_ai_model(&mut self, i: usize, cx: &mut Context<Self>) {
         let p = prefs();
         let Some(p) = crate::providers::by_base(&p.ai_base_url) else { return };
-        let Some(model) = p.models.get(i).copied() else { return };
-        self.ai_model_field.update(cx, |f, cx| f.set_text(model, cx));
+        let Some(model) = p.models.get(i).cloned() else { return };
+        self.ai_model_field.update(cx, |f, cx| f.set_text(&model, cx));
         self.ai_test_result = None;
-        self.set_pref(|pref| pref.ai_model = model.into(), cx);
+        self.set_pref(|pref| pref.ai_model = model, cx);
     }
 
     pub(crate) fn save_ai_settings(&mut self, cx: &mut Context<Self>) {
@@ -1933,7 +2035,7 @@ impl Workspace {
         // one, so saving straight after picking it does not undo the choice.
         let unchanged = old.ai_base_url.trim().trim_end_matches('/') == base.trim_end_matches('/');
         if !(old.ai_provider == crate::providers::CUSTOM && unchanged) {
-            p.ai_provider = crate::providers::id_for_base(&base).into();
+            p.ai_provider = crate::providers::id_for_base(&base);
         }
         p.ai_base_url = base;
         p.ai_model = model;

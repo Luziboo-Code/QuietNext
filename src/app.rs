@@ -437,6 +437,13 @@ pub struct Workspace {
     pub ai_open: bool,
     pub ai_messages: Vec<crate::ai::Msg>,
     pub ai_input: Entity<TextField>,
+    /// 设置 › AI 配置: the "new profile" form's fields and whether it is open.
+    pub prof_name_field: Entity<TextField>,
+    pub prof_base_field: Entity<TextField>,
+    pub prof_model_field: Entity<TextField>,
+    pub prof_form: bool,
+    /// 移动到: the recent folder whose shortcut is being recorded.
+    pub move_key_rec: Option<String>,
     /// 插件: the form of the Bilibili subtitle plugin.
     pub plugin_url: Entity<TextField>,
     pub plugin_cookie: Entity<TextField>,
@@ -911,6 +918,24 @@ impl Workspace {
             f.line_height = 18.;
             f
         });
+        let prof_name_field = cx.new(|cx| {
+            let mut f = TextField::new(crate::settings::tr("例如 我的网关", "For example My gateway"), cx);
+            f.size = 12.;
+            f.line_height = 18.;
+            f
+        });
+        let prof_base_field = cx.new(|cx| {
+            let mut f = TextField::new("https://api.example.com/v1", cx);
+            f.size = 12.;
+            f.line_height = 18.;
+            f
+        });
+        let prof_model_field = cx.new(|cx| {
+            let mut f = TextField::new("gpt-4o-mini", cx);
+            f.size = 12.;
+            f.line_height = 18.;
+            f
+        });
         let plugin_url = cx.new(|cx| {
             let mut f = TextField::new(crate::settings::tr("粘贴 B 站视频链接…", "Paste a Bilibili video link…"), cx);
             f.size = 13.;
@@ -1149,6 +1174,11 @@ impl Workspace {
             plugin_cookie,
             plugin_busy: false,
             plugin_msg: None,
+            prof_name_field,
+            prof_base_field,
+            prof_model_field,
+            prof_form: false,
+            move_key_rec: None,
             ai_menu: None,
             ai_skills: None,
             ai_skill: None,
@@ -2996,7 +3026,7 @@ impl Render for Workspace {
                 }
             }))
             // Esc leaves 批量操作 (closing its menu or confirmation first), even from the editor.
-            .capture_key_down(cx.listener(|w, ev: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|w, ev: &KeyDownEvent, window, cx| {
                 // A required update waits for 立即重启更新 (↩): no key reaches the window beneath.
                 if crate::update::blocking(cx) {
                     if ev.keystroke.key == "enter" { crate::update::install(cx); }
@@ -3005,6 +3035,8 @@ impl Render for Workspace {
                 }
                 let undo = ev.keystroke.modifiers.secondary(cx) && matches!(ev.keystroke.key.as_str(), "z" | "y");
                 if w.store.file_task_busy() || (w.file_history.busy && !undo) { cx.stop_propagation(); return; }
+                // 移动到: recording a folder shortcut takes the next stroke first.
+                if w.record_move_key(ev, window, cx) { return; }
                 // 版本历史: the editor keeps the caret, so Esc has to be taken
                 // before it reaches the read-only key handler.
                 if ev.keystroke.key == "escape" && w.preview.is_some() {
@@ -3020,6 +3052,8 @@ impl Render for Workspace {
                     w.end_folder_drag(true, cx); cx.stop_propagation(); return;
                 }
                 if w.record_shortcut(ev, cx) { return; }
+                // 移动到: a saved folder shortcut moves the open note there.
+                if w.try_move_key(ev, cx) { return; }
                 // Esc closes 每日.
                 if ev.keystroke.key == "escape" && w.daily.is_some() {
                     w.daily = None;
