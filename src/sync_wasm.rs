@@ -113,6 +113,8 @@ pub struct Report {
     pub downloaded: u32,
     pub conflicts: u32,
     pub skipped: u32,
+    /// Files moved or renamed on the other side and moved locally to match.
+    pub moved: u32,
 }
 
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -173,6 +175,10 @@ struct Manifest {
     updated: u64,
     #[serde(default)]
     files: BTreeMap<String, Sig>,
+    /// 移动/重命名: old relative path -> new relative path, applied by the
+    /// other computers so they move their copy instead of keeping a stale one.
+    #[serde(default)]
+    moves: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -181,12 +187,121 @@ struct State {
     local: BTreeMap<String, Sig>,
     #[serde(default)]
     remote: BTreeMap<String, Sig>,
+    /// Exact local files at the end of the last sync (unlike `local`, which
+    /// keeps deleted files too), so a move can be told from an old deletion.
+    #[serde(default)]
+    snapshot: BTreeMap<String, Sig>,
     #[serde(default)]
     last_sync: u64,
 }
 
 fn load_state() -> State {
     fs::read(state_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn internal(rel: &str) -> bool { rel.starts_with(".quiet/") || rel == ".quiet" }
+fn base_name(rel: &str) -> &str { rel.rsplit('/').next().unwrap_or(rel) }
+fn extension(rel: &str) -> &str { Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("") }
+
+fn set_move(manifest: &mut Manifest, old: &str, new: &str) {
+    if old == new || internal(old) || internal(new) { return }
+    for target in manifest.moves.values_mut() {
+        if target == old { *target = new.to_string(); }
+    }
+    manifest.moves.retain(|key, _| key != new);
+    manifest.moves.insert(old.to_string(), new.to_string());
+    manifest.files.remove(old);
+}
+
+fn pair_moves(prev: &BTreeMap<String, Sig>, local: &BTreeMap<String, Sig>, mut on_move: impl FnMut(String, String)) {
+    let mut deleted: Vec<String> = prev.keys().filter(|rel| !local.contains_key(*rel) && !internal(rel)).cloned().collect();
+    let mut added: Vec<String> = local.keys().filter(|rel| !prev.contains_key(*rel) && !internal(rel)).cloned().collect();
+    let mut i = 0;
+    while i < deleted.len() {
+        let old = &deleted[i];
+        let Some(old_sig) = prev.get(old) else { i += 1; continue };
+        let found = added.iter().position(|new| local.get(new).is_some_and(|s| s.hash == old_sig.hash && s.size == old_sig.size));
+        if let Some(pos) = found {
+            let new = added.remove(pos);
+            let old = deleted.remove(i);
+            on_move(old, new);
+        } else {
+            i += 1;
+        }
+    }
+    let deleted_names: Vec<String> = deleted.iter().map(|rel| format!("{}|{}", base_name(rel), extension(rel))).collect();
+    for old in deleted.clone() {
+        let key = format!("{}|{}", base_name(&old), extension(&old));
+        if deleted_names.iter().filter(|k| **k == key).count() != 1 { continue }
+        let matches: Vec<String> = added.iter().filter(|new| format!("{}|{}", base_name(new), extension(new)) == key).cloned().collect();
+        if matches.len() == 1 {
+            let new = matches[0].clone();
+            added.retain(|n| n != &new);
+            on_move(old, new);
+        }
+    }
+}
+
+fn detect_local_moves(local: &BTreeMap<String, Sig>, state: &State, manifest: &mut Manifest, report: &mut Report) {
+    let mut recorded: Vec<(String, String)> = vec![];
+    pair_moves(&state.snapshot, local, |old, new| recorded.push((old, new)));
+    for (old, new) in recorded {
+        set_move(manifest, &old, &new);
+        report.moved += 1;
+        let ghosts: Vec<String> = manifest.files.keys()
+            .filter(|rel| *rel != &old && *rel != &new && !local.contains_key(*rel) && !internal(rel)
+                && base_name(rel) == base_name(&new) && extension(rel) == extension(&new)
+                && (state.remote.contains_key(*rel) || state.local.contains_key(*rel)))
+            .cloned().collect();
+        for ghost in ghosts { set_move(manifest, &ghost, &new); }
+    }
+}
+
+fn apply_remote_moves(root: &Path, manifest: &Manifest, state: &mut State, local: &mut BTreeMap<String, Sig>, report: &mut Report) -> Result<()> {
+    let moves: Vec<(String, String)> = manifest.moves.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
+    for (old, new) in moves {
+        if old == new || internal(&old) || internal(&new) || !manifest.files.contains_key(&new) { continue }
+        let Some(old_sig) = local.get(&old).copied() else {
+            state.local.remove(&old);
+            state.remote.remove(&old);
+            continue;
+        };
+        let Some(prev) = state.local.get(&old).copied().or_else(|| state.remote.get(&old).copied()) else { continue };
+        let (old_path, new_path) = (remote_path(root, &old)?, remote_path(root, &new)?);
+        if old_path == new_path { continue }
+        let unchanged = old_sig == prev;
+        if fs::exists(&new_path).unwrap_or(false) {
+            if unchanged {
+                let _ = fs::remove_file(&old_path);
+                local.remove(&old);
+                state.local.remove(&old);
+                state.remote.remove(&old);
+            } else {
+                let bytes = fs::read(&old_path)?;
+                let conflict = conflict_rel(root, &new);
+                write_download(root, &conflict, &bytes)?;
+                if let Some(sig) = remote_path(root, &conflict).ok().and_then(|p| sig_of(&p)) {
+                    local.insert(conflict, sig);
+                }
+                let _ = fs::remove_file(&old_path);
+                local.remove(&old);
+                state.local.remove(&old);
+                state.remote.remove(&old);
+                report.conflicts += 1;
+            }
+            continue;
+        }
+        if let Some(parent) = new_path.parent() { fs::create_dir_all(parent)?; }
+        fs::rename(&old_path, &new_path)?;
+        local.remove(&old);
+        let moved_sig = sig_of(&new_path).unwrap_or(old_sig);
+        local.insert(new.clone(), moved_sig);
+        state.local.remove(&old);
+        state.remote.remove(&old);
+        if unchanged { state.local.insert(new.clone(), moved_sig); }
+        report.moved += 1;
+    }
+    Ok(())
 }
 
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
@@ -515,7 +630,7 @@ async fn load_manifest(remote: &Remote) -> Result<Manifest> {
             m.files.retain(|rel, _| !skipped(rel));
             Ok(m)
         }
-        None => Ok(Manifest { version: 1, updated: now(), files: BTreeMap::new() }),
+        None => Ok(Manifest { version: 1, updated: now(), ..Default::default() }),
     }
 }
 
@@ -540,6 +655,15 @@ pub async fn run_async(root: &Path, cfg: &Config, direction: Direction) -> Resul
     let mut state = load_state();
     let mut report = Report::default();
     let mut errors: Vec<String> = Vec::new();
+    // Moves first: this computer's own moves go into the manifest; the
+    // manifest's moves (made on another computer) are applied here.
+    match direction {
+        Direction::Upload | Direction::Both => detect_local_moves(&local, &state, &mut manifest, &mut report),
+        _ => {}
+    }
+    if matches!(direction, Direction::Download | Direction::Both | Direction::OverwriteLocal) {
+        apply_remote_moves(root, &manifest, &mut state, &mut local, &mut report)?;
+    }
 
     match direction {
         Direction::Upload => {
@@ -565,7 +689,7 @@ pub async fn run_async(root: &Path, cfg: &Config, direction: Direction) -> Resul
                     Err(e) => errors.push(format!("{rel}: {e}")),
                 }
             }
-            if errors.is_empty() { manifest.files = fresh; }
+            if errors.is_empty() { manifest.files = fresh; manifest.moves.clear(); }
         }
         Direction::OverwriteLocal => {
             let files = manifest.files.clone();
@@ -702,6 +826,7 @@ pub async fn run_async(root: &Path, cfg: &Config, direction: Direction) -> Resul
         }
     }
 
+    manifest.moves.retain(|old, _| !(local.contains_key(old) && manifest.files.contains_key(old)));
     manifest.version = 1;
     manifest.updated = now();
     save_manifest(&remote, &manifest).await?;
@@ -718,6 +843,7 @@ pub async fn run_async(root: &Path, cfg: &Config, direction: Direction) -> Resul
             state.remote = manifest.files;
         }
     }
+    state.snapshot = scan(root);
     state.last_sync = now();
     write_atomic(&state_path(), &serde_json::to_vec_pretty(&state)?)?;
     Ok(report)

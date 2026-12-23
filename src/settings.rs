@@ -2183,11 +2183,11 @@ impl Workspace {
                         // `.quiet/preferences.json` carries 模板 (and the other
                         // settings): read the downloaded copy into this window
                         // now, instead of waiting for the next launch.
-                        if r.downloaded > 0 {
+                        if r.downloaded > 0 || r.moved > 0 {
                             load();
                             refresh_all(w, cx);
                         }
-                        if r.downloaded > 0 && w.view == crate::app::View::Doc && !w.unsaved
+                        if (r.downloaded > 0 || r.moved > 0) && w.view == crate::app::View::Doc && !w.unsaved
                             && let Some(id) = current.as_deref() {
                             w.open(id, window, cx);
                         }
@@ -2236,11 +2236,11 @@ impl Workspace {
                         w.entries = w.store.list();
                         w.sort();
                         // 模板 and the other preferences may have come down too.
-                        if r.downloaded > 0 {
+                        if r.downloaded > 0 || r.moved > 0 {
                             load();
                             refresh_all(w, cx);
                         }
-                        if r.downloaded > 0 && w.view == crate::app::View::Doc && !w.unsaved
+                        if (r.downloaded > 0 || r.moved > 0) && w.view == crate::app::View::Doc && !w.unsaved
                             && let Some(id) = current.as_deref() {
                             w.open(id, window, cx);
                         }

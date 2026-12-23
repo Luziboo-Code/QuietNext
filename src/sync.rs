@@ -103,6 +103,8 @@ pub struct Report {
     pub downloaded: u32,
     pub conflicts: u32,
     pub skipped: u32,
+    /// Files moved or renamed on the other side and moved locally to match.
+    pub moved: u32,
 }
 
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -172,6 +174,11 @@ struct Manifest {
     updated: u64,
     #[serde(default)]
     files: BTreeMap<String, Sig>,
+    /// 移动/重命名: old relative path -> new relative path, for every path
+    /// this sync has seen a file move away from. Applied by the other
+    /// computers so they move their copy instead of keeping a stale one.
+    #[serde(default)]
+    moves: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -180,6 +187,10 @@ struct State {
     local: BTreeMap<String, Sig>,
     #[serde(default)]
     remote: BTreeMap<String, Sig>,
+    /// Exact local files at the end of the last sync (unlike `local`, which
+    /// keeps deleted files too), so a move can be told from an old deletion.
+    #[serde(default)]
+    snapshot: BTreeMap<String, Sig>,
     #[serde(default)]
     last_sync: u64,
 }
@@ -187,6 +198,148 @@ struct State {
 fn state_path(root: &Path) -> PathBuf { data_dir(root).join("state.json") }
 fn load_state(root: &Path) -> State {
     fs::read(state_path(root)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Hidden bookkeeping (settings, index, trash) is never moved or renamed by
+/// the move sync; it is ordinary files with their own rules.
+fn internal(rel: &str) -> bool { rel.starts_with(".quiet/") || rel == ".quiet" }
+fn base_name(rel: &str) -> &str { rel.rsplit('/').next().unwrap_or(rel) }
+fn extension(rel: &str) -> &str { Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("") }
+
+/// Record that `old` was moved to `new`: drop the stale manifest entry for the
+/// old place and leave a move note for the other computers.
+fn set_move(manifest: &mut Manifest, old: &str, new: &str) {
+    if old == new || internal(old) || internal(new) { return }
+    for target in manifest.moves.values_mut() {
+        if target == old { *target = new.to_string(); }
+    }
+    manifest.moves.retain(|key, _| key != new);
+    manifest.moves.insert(old.to_string(), new.to_string());
+    manifest.files.remove(old);
+}
+
+/// Calls `f` for each (old, new) pair of a deleted local path and a newly added
+/// one that look like the same file after a move/rename.
+fn pair_moves(
+    prev: &BTreeMap<String, Sig>,
+    local: &BTreeMap<String, Sig>,
+    mut on_move: impl FnMut(String, String),
+) {
+    let mut deleted: Vec<String> = prev.keys().filter(|rel| !local.contains_key(*rel) && !internal(rel)).cloned().collect();
+    let mut added: Vec<String> = local.keys().filter(|rel| !prev.contains_key(*rel) && !internal(rel)).cloned().collect();
+    // 1. The same bytes under another path: a move or rename with no edit.
+    let mut i = 0;
+    while i < deleted.len() {
+        let old = &deleted[i];
+        let Some(old_sig) = prev.get(old) else { i += 1; continue };
+        let found = added.iter().position(|new| local.get(new).is_some_and(|s| s.hash == old_sig.hash && s.size == old_sig.size));
+        if let Some(pos) = found {
+            let new = added.remove(pos);
+            let old = deleted.remove(i);
+            on_move(old, new);
+        } else {
+            i += 1;
+        }
+    }
+    // 2. The same file name in another folder, edited on the way: only when
+    // the name picks exactly one old path and one new path.
+    let deleted_names: Vec<String> = deleted.iter().map(|rel| format!("{}|{}", base_name(rel), extension(rel))).collect();
+    for old in deleted.clone() {
+        let key = format!("{}|{}", base_name(&old), extension(&old));
+        if deleted_names.iter().filter(|k| **k == key).count() != 1 { continue }
+        let matches: Vec<String> = added.iter().filter(|new| format!("{}|{}", base_name(new), extension(new)) == key).cloned().collect();
+        if matches.len() == 1 {
+            let new = matches[0].clone();
+            added.retain(|n| n != &new);
+            on_move(old, new);
+        }
+    }
+}
+
+/// A move made on this computer since the last sync is recorded in the
+/// manifest so the other computers can move their copy too.
+fn detect_local_moves(local: &BTreeMap<String, Sig>, state: &State, manifest: &mut Manifest, report: &mut Report) {
+    let mut recorded: Vec<(String, String)> = vec![];
+    pair_moves(&state.snapshot, local, |old, new| recorded.push((old, new)));
+    for (old, new) in recorded {
+        set_move(manifest, &old, &new);
+        report.moved += 1;
+        // Earlier copies of the same name left behind by a move made before
+        // moves were tracked: fold them into the same new place.
+        let ghosts: Vec<String> = manifest.files.keys()
+            .filter(|rel| *rel != &old && *rel != &new && !local.contains_key(*rel) && !internal(rel)
+                && base_name(rel) == base_name(&new) && extension(rel) == extension(&new)
+                && (state.remote.contains_key(*rel) || state.local.contains_key(*rel)))
+            .cloned().collect();
+        for ghost in ghosts { set_move(manifest, &ghost, &new); }
+    }
+}
+
+/// Apply the manifest's moves to this computer: rename the local file at the
+/// old path to the new path (or drop a leftover duplicate there), before the
+/// ordinary file loop runs.
+fn apply_remote_moves(
+    root: &Path,
+    manifest: &Manifest,
+    state: &mut State,
+    local: &mut BTreeMap<String, Sig>,
+    report: &mut Report,
+) -> Result<()> {
+    let moves: Vec<(String, String)> = manifest.moves.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
+    for (old, new) in moves {
+        if old == new || internal(&old) || internal(&new) || !manifest.files.contains_key(&new) { continue }
+        let Some(old_sig) = local.get(&old).copied() else {
+            // Already gone here: forget the old place.
+            state.local.remove(&old);
+            state.remote.remove(&old);
+            continue;
+        };
+        // Only a file this computer had synced at the old path can be moved;
+        // a brand-new local file that happens to share the old name stays.
+        let Some(prev) = state.local.get(&old).copied().or_else(|| state.remote.get(&old).copied()) else { continue };
+        let (old_path, new_path) = (remote_path(root, &old)?, remote_path(root, &new)?);
+        if old_path == new_path { continue }
+        let unchanged = old_sig == prev;
+        if new_path.exists() {
+            if unchanged {
+                // The same note already sits at the new place: the old path is
+                // a leftover copy of the move.
+                let _ = fs::remove_file(&old_path);
+                local.remove(&old);
+                state.local.remove(&old);
+                state.remote.remove(&old);
+            } else {
+                // Both sides changed: keep this computer's edit beside the new
+                // path; the ordinary loop settles the new path.
+                let bytes = fs::read(&old_path)?;
+                let conflict = conflict_rel(root, &new);
+                write_download(root, &conflict, &bytes)?;
+                if let Some(sig) = remote_path(root, &conflict).ok().and_then(|p| sig_of(&p)) {
+                    local.insert(conflict, sig);
+                }
+                let _ = fs::remove_file(&old_path);
+                local.remove(&old);
+                state.local.remove(&old);
+                state.remote.remove(&old);
+                report.conflicts += 1;
+            }
+            continue;
+        }
+        if let Some(parent) = new_path.parent() { fs::create_dir_all(parent)?; }
+        fs::rename(&old_path, &new_path)?;
+        local.remove(&old);
+        let moved_sig = sig_of(&new_path).unwrap_or(old_sig);
+        local.insert(new.clone(), moved_sig);
+        state.local.remove(&old);
+        state.remote.remove(&old);
+        if unchanged {
+            // A move alone is not an edit: the other side may still have a
+            // newer body for the new path, downloaded by the ordinary loop.
+            state.local.insert(new.clone(), moved_sig);
+        }
+        report.moved += 1;
+    }
+    Ok(())
 }
 
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
@@ -509,7 +662,7 @@ fn load_manifest(remote: &Remote) -> Result<Manifest> {
             m.files.retain(|rel, _| !skipped(rel));
             Ok(m)
         }
-        None => Ok(Manifest { version: 1, updated: now(), files: BTreeMap::new() }),
+        None => Ok(Manifest { version: 1, updated: now(), ..Default::default() }),
     }
 }
 
@@ -623,6 +776,16 @@ pub fn run(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
     let mut state = load_state(root);
     let mut report = Report::default();
     let mut errors: Vec<String> = Vec::new();
+    // Moves first: this computer's own moves go into the manifest; the
+    // manifest's moves (made on another computer) are applied here before the
+    // ordinary per-file loop sees the old and new paths.
+    match direction {
+        Direction::Upload | Direction::Both => detect_local_moves(&local, &state, &mut manifest, &mut report),
+        _ => {}
+    }
+    if matches!(direction, Direction::Download | Direction::Both | Direction::OverwriteLocal) {
+        apply_remote_moves(root, &manifest, &mut state, &mut local, &mut report)?;
+    }
 
     match direction {
         Direction::Upload => {
@@ -651,7 +814,7 @@ pub fn run(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
                     Err(e) => errors.push(format!("{rel}: {e}")),
                 }
             }
-            if errors.is_empty() { manifest.files = fresh; }
+            if errors.is_empty() { manifest.files = fresh; manifest.moves.clear(); }
         }
         Direction::Download => {
             let files = manifest.files.clone();
@@ -735,6 +898,10 @@ pub fn run(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
         }
     }
 
+    // A file that was created again (or uploaded) at an old path means the
+    // old place is live again: forget the move note for it. Done after the
+    // file loop so just-moved or just-uploaded files are seen.
+    manifest.moves.retain(|old, _| !(local.contains_key(old) && manifest.files.contains_key(old)));
     manifest.version = 1;
     manifest.updated = now();
     save_manifest(&remote, &manifest)?;
@@ -753,6 +920,7 @@ pub fn run(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
             state.remote = manifest.files;
         }
     }
+    state.snapshot = scan(root);
     state.last_sync = now();
     write_atomic(&state_path(root), &serde_json::to_vec_pretty(&state)?)?;
     Ok(report)
@@ -938,6 +1106,108 @@ mod tests {
         assert!(!third.join("only-in-cloud.xml").exists());
     }
 
+    /// A file moved to another folder and edited on one computer arrives at
+    /// its new place on the other, not as a second copy beside the old one.
+    #[test]
+    fn move_and_edit_propagates_to_the_other_computer() {
+        let server = TestDav::start();
+        let cfg = Config { protocol: "webdav".into(), webdav_url: format!("http://{}/dav", server.addr), ..Default::default() };
+        let a = test_dir("mv-a");
+        let b = test_dir("mv-b");
+        fs::create_dir_all(b.join("f1")).unwrap();
+        fs::write(b.join("f1/note.xml"), b"v1").unwrap();
+        run(&b, &cfg, Direction::Both).unwrap();
+        run(&a, &cfg, Direction::Both).unwrap();
+        assert_eq!(fs::read(a.join("f1/note.xml")).unwrap(), b"v1");
+
+        // B edits the note and moves it to another folder.
+        fs::create_dir_all(b.join("f2")).unwrap();
+        fs::write(b.join("f2/note.xml"), b"v2").unwrap();
+        fs::remove_file(b.join("f1/note.xml")).unwrap();
+        let rb = run(&b, &cfg, Direction::Both).unwrap();
+        assert_eq!(rb.moved, 1);
+
+        let r = run(&a, &cfg, Direction::Both).unwrap();
+        assert_eq!(r.moved, 1);
+        assert_eq!(fs::read(a.join("f2/note.xml")).unwrap(), b"v2");
+        assert!(!a.join("f1/note.xml").exists(), "old path should be moved away");
+    }
+
+    /// A move uploaded from one computer and a rename with untouched bytes:
+    /// the other computer follows both when downloading.
+    #[test]
+    fn upload_move_and_rename_reach_a_downloading_computer() {
+        let server = TestDav::start();
+        let cfg = Config { protocol: "webdav".into(), webdav_url: format!("http://{}/dav", server.addr), ..Default::default() };
+        let a = test_dir("rm-a");
+        let b = test_dir("rm-b");
+        fs::create_dir_all(b.join("f1")).unwrap();
+        fs::write(b.join("f1/note.xml"), b"same").unwrap();
+        run(&b, &cfg, Direction::Upload).unwrap();
+        run(&a, &cfg, Direction::Download).unwrap();
+        assert_eq!(fs::read(a.join("f1/note.xml")).unwrap(), b"same");
+
+        // Rename in place (same bytes), then move to another folder from an
+        // upload-only sync; A pulls a plain download.
+        fs::rename(b.join("f1/note.xml"), b.join("f1/renamed.xml")).unwrap();
+        run(&b, &cfg, Direction::Upload).unwrap();
+        let r = run(&a, &cfg, Direction::Download).unwrap();
+        assert_eq!(r.moved, 1);
+        assert_eq!(fs::read(a.join("f1/renamed.xml")).unwrap(), b"same");
+        assert!(!a.join("f1/note.xml").exists());
+
+        fs::create_dir_all(b.join("f2")).unwrap();
+        fs::rename(b.join("f1/renamed.xml"), b.join("f2/renamed.xml")).unwrap();
+        run(&b, &cfg, Direction::Upload).unwrap();
+        let r = run(&a, &cfg, Direction::Download).unwrap();
+        assert_eq!(r.moved, 1);
+        assert_eq!(fs::read(a.join("f2/renamed.xml")).unwrap(), b"same");
+        assert!(!a.join("f1/renamed.xml").exists());
+    }
+
+    /// Deleting a file here is not a move: the other computer keeps its copy.
+    #[test]
+    fn deleting_a_file_is_not_treated_as_a_move() {
+        let server = TestDav::start();
+        let cfg = Config { protocol: "webdav".into(), webdav_url: format!("http://{}/dav", server.addr), ..Default::default() };
+        let a = test_dir("del-a");
+        let b = test_dir("del-b");
+        fs::write(b.join("keep.xml"), b"one").unwrap();
+        fs::write(b.join("gone.xml"), b"two").unwrap();
+        run(&b, &cfg, Direction::Both).unwrap();
+        run(&a, &cfg, Direction::Both).unwrap();
+        fs::remove_file(b.join("gone.xml")).unwrap();
+        let rb = run(&b, &cfg, Direction::Both).unwrap();
+        assert_eq!(rb.moved, 0);
+        run(&a, &cfg, Direction::Both).unwrap();
+        assert_eq!(fs::read(a.join("gone.xml")).unwrap(), b"two");
+        assert!(!b.join("gone.xml").exists());
+    }
+
+    /// The note was moved and edited on B while A edited the old place: the
+    /// move happens and A's edit is kept beside the cloud copy.
+    #[test]
+    fn moved_file_edited_on_both_sides_keeps_both() {
+        let server = TestDav::start();
+        let cfg = Config { protocol: "webdav".into(), webdav_url: format!("http://{}/dav", server.addr), ..Default::default() };
+        let a = test_dir("mc-a");
+        let b = test_dir("mc-b");
+        fs::create_dir_all(b.join("f1")).unwrap();
+        fs::write(b.join("f1/note.xml"), b"v1").unwrap();
+        run(&b, &cfg, Direction::Both).unwrap();
+        run(&a, &cfg, Direction::Both).unwrap();
+        fs::write(a.join("f1/note.xml"), b"a-edit").unwrap();
+        fs::create_dir_all(b.join("f2")).unwrap();
+        fs::write(b.join("f2/note.xml"), b"b-edit").unwrap();
+        fs::remove_file(b.join("f1/note.xml")).unwrap();
+        run(&b, &cfg, Direction::Both).unwrap();
+        let r = run(&a, &cfg, Direction::Both).unwrap();
+        assert!(r.conflicts >= 1);
+        assert!(!a.join("f1/note.xml").exists());
+        assert_eq!(fs::read(a.join("f2/note.xml")).unwrap(), b"a-edit");
+        assert!(scan(&a).keys().any(|rel| rel.contains("conflict") && rel.ends_with(".xml")));
+    }
+
     #[test]
     fn webdav_upload_download_and_conflicts() {
         let server = TestDav::start();
@@ -1011,7 +1281,7 @@ mod tests {
             {
                 let mut files = server.files.lock().unwrap();
                 files.insert("note.xml".into(), b"remote".to_vec());
-                let mut m = Manifest { version: 1, updated: now(), files: BTreeMap::new() };
+                let mut m = Manifest { version: 1, updated: now(), files: BTreeMap::new(), moves: BTreeMap::new() };
                 // Far in the future: the cloud version is clearly the newer one.
                 m.files.insert("note.xml".into(), Sig { size: 6, modified: u64::MAX / 4, hash: 0xdead });
                 files.insert(MANIFEST_KEY.into(), serde_json::to_vec(&m).unwrap());

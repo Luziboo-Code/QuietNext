@@ -26,10 +26,9 @@ fn builtin(id: &str, name: &str, base: &str, models: &[&str]) -> Provider {
     Provider { id: id.into(), name: name.into(), base: base.into(), models: models.iter().map(|m| (*m).to_string()).collect() }
 }
 
-/// Every provider: the presets, then the user's own profiles, then 自定义
-/// last. The order is the dropdown's order.
-pub fn all() -> Vec<Provider> {
-    let mut v = vec![
+/// The presets alone (without the user's own profiles or 自定义).
+fn presets() -> Vec<Provider> {
+    vec![
         builtin("commandcode", tr("Command Code", "Command Code"), "https://api.commandcode.ai/provider/v1",
             // Every model on one key; the docs' OpenAI-compatible route.
             &["deepseek/deepseek-v4-flash", "deepseek/deepseek-v4.1-flash"]),
@@ -45,7 +44,13 @@ pub fn all() -> Vec<Provider> {
         builtin("groq", tr("Groq", "Groq"), "https://api.groq.com/openai/v1", &["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]),
         builtin("ollama", tr("Ollama（本地）", "Ollama (local)"), "http://127.0.0.1:11434/v1", &["llama3.1", "qwen2.5", "deepseek-r1"]),
         builtin("lmstudio", tr("LM Studio（本地）", "LM Studio (local)"), "http://127.0.0.1:1234/v1", &["local-model"]),
-    ];
+    ]
+}
+
+/// Every provider: the presets, then the user's own profiles, then 自定义
+/// last. The order is the dropdown's order.
+pub fn all() -> Vec<Provider> {
+    let mut v = presets();
     // 用户新建并保存的配置: name, endpoint and model as typed.
     for p in prefs().ai_profiles {
         if p.id.is_empty() || p.base.trim().is_empty() { continue }
@@ -91,10 +96,10 @@ mod tests {
     /// 自定义 is last so the fallback index lands on it.
     #[test]
     fn presets_are_well_formed() {
-        let list = all();
+        let list = presets();
         assert!(list.len() > 5);
-        assert_eq!(list.last().unwrap().id, CUSTOM, "自定义 is the fallback entry");
-        for p in &list[..list.len() - 1] {
+        assert_eq!(all().last().unwrap().id, CUSTOM, "自定义 is the fallback entry");
+        for p in &list {
             assert!(p.base.starts_with("http://") || p.base.starts_with("https://"), "{} has a URL", p.id);
             assert!(!p.models.is_empty(), "{} offers a model", p.id);
             assert!(!p.base.ends_with('/'), "{} has no trailing slash", p.id);
@@ -120,13 +125,13 @@ mod tests {
         let (i, known) = index_of("", "https://api.deepseek.com/v1/");
         assert!(known);
         assert_eq!(list[i].id, "deepseek");
-        let (i, known) = index_of("", "https://example.com/v1");
+        let (i, known) = index_of("", "https://example.invalid/v1");
         assert!(!known);
         assert_eq!(i, last);
         // The stored ids win over the endpoint.
         assert_eq!(index_of("custom", "https://api.deepseek.com/v1").0, last);
         assert_eq!(index_of("commandcode", "").0, 0);
         assert_eq!(id_for_base("https://api.commandcode.ai/provider/v1/"), "commandcode");
-        assert_eq!(id_for_base("https://example.com/v1"), CUSTOM);
+        assert_eq!(id_for_base("https://example.invalid/v1"), CUSTOM);
     }
 }
