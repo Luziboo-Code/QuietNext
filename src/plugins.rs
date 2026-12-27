@@ -18,7 +18,6 @@ pub const BILIBILI: &str = "bilibili-subs";
 pub struct Plugin {
     pub id: &'static str,
     pub name: &'static str,
-    pub desc: &'static str,
     /// The interface icon (assets/icons/<icon>.svg) that fits what it does.
     pub icon: &'static str,
 }
@@ -28,10 +27,6 @@ pub fn all() -> Vec<Plugin> {
     vec![Plugin {
         id: BILIBILI,
         name: crate::settings::tr("B 站视频字幕", "Bilibili video subtitles"),
-        desc: crate::settings::tr(
-            "粘贴 B 站视频链接，提取视频字幕并新建为一篇文档。字幕需要登录才能读取，请填写一次 Cookie。",
-            "Paste a Bilibili video link to pull its subtitles into a new document. Subtitles need a signed-in session, so fill in your cookie once.",
-        ),
         icon: "subtitle",
     }]
 }
@@ -389,14 +384,16 @@ impl crate::app::Workspace {
             .into_any_element()
     }
 
-    /// The plugin names column. Clicking a name shows that plugin on the right.
+    /// The plugin names column. Each row holds its switch; clicking the name
+    /// shows that plugin on the right.
     fn plugin_list(&self, selected: &str, full_width: bool, cx: &mut Context<Self>) -> Div {
-        let tr = crate::settings::tr;
         let mut list = div().flex().flex_col().gap(px(2.)).flex_none().when(!full_width, |d| d.w(px(208.))).when(full_width, |d| d.w_full());
         for p in all() {
             let on = enabled(p.id);
             let active = p.id == selected;
             let id = p.id;
+            let switch = crate::settings::switch(SharedString::from(format!("plugin-switch-{id}")), on)
+                .on_click(cx.listener(move |w, _, _, cx| w.toggle_plugin(id, cx)));
             list = list.child(
                 div().id(SharedString::from(format!("plugin-tab-{id}")))
                     .h(px(36.)).px(px(10.)).flex().items_center().gap(px(9.)).rounded(px(8.)).cursor_pointer()
@@ -405,53 +402,38 @@ impl crate::app::Workspace {
                     .child(icon(p.icon, 17., crate::theme::Theme::icon()))
                     .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
                         .text_size(px(crate::theme::ui_font())).line_height(px(crate::theme::ui_font() + 7.)).child(p.name))
-                    .when(!on, |d| d.child(div().flex_none().text_size(px(10.5)).text_color(crate::theme::Theme::text_placeholder())
-                        .child(tr("已关闭", "Off"))))
+                    .child(div().flex_none().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(switch))
                     .on_click(cx.listener(move |w, _, _, cx| { w.plugin_sel = id.to_string(); cx.notify(); })),
             );
         }
         list
     }
 
-    /// The chosen plugin: its header (icon, name, description, switch) and,
-    /// when on, its settings / operation interface.
+    /// The chosen plugin's settings / operation interface (the switch lives
+    /// in the list row beside its name).
     fn plugin_detail(&self, p: Plugin, cx: &mut Context<Self>) -> AnyElement {
         let tr = crate::settings::tr;
         let on = enabled(p.id);
         let id = p.id;
-        let switch = crate::settings::switch(SharedString::from(format!("plugin-switch-{id}")), on)
-            .on_click(cx.listener(move |w, _, _, cx| w.toggle_plugin(id, cx)));
-        let header = div().w_full().flex().items_center().gap(px(12.)).px(px(16.)).py(px(12.))
-            .child(div().size(px(36.)).flex_none().flex().items_center().justify_center().rounded(px(9.))
-                .bg(Theme::fill_hover()).child(icon(p.icon, 20., Theme::icon())))
-            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                .child(div().text_size(px(crate::theme::ui_font() + 1.)).line_height(px(crate::theme::ui_font() + 8.))
-                    .font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(p.name))
-                .child(div().text_size(px(crate::theme::ui_font_small())).line_height(px(crate::theme::ui_font_small() + 5.))
-                    .text_color(Theme::text_caption()).child(p.desc)))
-            .child(switch);
-        let card = div().w_full().rounded(px(12.)).border_1().border_color(Theme::line_border())
-            .bg(crate::theme::raised(Theme::bg_body())).overflow_hidden().child(header);
-        let body: AnyElement = if !on {
-            div().w_full().rounded(px(12.)).border_1().border_color(Theme::line_border())
+        if !on {
+            return div().w_full().rounded(px(12.)).border_1().border_color(Theme::line_border())
                 .px(px(16.)).py(px(14.)).text_size(px(crate::theme::ui_font_small()))
                 .line_height(px(crate::theme::ui_font_small() + 5.)).text_color(Theme::text_caption())
-                .child(tr("插件已关闭，开启后可使用。", "This plugin is off; switch it on above to use it."))
-                .into_any_element()
-        } else {
-            match id {
-                BILIBILI => div().w_full().flex().flex_col().gap(px(8.))
-                    .child(div().px(px(4.)).text_size(px(crate::theme::ui_font())).line_height(px(crate::theme::ui_font() + 5.))
-                        .font_weight(FontWeight::SEMIBOLD).text_color(Theme::sidebar_section())
-                        .child(tr("B 站字幕设置", "Bilibili subtitle settings")))
-                    .child(div().w_full().rounded(px(12.)).border_1().border_color(Theme::line_border())
-                        .bg(crate::theme::raised(Theme::bg_body())).px(px(16.)).py(px(14.))
-                        .child(self.bilibili_form(cx)))
-                    .into_any_element(),
-                _ => div().into_any_element(),
-            }
+                .child(tr("插件已关闭，开启后可使用。", "This plugin is off; switch it on in the list to use it."))
+                .into_any_element();
+        }
+        let body: AnyElement = match id {
+            BILIBILI => div().w_full().flex().flex_col().gap(px(8.))
+                .child(div().px(px(4.)).text_size(px(crate::theme::ui_font())).line_height(px(crate::theme::ui_font() + 5.))
+                    .font_weight(FontWeight::SEMIBOLD).text_color(Theme::sidebar_section())
+                    .child(tr("B 站字幕设置", "Bilibili subtitle settings")))
+                .child(div().w_full().rounded(px(12.)).border_1().border_color(Theme::line_border())
+                    .bg(crate::theme::raised(Theme::bg_body())).px(px(16.)).py(px(14.))
+                    .child(self.bilibili_form(cx)))
+                .into_any_element(),
+            _ => div().into_any_element(),
         };
-        div().w_full().flex().flex_col().gap(px(20.)).child(card).child(body).into_any_element()
+        body
     }
 
     /// 插件 popup: shown over Home or a document by the 弹出插件 shortcut.
