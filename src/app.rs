@@ -25,7 +25,7 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 const SAVE_MAX_DELAY: Duration = Duration::from_secs(2);
 
 actions!(workspace, [NewDoc, OpenFile, OpenFolder, ImportDoc, ImportFolder, ToggleSidebar, FocusSearch, FindInDoc, ReplaceInDoc, OpenSettings, OpenAbout, CheckForUpdates, GoHome, RandomDoc, CloseWindow, Quit,
-    HideApp, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, SplitView, MoveTo]);
+    HideApp, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, SplitView, MoveTo, OpenPlugins]);
 
 /// The menu bar, in the interface language.
 pub fn set_menus(cx: &mut App) {
@@ -105,6 +105,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-shift-i", ImportDoc, None),
         KeyBinding::new("cmd-alt-m", MoveTo, None),
+        KeyBinding::new("cmd-shift-p", OpenPlugins, None),
         KeyBinding::new("cmd-o", OpenFile, None),
         KeyBinding::new("cmd-shift-o", OpenFolder, None),
         KeyBinding::new("cmd-alt-home", GoHome, None),
@@ -451,6 +452,10 @@ pub struct Workspace {
     pub plugin_busy: bool,
     /// (ok, message): the last fetch's status line.
     pub plugin_msg: Option<(bool, SharedString)>,
+    /// 插件面板 popup (opened from Home or a document by its shortcut).
+    pub plugin_popup: bool,
+    /// The plugin chosen in 设置 › 插件 and the popup list.
+    pub plugin_sel: String,
     pub ai_menu: Option<crate::ai::Sheet>,
     pub ai_skills: Option<Vec<crate::ai::Skill>>,
     pub ai_skill: Option<crate::ai::Skill>,
@@ -1189,6 +1194,8 @@ impl Workspace {
             plugin_cookie,
             plugin_busy: false,
             plugin_msg: None,
+            plugin_popup: false,
+            plugin_sel: crate::plugins::BILIBILI.to_string(),
             prof_name_field,
             prof_base_field,
             prof_model_field,
@@ -1725,6 +1732,7 @@ impl Workspace {
         // The sidebar selection belongs to the page it was made on.
         self.pick.clear();
         self.pick_anchor = None;
+        self.plugin_popup = false;
         // A phone's sidebar is a drawer: choosing a page puts it away.
         if self.narrow { self.sidebar_open = false; }
         self.row_menu = None;
@@ -2942,6 +2950,7 @@ impl Render for Workspace {
             View::Vault => self.render_vault_page(window, cx),
         };
         let move_dlg = self.render_move_dialog(cx);
+        let plugins_popup = self.render_plugins_popup(cx);
         let export_md = self.render_export_md(cx);
         // Only the note stands out: a white plane flush with the window's top,
         // right and bottom edges. The sidebar sits sunken on the window
@@ -3000,6 +3009,23 @@ impl Render for Workspace {
                     w.open_move(vec![id], window, cx);
                 }
             }))
+            .on_action(cx.listener(|w, _: &OpenPlugins, window, cx| {
+                // 弹出插件: the plugin panel over Home or a document, from its
+                // configurable shortcut (also in 设置 › 快捷键).
+                if w.plugin_popup { w.close_plugins_popup(window, cx); return; }
+                if !matches!(w.view, View::Home | View::Doc) || crate::plugins::all().is_empty() { return; }
+                w.plugin_popup = true;
+                w.row_menu = None;
+                w.create_menu = None;
+                w.ai_menu = None;
+                if crate::plugins::find(&w.plugin_sel).is_none()
+                    && let Some(p) = crate::plugins::all().first() {
+                    w.plugin_sel = p.id.to_string();
+                }
+                let f = w.plugin_url.focus_handle(cx);
+                window.focus(&f, cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|w, _: &NewDoc, window, cx| w.new_doc(window, cx)))
             .on_action(cx.listener(|w, _: &ImportDoc, window, cx| w.open_import(window, cx)))
             .on_action(cx.listener(|w, _: &OpenFile, window, cx| w.open_file_dialog(window, cx)))
@@ -3056,10 +3082,16 @@ impl Render for Workspace {
                 }
             }))
             // Esc leaves 批量操作 (closing its menu or confirmation first), even from the editor.
-            .capture_key_down(cx.listener(|w, ev: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|w, ev: &KeyDownEvent, window, cx| {
                 // A required update waits for 立即重启更新 (↩): no key reaches the window beneath.
                 if crate::update::blocking(cx) {
                     if ev.keystroke.key == "enter" { crate::update::install(cx); }
+                    cx.stop_propagation();
+                    return;
+                }
+                // Esc closes the plugin popup, even from its fields.
+                if ev.keystroke.key == "escape" && w.plugin_popup {
+                    w.close_plugins_popup(window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -3131,6 +3163,7 @@ impl Render for Workspace {
             .children(confirm)
             .children(vault_prompt)
             .children(move_dlg)
+            .children(plugins_popup)
             .children(export_md)
             .children(search)
             .children(daily)

@@ -8,17 +8,22 @@
 use std::path::PathBuf;
 // The glob would bring gpui's own `#[gpui::test]` into scope and clash with
 // `#[test]` in the tests module, so the names the UI needs are listed.
-use gpui::{AnyElement, Context, Div, Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, Entity, FontWeight, MouseButton, SharedString, Window, deferred, div, prelude::*, px};
+use crate::theme::Theme;
+use crate::ui::icon;
 
 pub const BILIBILI: &str = "bilibili-subs";
 
+#[derive(Clone, Copy)]
 pub struct Plugin {
     pub id: &'static str,
     pub name: &'static str,
     pub desc: &'static str,
+    /// The interface icon (assets/icons/<icon>.svg) that fits what it does.
+    pub icon: &'static str,
 }
 
-/// Every plugin, in the order the 插件 page lists them.
+/// Every plugin, in the order the 插件 page and its popup list them.
 pub fn all() -> Vec<Plugin> {
     vec![Plugin {
         id: BILIBILI,
@@ -27,8 +32,12 @@ pub fn all() -> Vec<Plugin> {
             "粘贴 B 站视频链接，提取视频字幕并新建为一篇文档。字幕需要登录才能读取，请填写一次 Cookie。",
             "Paste a Bilibili video link to pull its subtitles into a new document. Subtitles need a signed-in session, so fill in your cookie once.",
         ),
+        icon: "subtitle",
     }]
 }
+
+/// One plugin by id.
+pub fn find(id: &str) -> Option<Plugin> { all().into_iter().find(|p| p.id == id) }
 
 /// Whether the plugin is switched on (it is by default).
 pub fn enabled(id: &str) -> bool { !crate::settings::prefs().plugins_off.iter().any(|p| p == id) }
@@ -349,28 +358,153 @@ pub fn fetch(_input: &str, _cookie: &str) -> Result<(String, String), String> {
 }
 
 impl crate::app::Workspace {
-    /// 设置 › 插件: a row per plugin with its switch (like Obsidian's plugin
-    /// page), then the settings of the plugins that are on.
+    /// The plugin picked in the list: the stored id, or the first plugin.
+    fn selected_plugin(&self) -> Plugin {
+        find(&self.plugin_sel).or_else(|| all().into_iter().next()).expect("at least one plugin")
+    }
+
+    /// 设置 › 插件: plugin names in a list column (they stack up as more
+    /// plugins arrive); the chosen plugin's settings / operation on the right.
     pub(crate) fn plugins_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let sel = self.selected_plugin();
+        let key = crate::shortcuts::hint("workspace::OpenPlugins", "⌘⇧P");
+        let list = self.plugin_list(sel.id, self.narrow, cx);
+        let detail = self.plugin_detail(sel, cx);
+        let mut row = div().w_full().flex().items_start().gap(px(24.));
+        if self.narrow {
+            row = row.flex_col();
+            row = row.child(list).child(div().w_full().min_w(px(0.)).child(detail));
+        } else {
+            row = row.child(list).child(div().flex_1().min_w(px(0.)).child(detail));
+        }
+        div().w_full().flex().flex_col().gap(px(16.))
+            .child(row)
+            .child(div().px(px(4.)).text_size(px(crate::theme::ui_font_small()))
+                .line_height(px(crate::theme::ui_font_small() + 5.)).text_color(crate::theme::Theme::text_caption())
+                .child(crate::localized_format!(
+                    "在主页或文档中按 {} 可随时弹出插件面板。",
+                    "Press {} in Home or a document to pop up the plugin panel.",
+                    key,
+                )))
+            .into_any_element()
+    }
+
+    /// The plugin names column. Clicking a name shows that plugin on the right.
+    fn plugin_list(&self, selected: &str, full_width: bool, cx: &mut Context<Self>) -> Div {
         let tr = crate::settings::tr;
-        let mut rows = vec![];
+        let mut list = div().flex().flex_col().gap(px(2.)).flex_none().when(!full_width, |d| d.w(px(208.))).when(full_width, |d| d.w_full());
         for p in all() {
+            let on = enabled(p.id);
+            let active = p.id == selected;
             let id = p.id;
-            let on = enabled(id);
-            let switch: SharedString = format!("plugin-switch-{id}").into();
-            let switch = crate::settings::switch(switch, on)
-                .on_click(cx.listener(move |w, _, _, cx| w.toggle_plugin(id, cx)));
-            rows.push(crate::settings::row(p.name, Some(p.desc.into()), switch).into_any_element());
+            list = list.child(
+                div().id(SharedString::from(format!("plugin-tab-{id}")))
+                    .h(px(36.)).px(px(10.)).flex().items_center().gap(px(9.)).rounded(px(8.)).cursor_pointer()
+                    .when(active, |d| d.bg(crate::theme::Theme::sidebar_selected()).text_color(crate::theme::Theme::text()))
+                    .when(!active, |d| d.text_color(crate::theme::Theme::sidebar_text()).hover(|s| s.bg(crate::theme::Theme::fill_hover())))
+                    .child(icon(p.icon, 17., crate::theme::Theme::icon()))
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .text_size(px(crate::theme::ui_font())).line_height(px(crate::theme::ui_font() + 7.)).child(p.name))
+                    .when(!on, |d| d.child(div().flex_none().text_size(px(10.5)).text_color(crate::theme::Theme::text_placeholder())
+                        .child(tr("已关闭", "Off"))))
+                    .on_click(cx.listener(move |w, _, _, cx| { w.plugin_sel = id.to_string(); cx.notify(); })),
+            );
         }
-        let mut col = div().w_full().flex().flex_col().gap(px(28.)).child(crate::settings::group(None, rows));
-        if enabled(BILIBILI) {
-            col = col.child(div().w_full().flex().flex_col().gap(px(8.))
-                .child(crate::settings::caption(tr("B 站字幕设置", "Bilibili subtitle settings")))
-                .child(div().w_full().rounded(px(12.)).border_1().border_color(crate::theme::Theme::line_border())
-                    .bg(crate::theme::raised(crate::theme::Theme::bg_body())).px(px(16.)).py(px(14.))
-                    .child(self.bilibili_form(cx))));
+        list
+    }
+
+    /// The chosen plugin: its header (icon, name, description, switch) and,
+    /// when on, its settings / operation interface.
+    fn plugin_detail(&self, p: Plugin, cx: &mut Context<Self>) -> AnyElement {
+        let tr = crate::settings::tr;
+        let on = enabled(p.id);
+        let id = p.id;
+        let switch = crate::settings::switch(SharedString::from(format!("plugin-switch-{id}")), on)
+            .on_click(cx.listener(move |w, _, _, cx| w.toggle_plugin(id, cx)));
+        let header = div().w_full().flex().items_center().gap(px(12.)).px(px(16.)).py(px(12.))
+            .child(div().size(px(36.)).flex_none().flex().items_center().justify_center().rounded(px(9.))
+                .bg(Theme::fill_hover()).child(icon(p.icon, 20., Theme::icon())))
+            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
+                .child(div().text_size(px(crate::theme::ui_font() + 1.)).line_height(px(crate::theme::ui_font() + 8.))
+                    .font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(p.name))
+                .child(div().text_size(px(crate::theme::ui_font_small())).line_height(px(crate::theme::ui_font_small() + 5.))
+                    .text_color(Theme::text_caption()).child(p.desc)))
+            .child(switch);
+        let card = div().w_full().rounded(px(12.)).border_1().border_color(Theme::line_border())
+            .bg(crate::theme::raised(Theme::bg_body())).overflow_hidden().child(header);
+        let body: AnyElement = if !on {
+            div().w_full().rounded(px(12.)).border_1().border_color(Theme::line_border())
+                .px(px(16.)).py(px(14.)).text_size(px(crate::theme::ui_font_small()))
+                .line_height(px(crate::theme::ui_font_small() + 5.)).text_color(Theme::text_caption())
+                .child(tr("插件已关闭，开启后可使用。", "This plugin is off; switch it on above to use it."))
+                .into_any_element()
+        } else {
+            match id {
+                BILIBILI => div().w_full().flex().flex_col().gap(px(8.))
+                    .child(div().px(px(4.)).text_size(px(crate::theme::ui_font())).line_height(px(crate::theme::ui_font() + 5.))
+                        .font_weight(FontWeight::SEMIBOLD).text_color(Theme::sidebar_section())
+                        .child(tr("B 站字幕设置", "Bilibili subtitle settings")))
+                    .child(div().w_full().rounded(px(12.)).border_1().border_color(Theme::line_border())
+                        .bg(crate::theme::raised(Theme::bg_body())).px(px(16.)).py(px(14.))
+                        .child(self.bilibili_form(cx)))
+                    .into_any_element(),
+                _ => div().into_any_element(),
+            }
+        };
+        div().w_full().flex().flex_col().gap(px(20.)).child(card).child(body).into_any_element()
+    }
+
+    /// 插件 popup: shown over Home or a document by the 弹出插件 shortcut.
+    /// The same list + settings / operation interface as 设置 › 插件.
+    pub(crate) fn render_plugins_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.plugin_popup { return None }
+        let tr = crate::settings::tr;
+        let sel = self.selected_plugin();
+        let key = crate::shortcuts::hint("workspace::OpenPlugins", "⌘⇧P");
+        let close = div().id("plugins-popup-close").size(px(28.)).flex().flex_none().items_center().justify_center()
+            .rounded(px(7.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+            .child(icon("x", 14., Theme::icon()))
+            .on_click(cx.listener(|w, _, window, cx| w.close_plugins_popup(window, cx)));
+        let header = div().px(px(20.)).pt(px(18.)).pb(px(12.)).flex().items_center().gap(px(10.))
+            .child(div().text_size(px(16.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text())
+                .child(tr("插件", "Plugins")))
+            .child(div().flex_1())
+            .child(div().text_size(px(crate::theme::ui_font_small())).text_color(Theme::text_placeholder())
+                .child(crate::localized_format!("快捷键 {}", "Shortcut {}", key)))
+            .child(close);
+        let list = self.plugin_list(sel.id, false, cx);
+        let detail = self.plugin_detail(sel, cx);
+        let mut body = div().flex().items_start().gap(px(24.)).w_full();
+        if self.narrow {
+            body = body.flex_col();
+            body = body.child(self.plugin_list(sel.id, true, cx)).child(div().w_full().min_w(px(0.)).child(detail));
+        } else {
+            body = body.child(list).child(div().flex_1().min_w(px(0.)).child(detail));
         }
-        col.into_any_element()
+        let card = div().id("plugins-popup").w(px(820.)).max_w_full().max_h(px(640.)).flex().flex_col()
+            .rounded(px(14.)).border_1().border_color(Theme::line_border()).bg(crate::theme::raised(Theme::bg_body()))
+            .shadow(crate::theme::shadow_dialog()).overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(header)
+            .child(div().id("plugins-popup-body").px(px(20.)).pb(px(20.)).min_h(px(0.)).overflow_y_scroll().child(body));
+        Some(
+            deferred(
+                div().id("plugins-mask").absolute().inset_0().flex().items_center().justify_center()
+                    .bg(crate::ui::scrim())
+                    .on_mouse_down(MouseButton::Left, cx.listener(|w, _, window, cx| w.close_plugins_popup(window, cx)))
+                    .child(card),
+            )
+            .with_priority(8)
+            .into_any_element(),
+        )
+    }
+
+    /// Close the plugin popup and put the keyboard back on the window.
+    pub(crate) fn close_plugins_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.plugin_popup { return }
+        self.plugin_popup = false;
+        window.focus(&self.focus, cx);
+        cx.notify();
     }
 
     fn bilibili_form(&self, cx: &mut Context<Self>) -> Div {
@@ -443,6 +577,7 @@ impl crate::app::Workspace {
                                 w.sort();
                                 w.plugin_url.update(cx, |f, cx| f.set_text("", cx));
                                 w.plugin_msg = None;
+                                w.plugin_popup = false;
                                 w.show_toast(&crate::localized_format!("已新建文档「{}」", "Created “{}”", title), cx);
                                 w.open(&id, window, cx);
                             }

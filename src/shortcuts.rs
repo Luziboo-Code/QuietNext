@@ -212,6 +212,7 @@ fn info(name: &str) -> Option<(usize, &'static str, &'static str)> {
         "Minimize" => (0, "最小化窗口", "Minimize window"),
         "ToggleFullScreen" => (0, "进入 / 退出全屏", "Enter / exit full screen"),
         "OpenSettings" => (0, "打开设置", "Open Settings"),
+        "OpenPlugins" => (0, "弹出插件", "Show plugins"),
         "GoHome" => (0, "返回主页", "Go to Home"),
         "RandomDoc" => (0, "随机打开文档", "Random document"),
         "ToggleSidebar" => (0, "展开 / 收起侧栏", "Show / hide sidebar"),

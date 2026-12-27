@@ -16,7 +16,8 @@ alpha mask, so the geometry carries the look; a literal colour would not tint.
 - 阿里巴巴国际站官方图标库 — iconfont collection `19238` (editor cells, text
   fields).
 - 阿里云控制台官方图标库 — iconfont collection `11607` (drag handle, misc).
-- 阿里妈妈图标库 — iconfont collection `20` (crop).
+- 阿里妈妈图标库 — iconfont collection `20` (crop, plugins nav icon).
+- 手机淘宝图标库 — iconfont collection `33` (subtitle plugin icon).
 - A few glyphs no iconfont set offers (H1–H6, quote marks, sidebar toggles,
   table header toggles, button variants, baseline, wrap-text, swatch-none,
   slash overlays, dot) are project line artwork.

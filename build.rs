@@ -69,6 +69,9 @@ fn embed(source: &str, output: &str, skip: &[&str]) {
     collect(&root, &root, &mut files);
     files.retain(|(rel, _)| !skip.iter().any(|s| if s.ends_with('/') { rel.starts_with(s) } else { rel == s }));
     files.sort();
+    // Watch every embedded file: a new icon under assets/icons/ must make the
+    // build script regenerate the table above on the next build.
+    for (_, abs) in &files { println!("cargo:rerun-if-changed={abs}"); }
     let mut out = String::from("pub static FILES: &[(&str, &[u8])] = &[\n");
     for (rel, abs) in files {
         writeln!(out, "    ({rel:?}, include_bytes!({abs:?})),").unwrap();

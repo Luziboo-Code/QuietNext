@@ -467,7 +467,7 @@ impl Page {
             Page::Random => "shuffle",
             Page::Daily => "calendar",
             Page::Library => "library-stack",
-            Page::Plugins => "batch",
+            Page::Plugins => "plugins",
             Page::About => "info",
         }
     }
@@ -1180,13 +1180,19 @@ impl Workspace {
             Page::Plugins => self.plugins_page(cx),
             Page::About => self.about_page(cx),
         };
+        let max_w = match page {
+            // The plugin page is a list column beside the plugin's own settings.
+            Page::Shortcuts => 760.,
+            Page::Plugins => 980.,
+            _ => COLUMN_W,
+        };
         div().flex_1().min_w_0().h_full().flex().flex_col().bg(Theme::bg_body()).text_color(Theme::text()).font_family(theme::ui_family())
             // The bar only drags the window; the page title heads the centred column.
             .child(div().h(px(crate::app::HEADER_H)).flex_none().flex().items_center().title_bar()
                 .when(!self.sidebar_open, |d| d.pl(px(theme::TRAFFIC_LIGHTS_W)).child(self.header_navigation(cx))))
             .child(div().id("settings-content").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.settings_scroll)
                 .child(div().w_full().flex().flex_col().items_center().px(px(32.)).pb(px(64.))
-                    .child(div().w_full().max_w(px(if page == Page::Shortcuts { 760. } else { COLUMN_W })).flex().flex_col().gap(px(28.))
+                    .child(div().w_full().max_w(px(max_w)).flex().flex_col().gap(px(28.))
                         .child(if page == Page::Shortcuts && self.narrow {
                             // The search field leaves no room beside the title on
                             // a phone: title above, search below at full width.

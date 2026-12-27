@@ -70,7 +70,7 @@ pub fn icon_tint(name: &str) -> Option<Hsla> {
     let hex = match name {
         // 导航与系统.
         "home" | "calendar" | "review" | "settings-gear" | "view-settings" | "panel-left-open" | "panel-left-close"
-        | "search" | "search-clear" | "keyboard" | "globe" | "palette" | "ai" | "shuffle" | "send" => BLUE,
+        | "search" | "search-clear" | "keyboard" | "globe" | "palette" | "ai" | "shuffle" | "send" | "plugins" => BLUE,
         // 文档与文件: gold, the way 图片 is in the block menu.
         "doc" | "doc-md" | "file-text" | "import" | "export" | "storage"
         | "printer" | "page-width" | "copy" | "square-pen" | "pen-line" | "text-search" | "image-broken" => YELLOW,
@@ -82,7 +82,7 @@ pub fn icon_tint(name: &str) -> Option<Hsla> {
         | "strikethrough" => GREEN,
         // 表格、数据与画板.
         "table" | "table-2" | "grid" | "columns-2" | "board" | "data-table" | "sigma" | "formula" | "template"
-        | "callout" | "divider" => TEAL,
+        | "callout" | "divider" | "subtitle" => TEAL,
         // 收藏、状态与视图.
         "star" | "star-off" | "pin" | "pin-filled" | "pin-off" | "restore" | "sort-up" | "sort-down"
         | "view-grid" | "view-list" | "tree-triangle" | "disclosure" | "batch" | "locate" | "expand" => INDIGO,
