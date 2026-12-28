@@ -6,7 +6,8 @@
 use super::view::{Editor, EditorEvent};
 use crate::epub::{Block as EBlock, Book};
 use crate::settings::Preferences;
-use crate::theme::Theme;
+use crate::theme::{self, craft, Theme};
+use crate::ui::TipExt;
 use gpui::prelude::*;
 use gpui::*;
 
@@ -22,11 +23,12 @@ pub struct EpubReader {
     pages: Vec<Page>,
     layout_key: Option<String>,
     pub toc_open: bool,
+    pub settings_open: bool,
 }
 
 impl EpubReader {
     pub fn new(book: Book) -> Self {
-        Self { book, page: 0, pages: vec![], layout_key: None, toc_open: false }
+        Self { book, page: 0, pages: vec![], layout_key: None, toc_open: false, settings_open: false }
     }
 
     pub fn plain_text(&self, max_chars: usize) -> String { self.book.plain_text(max_chars) }
@@ -151,25 +153,11 @@ fn font_label(pref: &str) -> &'static str {
     }
 }
 
-fn next_font(current: &str) -> &'static str {
-    match current {
-        "" => "serif",
-        "serif" => "sans",
-        "sans" => "kai",
-        "kai" => "mono",
-        _ => "",
-    }
-}
-
-fn next_option(current: f32, options: &[f32]) -> f32 {
-    options.iter().copied().find(|v| *v > current + 0.01).unwrap_or(options[0])
-}
-
 fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
     let label: SharedString = label.into();
     div()
         .id(id)
-        .h(px(26.))
+        .h(px(28.))
         .px(px(9.))
         .flex_none()
         .flex()
@@ -180,24 +168,48 @@ fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) 
         .text_size(px(11.5))
         .line_height(px(16.))
         .whitespace_nowrap()
-        .when(active, |d| d.bg(Theme::primary()).text_color(gpui::white()))
-        .when(!active, |d| d.bg(Theme::fill_hover()).text_color(Theme::text_caption()).hover(|s| s.bg(Theme::fill_hover_strong()).text_color(Theme::text())))
+        .when(active, |d| d.bg(Theme::fill_hover_strong()).text_color(Theme::text()).font_weight(FontWeight::SEMIBOLD))
+        .when(!active, |d| d.text_color(Theme::text_caption()).hover(|s| s.bg(Theme::fill_hover()).text_color(Theme::text())))
         .child(label)
 }
 
 fn icon_chip(id: impl Into<ElementId>, name: &'static str, active: bool) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(26.))
+        .size(px(28.))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(7.))
         .cursor_pointer()
-        .when(active, |d| d.bg(Theme::fill_hover_strong()))
-        .when(!active, |d| d.hover(|s| s.bg(Theme::fill_hover())))
-        .child(crate::ui::icon(name, 14., Theme::icon()))
+        .when(active, |d| d.bg(Theme::fill_hover_strong()).text_color(Theme::text()))
+        .when(!active, |d| d.text_color(Theme::text_caption()).hover(|s| s.bg(Theme::fill_hover()).text_color(Theme::text())))
+        .child(crate::ui::icon(name, 16., Theme::icon()))
+}
+
+fn opt_chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    div()
+        .id(id)
+        .h(px(27.))
+        .px(px(9.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(7.))
+        .cursor_pointer()
+        .text_size(px(11.5))
+        .line_height(px(16.))
+        .whitespace_nowrap()
+        .when(active, |d| d.bg(Theme::primary()).text_color(gpui::white()).font_weight(FontWeight::SEMIBOLD))
+        .when(!active, |d| d.bg(Theme::fill_hover()).text_color(Theme::text_caption()).hover(|s| s.bg(Theme::fill_hover_strong()).text_color(Theme::text())))
+        .child(label)
+}
+
+fn set_label(text: &'static str) -> Div {
+    div().mb(px(6.)).text_size(px(10.5)).line_height(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_placeholder()).child(text)
 }
 
 fn block_el(b: &EBlock, prefs: &Preferences) -> AnyElement {
@@ -331,6 +343,7 @@ impl Editor {
         let author = reader.book.author.clone();
         let toc: Vec<(String, usize, usize)> = reader.book.toc.iter().map(|t| (t.title.clone(), t.chapter, reader.first_page_of(t.chapter))).collect();
         let toc_open = reader.toc_open;
+        let settings_open = reader.settings_open;
         let current_chapter = reader.pages.get(page).map(|p| p.chapter).unwrap_or(0);
         let first = page + 1;
         let last = if double { (page + 2).min(total) } else { first };
@@ -343,104 +356,145 @@ impl Editor {
         }).collect();
         let font_family = reader_family(&prefs.epub_font);
         let eid = cx.entity_id().as_u64();
+        let tr = crate::settings::tr;
 
-        let prev = icon_chip(("epub-prev", eid), "chevron-left", false)
-            .on_click(cx.listener(|this, _, _, cx| this.epub_turn(-1, cx)));
-        let next = icon_chip(("epub-next", eid), "chevron-right", false)
-            .on_click(cx.listener(|this, _, _, cx| this.epub_turn(1, cx)));
         let pager_label: SharedString = if double && last > first {
             format!("{first}-{last} / {total}").into()
         } else {
             format!("{first} / {total}").into()
         };
-        let toc_btn = chip(("epub-toc-toggle", eid), crate::settings::tr("目录", "Contents"), toc_open)
+        let toc_btn = icon_chip(("epub-toc-toggle", eid), "list", toc_open)
+            .tip(tr("目录", "Contents"), None)
             .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(r) = this.epub.as_mut() { r.toc_open = !r.toc_open; }
+                if let Some(r) = this.epub.as_mut() { r.toc_open = !r.toc_open; r.settings_open = false; }
                 cx.notify();
             }));
-        let ai_sum = chip(("epub-ai-sum", eid), crate::settings::tr("AI 总结", "AI summary"), false)
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::EpubSummarize)));
-        let ai_ext = chip(("epub-ai-ext", eid), crate::settings::tr("AI 提炼", "AI key points"), false)
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::EpubExtract)));
-        let split = chip(("epub-split-note", eid), crate::settings::tr("分屏记笔记", "Split note"), false)
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::EpubSplitNote)));
-
-        let top = div().h(px(42.)).flex_none().px(px(10.)).flex().items_center().gap(px(6.))
-            .border_b_1().border_color(Theme::line_border()).bg(Theme::bg_body())
-            .child(toc_btn)
-            .child(prev)
-            .child(next)
-            .child(div().px(px(4.)).text_size(px(11.5)).line_height(px(16.)).text_color(Theme::text_caption()).child(pager_label))
-            .child(div().flex_1().min_w(px(0.)).px(px(6.)).flex().flex_col().justify_center()
-                .child(div().text_size(px(12.5)).line_height(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text())
-                    .overflow_hidden().whitespace_nowrap().text_ellipsis().child(book_title))
-                .when(!author.is_empty(), |d| d.child(div().text_size(px(10.)).line_height(px(13.)).text_color(Theme::text_placeholder())
-                    .overflow_hidden().whitespace_nowrap().text_ellipsis().child(author))))
-            .child(ai_sum)
-            .child(ai_ext)
-            .child(split);
-
-        let font_btn = chip(("epub-font", eid), format!("{}: {}", crate::settings::tr("字体", "Font"), font_label(&prefs.epub_font)), false)
+        let prev = icon_chip(("epub-prev", eid), "chevron-left", false)
+            .tip(tr("上一页", "Previous page"), None)
+            .on_click(cx.listener(|this, _, _, cx| this.epub_turn(-1, cx)));
+        let next = icon_chip(("epub-next", eid), "chevron-right", false)
+            .tip(tr("下一页", "Next page"), None)
+            .on_click(cx.listener(|this, _, _, cx| this.epub_turn(1, cx)));
+        let title_block = div().flex_1().min_w(px(96.)).flex().items_center().gap(px(8.)).overflow_hidden().px(px(4.))
+            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).line_height(px(18.))
+                .font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(book_title))
+            .when(!author.is_empty(), |d| d.child(div().flex_none().max_w(px(150.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                .text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_placeholder()).child(author)));
+        let ai_sum = chip(("epub-ai-sum", eid), tr("AI 总结", "AI summary"), false)
             .on_click(cx.listener(|this, _, _, cx| {
-                let current = crate::settings::prefs().epub_font;
-                let next = next_font(&current).to_string();
-                this.save_epub_prefs(cx, |p| p.epub_font = next);
+                if let Some(r) = this.epub.as_mut() { r.toc_open = false; r.settings_open = false; }
+                cx.emit(EditorEvent::EpubSummarize);
             }));
-        let font_size = prefs.epub_font_size;
-        let size_minus = chip(("epub-size-down", eid), "A−", false)
-            .on_click(cx.listener(|this, _, _, cx| this.save_epub_prefs(cx, |p| p.epub_font_size = (p.epub_font_size - 1.).clamp(12., 32.))));
-        let size_plus = chip(("epub-size-up", eid), "A+", false)
-            .on_click(cx.listener(|this, _, _, cx| this.save_epub_prefs(cx, |p| p.epub_font_size = (p.epub_font_size + 1.).clamp(12., 32.))));
-        let line_btn = chip(("epub-line", eid), format!("{} {:.2}", crate::settings::tr("行距", "Line"), prefs.epub_line_height), false)
+        let ai_ext = chip(("epub-ai-ext", eid), tr("AI 提炼", "AI key points"), false)
             .on_click(cx.listener(|this, _, _, cx| {
-                let current = crate::settings::prefs().epub_line_height;
-                let next = next_option(current, &[1.3, 1.5, 1.65, 1.9, 2.2]);
-                this.save_epub_prefs(cx, |p| p.epub_line_height = next);
+                if let Some(r) = this.epub.as_mut() { r.toc_open = false; r.settings_open = false; }
+                cx.emit(EditorEvent::EpubExtract);
             }));
-        let para_btn = chip(("epub-para", eid), format!("{} {:.2}", crate::settings::tr("段距", "Paragraph"), prefs.epub_para_gap), false)
+        let split = chip(("epub-split-note", eid), tr("分屏记笔记", "Split note"), false)
             .on_click(cx.listener(|this, _, _, cx| {
-                let current = crate::settings::prefs().epub_para_gap;
-                let next = next_option(current, &[0.3, 0.6, 0.85, 1.2, 1.6]);
-                this.save_epub_prefs(cx, |p| p.epub_para_gap = next);
+                if let Some(r) = this.epub.as_mut() { r.toc_open = false; r.settings_open = false; }
+                cx.emit(EditorEvent::EpubSplitNote);
             }));
-        let mode_btn = div().h(px(26.)).p(px(2.)).flex().gap(px(2.)).rounded(px(7.)).bg(Theme::fill_hover_strong())
-            .child(div().id(("epub-single-page", eid)).h_full().px(px(8.)).flex().items_center().justify_center().rounded(px(5.)).cursor_pointer()
+        let mode_btn = div().h(px(28.)).p(px(2.)).flex().gap(px(2.)).rounded(px(8.)).bg(Theme::fill_hover_strong())
+            .child(div().id(("epub-single-page", eid)).h_full().px(px(8.)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer()
                 .text_size(px(11.)).line_height(px(15.))
-                .when(!double, |d| d.bg(if crate::theme::dark() { crate::theme::rgbaf(0x63, 0x63, 0x66, 1.) } else { Theme::bg_body() }).shadow(crate::theme::shadow_button()).text_color(Theme::text()))
+                .when(!double, |d| d.bg(if theme::dark() { theme::rgbaf(0x63, 0x63, 0x66, 1.) } else { Theme::bg_body() }).shadow(theme::shadow_button()).text_color(Theme::text()))
                 .when(double, |d| d.text_color(Theme::text_caption()).hover(|s| s.text_color(Theme::text())))
-                .child(crate::settings::tr("单页", "Single"))
+                .child(tr("单页", "Single"))
                 .on_click(cx.listener(|this, _, _, cx| this.save_epub_prefs(cx, |p| p.epub_double_page = false))))
-            .child(div().id(("epub-double-page", eid)).h_full().px(px(8.)).flex().items_center().justify_center().rounded(px(5.)).cursor_pointer()
+            .child(div().id(("epub-double-page", eid)).h_full().px(px(8.)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer()
                 .text_size(px(11.)).line_height(px(15.))
-                .when(double, |d| d.bg(if crate::theme::dark() { crate::theme::rgbaf(0x63, 0x63, 0x66, 1.) } else { Theme::bg_body() }).shadow(crate::theme::shadow_button()).text_color(Theme::text()))
+                .when(double, |d| d.bg(if theme::dark() { theme::rgbaf(0x63, 0x63, 0x66, 1.) } else { Theme::bg_body() }).shadow(theme::shadow_button()).text_color(Theme::text()))
                 .when(!double, |d| d.text_color(Theme::text_caption()).hover(|s| s.text_color(Theme::text())))
-                .child(crate::settings::tr("双页", "Double"))
+                .child(tr("双页", "Double"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.save_epub_prefs(cx, |p| p.epub_double_page = true);
                     if let Some(r) = this.epub.as_mut() { r.page -= r.page % 2; }
                     cx.notify();
                 })));
+        let aa = chip(("epub-settings", eid), "Aa", settings_open)
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(r) = this.epub.as_mut() { r.settings_open = !r.settings_open; r.toc_open = false; }
+                cx.notify();
+            }));
 
-        let settings_bar = div().flex_none().w_full().px(px(10.)).py(px(6.)).flex().flex_wrap().items_center().gap(px(6.))
+        let top = div().flex_none().w_full().px(px(10.)).py(px(6.)).flex().flex_wrap().items_center().gap(px(3.))
             .border_b_1().border_color(Theme::line_border()).bg(Theme::bg_body())
-            .child(font_btn)
-            .child(size_minus)
-            .child(div().text_size(px(11.)).text_color(Theme::text_caption()).child(format!("{font_size:.0}")))
-            .child(size_plus)
-            .child(line_btn)
-            .child(para_btn)
-            .child(div().flex_1())
-            .child(mode_btn);
+            .child(toc_btn)
+            .child(prev)
+            .child(next)
+            .child(div().h(px(28.)).px(px(4.)).flex().items_center().text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_placeholder()).child(pager_label))
+            .child(title_block)
+            .child(ai_sum)
+            .child(ai_ext)
+            .child(split)
+            .child(div().w(px(3.)))
+            .child(mode_btn)
+            .child(aa);
 
-        let mut body = div().flex_1().min_h_0().w_full().flex().bg(Theme::bg_body());
-        if toc_open {
-            let mut toc_list = div().id(("epub-toc-list", eid)).flex_1().min_h_0().overflow_y_scroll().p(px(6.)).flex().flex_col().gap(px(2.));
+        let settings_panel: Option<AnyElement> = if settings_open {
+            let font_codes = ["", "serif", "sans", "kai", "mono"];
+            let mut font_row = div().flex().flex_wrap().gap(px(6.));
+            for (i, code) in font_codes.iter().enumerate() {
+                let code = *code;
+                let active = prefs.epub_font == code;
+                font_row = font_row.child(opt_chip((SharedString::from(format!("epub-set-font-{eid}")), i), font_label(code), active)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let value = code.to_string();
+                        this.save_epub_prefs(cx, |p| p.epub_font = value);
+                    })));
+            }
+            let size_row = div().flex().items_center().gap(px(8.))
+                .child(opt_chip(("epub-size-down", eid), "A−", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.save_epub_prefs(cx, |p| p.epub_font_size = (p.epub_font_size - 1.).clamp(12., 32.)))))
+                .child(div().min_w(px(24.)).flex().justify_center().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(format!("{:.0}", prefs.epub_font_size)))
+                .child(opt_chip(("epub-size-up", eid), "A+", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.save_epub_prefs(cx, |p| p.epub_font_size = (p.epub_font_size + 1.).clamp(12., 32.)))));
+            let mut line_row = div().flex().flex_wrap().gap(px(6.));
+            for (i, val) in [1.3f32, 1.5, 1.65, 1.9, 2.2].into_iter().enumerate() {
+                let active = (prefs.epub_line_height - val).abs() < 0.02;
+                line_row = line_row.child(opt_chip((SharedString::from(format!("epub-set-line-{eid}")), i), format!("{val:.2}"), active)
+                    .on_click(cx.listener(move |this, _, _, cx| this.save_epub_prefs(cx, |p| p.epub_line_height = val))));
+            }
+            let mut gap_row = div().flex().flex_wrap().gap(px(6.));
+            for (i, val) in [0.3f32, 0.6, 0.85, 1.2, 1.6].into_iter().enumerate() {
+                let active = (prefs.epub_para_gap - val).abs() < 0.02;
+                gap_row = gap_row.child(opt_chip((SharedString::from(format!("epub-set-gap-{eid}")), i), format!("{val:.2}"), active)
+                    .on_click(cx.listener(move |this, _, _, cx| this.save_epub_prefs(cx, |p| p.epub_para_gap = val))));
+            }
+            let close = icon_chip(("epub-settings-close", eid), "x", false)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(r) = this.epub.as_mut() { r.settings_open = false; }
+                    cx.notify();
+                }));
+            Some(
+                div().id(("epub-settings-panel", eid)).absolute().top(px(8.)).right(px(12.)).w(px(316.)).occlude()
+                    .rounded(px(12.)).border_1().border_color(Theme::line_border()).bg(crate::theme::raised(Theme::bg_body())).shadow(theme::shadow_menu())
+                    .p(px(14.)).flex().flex_col().gap(px(13.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().flex().items_center().justify_between()
+                        .child(div().text_size(px(12.5)).line_height(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(tr("阅读设置", "Reading settings")))
+                        .child(close))
+                    .child(div().child(set_label(tr("字体", "Font"))).child(font_row))
+                    .child(div().child(set_label(tr("字号", "Text size"))).child(size_row))
+                    .child(div().child(set_label(tr("行距", "Line height"))).child(line_row))
+                    .child(div().child(set_label(tr("段距", "Paragraph spacing"))).child(gap_row))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let toc_panel: Option<AnyElement> = if toc_open {
+            let mut toc_list = div().id((SharedString::from(format!("epub-toc-list-{eid}")), 0usize)).flex_1().min_h_0()
+                .overflow_y_scroll().p(px(6.)).flex().flex_col().gap(px(1.));
             for (i, (title, chapter, first_page)) in toc.iter().enumerate() {
                 let page_target = *first_page;
                 let chapter_active = *chapter == current_chapter;
-                toc_list = toc_list.child(div().id((SharedString::from(format!("epub-toc-row-{eid}")), i)).px(px(8.)).py(px(6.)).rounded(px(6.)).cursor_pointer()
-                    .text_size(px(11.5)).line_height(px(16.))
-                    .when(chapter_active, |d| d.bg(Theme::fill_hover()).text_color(Theme::text()).font_weight(FontWeight::SEMIBOLD))
+                toc_list = toc_list.child(div().id((SharedString::from(format!("epub-toc-row-{eid}")), i))
+                    .px(px(10.)).py(px(7.)).rounded(px(7.)).cursor_pointer()
+                    .text_size(px(12.)).line_height(px(17.))
+                    .when(chapter_active, |d| d.bg(Theme::sidebar_selected()).text_color(Theme::text()).font_weight(FontWeight::SEMIBOLD))
                     .when(!chapter_active, |d| d.text_color(Theme::text_caption()).hover(|s| s.bg(Theme::fill_hover()).text_color(Theme::text())))
                     .child(title.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -451,46 +505,83 @@ impl Editor {
                         cx.notify();
                     })));
             }
-            body = body.child(div().w(px(210.)).flex_none().h_full().border_r_1().border_color(Theme::line_border()).flex().flex_col()
-                .child(div().h(px(32.)).px(px(10.)).flex_none().flex().items_center().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD)
-                    .text_color(Theme::text_caption()).child(crate::settings::tr("目录", "Contents")))
-                .child(toc_list));
-        }
-        let max_page_w = if double { 540. } else { 740. };
-        let page_min_h = (win_h - 230.).clamp(240., 860.);
-        let reader_scroll = div().id((SharedString::from(format!("epub-reader-scroll-{eid}")), page * 1000 + indices.len())).flex_1().min_w(px(0.)).min_h_0()
-            .overflow_y_scroll().p(px(18.)).flex().items_start().justify_center().gap(px(18.));
-        let mut pages_row = reader_scroll;
+            let close = icon_chip(("epub-toc-close", eid), "x", false)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(r) = this.epub.as_mut() { r.toc_open = false; }
+                    cx.notify();
+                }));
+            Some(
+                div().id((SharedString::from(format!("epub-toc-panel-{eid}")), 0usize)).absolute().top(px(10.)).left(px(10.)).bottom(px(10.)).w(px(238.)).occlude()
+                    .rounded(px(12.)).border_1().border_color(Theme::line_border()).bg(crate::theme::raised(Theme::bg_body())).shadow(theme::shadow_menu())
+                    .flex().flex_col().overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().h(px(40.)).px(px(12.)).flex_none().flex().items_center().justify_between()
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(tr("目录", "Contents")))
+                        .child(close))
+                    .child(toc_list)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let page_min_h = (win_h - 240.).clamp(240., 860.);
+        let mut pages_row = div().id((SharedString::from(format!("epub-scroll-{eid}")), page * 1000 + indices.len()))
+            .flex_1().min_w(px(0.)).min_h_0().w_full().overflow_y_scroll()
+            .p(px(18.)).flex().items_start().justify_center().gap(px(16.));
         for (idx, ch_title, blocks) in views {
-            let mut column = div().w_full().max_w(px(max_page_w)).min_h(px(page_min_h)).flex().flex_col().gap(px(2.))
-                .rounded(px(10.))
-                .border_1().border_color(Theme::line_border()).bg(crate::theme::raised(Theme::bg_body()))
-                .px(px(if double { 22. } else { 30. })).py(px(24.)).font_family(font_family);
+            let mut column = div().min_h(px(page_min_h)).flex().flex_col().gap(px(2.))
+                .rounded(px(12.)).bg(crate::theme::raised(Theme::bg_body())).shadow(theme::shadow_card())
+                .px(px(if double { 22. } else { 36. })).py(px(26.)).font_family(font_family)
+                .when(double, |d| d.flex_1().min_w(px(0.)).max_w(px(560.)))
+                .when(!double, |d| d.w_full().max_w(px(760.)));
             for b in &blocks {
                 column = column.child(block_el(b, &prefs));
             }
-            column = column.child(div().mt(px(8.)).pt(px(8.)).w_full().border_t_1().border_color(Theme::line_divider())
+            column = column.child(div().mt(px(18.)).pt(px(12.)).w_full().border_t_1().border_color(Theme::line_divider())
                 .flex().items_center().justify_between()
-                .child(div().text_size(px(10.)).text_color(Theme::text_placeholder()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ch_title))
-                .child(div().flex_none().text_size(px(10.)).text_color(Theme::text_placeholder()).child(format!("{} / {total}", idx + 1))));
+                .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(10.5)).text_color(Theme::text_placeholder()).child(ch_title))
+                .child(div().flex_none().text_size(px(10.5)).text_color(Theme::text_placeholder()).child(format!("{} / {total}", idx + 1))));
             pages_row = pages_row.child(column);
         }
-        body = body.child(pages_row);
+        let mut body = div().id((SharedString::from(format!("epub-body-{eid}")), 0usize)).relative().flex_1().min_h_0().w_full().flex()
+            .bg(theme::ca(craft::N1000, 0.03))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if let Some(r) = this.epub.as_mut()
+                    && (r.toc_open || r.settings_open) {
+                    r.toc_open = false;
+                    r.settings_open = false;
+                    cx.notify();
+                }
+            }))
+            .child(pages_row);
+        if let Some(toc) = toc_panel { body = body.child(toc); }
+        if let Some(panel) = settings_panel { body = body.child(panel); }
 
         div()
             .key_context("EpubReader")
             .track_focus(&self.focus)
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(Theme::bg_body())
             .text_color(Theme::text())
-            .font_family(crate::theme::ui_family())
+            .font_family(theme::ui_family())
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                 window.focus(&this.focus, cx);
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 match ev.keystroke.key.as_str() {
+                    "escape" => {
+                        if let Some(r) = this.epub.as_mut()
+                            && (r.toc_open || r.settings_open) {
+                            r.toc_open = false;
+                            r.settings_open = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
                     "left" | "pageup" | "up" => {
                         this.epub_turn(-1, cx);
                         cx.stop_propagation();
@@ -503,7 +594,6 @@ impl Editor {
                 }
             }))
             .child(top)
-            .child(settings_bar)
             .child(body)
             .into_any_element()
     }
@@ -511,7 +601,7 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{font_label, next_font, next_option, paginate, EpubReader};
+    use super::{font_label, paginate, EpubReader};
     use crate::epub::{Block as EBlock, Book, Chapter, TocEntry};
     use crate::settings::Preferences;
 
@@ -543,11 +633,9 @@ mod tests {
     }
 
     #[test]
-    fn font_and_option_cycles_are_stable() {
-        assert_eq!(next_font(""), "serif");
-        assert_eq!(next_font("mono"), "");
-        assert_eq!(next_option(1.65, &[1.3, 1.5, 1.65, 1.9, 2.2]), 1.9);
-        assert_eq!(next_option(2.2, &[1.3, 1.5]), 1.3);
+    fn font_labels_are_translated() {
         assert!(matches!(font_label("kai"), "楷体" | "Kai"));
+        assert!(matches!(font_label(""), "默认" | "Default"));
+        assert!(matches!(font_label("mono"), "等宽" | "Mono"));
     }
 }

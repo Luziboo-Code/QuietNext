@@ -1295,6 +1295,22 @@ mod tests {
         assert!(scan(&a).keys().any(|rel| rel.contains("conflict") && rel.ends_with(".xml")));
     }
 
+    /// EPUB books imported into the library (reading section) are ordinary
+    /// library files and reach the other computer's 阅读 list.
+    #[test]
+    fn epub_files_sync_with_the_library() {
+        let server = TestDav::start();
+        let cfg = Config { protocol: "webdav".into(), webdav_url: format!("http://{}/dav", server.addr), ..Default::default() };
+        let a = test_dir("epub-sync-a");
+        let b = test_dir("epub-sync-b");
+        fs::write(a.join("图解算法.epub"), b"PK\x03\x04 an epub book").unwrap();
+        let r = run(&a, &cfg, Direction::Upload).unwrap();
+        assert_eq!(r.uploaded, 1);
+        let r = run(&b, &cfg, Direction::Download).unwrap();
+        assert_eq!(r.downloaded, 1);
+        assert_eq!(fs::read(b.join("图解算法.epub")).unwrap(), b"PK\x03\x04 an epub book");
+    }
+
     #[test]
     fn webdav_upload_download_and_conflicts() {
         let server = TestDav::start();

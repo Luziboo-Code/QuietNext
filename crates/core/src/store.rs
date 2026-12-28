@@ -2496,6 +2496,64 @@ impl Store {
         self.create_from_in(&docxml::parse(&xml)?, parent)
     }
 
+    /// Import an EPUB file into the library (a root `.epub` listed under 阅读),
+    /// byte-for-byte, so it is part of the library and its cloud sync.
+    pub fn import_epub(&mut self, path: &std::path::Path) -> Result<String> {
+        anyhow::ensure!(path.fs_is_file(), "文件不存在");
+        let bytes = crate::vfs::read(path)?;
+        let title = path.file_stem().and_then(|s| s.to_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("EPUB").to_string();
+        self.add_epub_bytes(&bytes, &title)
+    }
+
+    fn add_epub_bytes(&mut self, bytes: &[u8], title: &str) -> Result<String> {
+        anyhow::ensure!(!self.flat, "旧格式的文档库不能导入 EPUB");
+        let id = uuid::Uuid::new_v4().to_string();
+        let _lock = self.begin_write()?;
+        let t = now();
+        let rel = self.free_name("", &file_name_for(title), Some(DocKind::Epub.ext(false)), None);
+        self.index.insert(id.clone(), Meta { created: t, modified: t, opened: t, kind: DocKind::Epub, rel, ..Default::default() });
+        derive_tree(&mut self.index);
+        if let Err(e) = self.write_file(&self.path(&id), bytes).and_then(|_| self.save_index()) {
+            self.index.remove(&id);
+            return Err(e);
+        }
+        self.record_file_change(&id, None);
+        Ok(id)
+    }
+
+    /// Earlier builds opened EPUB files as 本机文件. Move those into the
+    /// library's 阅读 section (copying the bytes, leaving the original file
+    /// alone) so they sync like every other library file.
+    pub fn migrate_local_epubs(&mut self) -> Result<()> {
+        let locals: Vec<(String, String, String)> = self.index.iter()
+            .filter(|(_, m)| m.local() && m.kind == DocKind::Epub && m.path.is_some())
+            .map(|(id, m)| {
+                let path = m.path.clone().unwrap_or_default();
+                let title = m.name.clone()
+                    .or_else(|| Path::new(&path).file_stem().and_then(|s| s.to_str()).map(str::to_string))
+                    .unwrap_or_else(|| "EPUB".into());
+                (id.clone(), path, title)
+            }).collect();
+        let mut changed = false;
+        for (old_id, path, title) in locals {
+            let Ok(bytes) = crate::vfs::read(&path) else { continue };
+            let Ok(new_id) = self.add_epub_bytes(&bytes, &title) else { continue };
+            let old = self.index.remove(&old_id);
+            if let (Some(old), Some(m)) = (old, self.index.get_mut(&new_id)) {
+                m.created = old.created;
+                m.modified = old.modified;
+                m.opened = old.opened;
+                m.pinned = old.pinned;
+                m.starred = old.starred;
+                m.rating = old.rating;
+            }
+            self.parsed.remove(&old_id);
+            changed = true;
+        }
+        if changed { self.save_index()?; }
+        Ok(())
+    }
+
     pub fn set_width(&mut self, id: &str, width: PageWidth) -> Result<()> {
         let _lock = self.begin_write()?;
         if let Some(m) = self.index.get_mut(id) {
@@ -4604,6 +4662,28 @@ mod tests {
         s.save(&id, &doc).unwrap();
         assert_eq!(crate::vfs::read(&path).unwrap(), raw, "the original EPUB stays untouched");
         assert_eq!(DocKind::of_name("Book.EPUB"), Some((DocKind::Epub, false)));
+    }
+
+    #[test]
+    fn local_epubs_migrate_into_the_library_reading_section() {
+        let lib = Lib::new("migrate-epub");
+        let mut s = lib.open();
+        let dir = crate::vfs::temp_dir().join(format!("fdl-epub-src-{}", uuid::Uuid::new_v4()));
+        crate::vfs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Book.epub");
+        let raw = b"PK\x03\x04 binary book \xff\xfe\x00";
+        crate::vfs::write(&path, raw).unwrap();
+        let old_id = s.open_local(&path).unwrap();
+        assert_eq!(s.kind(&old_id), DocKind::Epub);
+        assert!(s.list().iter().any(|e| e.id == old_id && e.meta.local()));
+        s.migrate_local_epubs().unwrap();
+        let entries = s.list();
+        let migrated = entries.iter().find(|e| e.meta.kind == DocKind::Epub && !e.meta.local()).expect("library epub");
+        assert_eq!(migrated.title, "Book");
+        assert_eq!(crate::vfs::read(s.file_path(&migrated.id).unwrap()).unwrap(), raw);
+        assert!(!entries.iter().any(|e| e.id == old_id), "the old local entry is gone");
+        assert!(path.fs_is_file(), "the source file is left where it was");
+        let _ = crate::vfs::remove_dir_all(&dir);
     }
 
 }

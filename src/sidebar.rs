@@ -203,6 +203,19 @@ impl Workspace {
         if !self.folded[1] {
             list = list.child(self.render_folder_rows(window, cx));
         }
+        // 阅读: EPUB books stored in the library (and synced with it).
+        let mut reading: Vec<&Entry> = entries.iter().filter(|e| e.meta.kind == crate::store::DocKind::Epub).collect();
+        reading.sort_by(|a, b| b.meta.opened.cmp(&a.meta.opened).then_with(|| a.title.cmp(&b.title)));
+        if !reading.is_empty() {
+            let mut section = div().id("reading-section").flex().flex_col().rounded(px(ROW_R))
+                .child(self.section(3, crate::settings::tr("阅读", "Reading"), cx));
+            if !self.folded[3] {
+                for e in reading {
+                    section = section.child(self.doc_row(e, "reading", 0, false, window, cx));
+                }
+            }
+            list = list.child(div().h(px(GROUP_GAP - SECTION_TOP))).child(section);
+        }
         // 本机文件: Markdown files and folders edited where they are, outside the
         // library. Files or folders from the Finder let go here open the same way.
         let local = self.local_rows();
@@ -616,6 +629,11 @@ impl Workspace {
                 let (open, drag) = (e.id.clone(), crate::sidebar_drop::LocalRowDrag { id: e.id.clone(), title: crate::settings::display_title(&e.title), folder: e.meta.folder.is_some() });
                 d.on_click(cx.listener(move |w, _, window, cx| w.open(&open, window, cx)))
                     .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
+            })
+            // A 阅读 row opens its EPUB book on click.
+            .when(key == "reading", |d| {
+                let open = e.id.clone();
+                d.on_click(cx.listener(move |w, _, window, cx| w.open(&open, window, cx)))
             })
             // A folder under 本机文件 takes what is let go on it: moved there on disk.
             .when(key == "local" && e.meta.mounted() && e.meta.folder.is_some(), |d| {

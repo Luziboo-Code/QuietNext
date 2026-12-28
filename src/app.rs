@@ -605,8 +605,8 @@ pub struct Workspace {
     /// 日期提醒 / 日历提醒 shown inside the app.
     pub reminder_popup: Option<(SharedString, SharedString)>,
     toast_task: Option<Task<()>>,
-    /// Folded sidebar sections: 置顶, 我的文档.
-    pub folded: [bool; 3],
+    /// Folded sidebar sections: 置顶, 我的文档, 本机文件, 阅读.
+    pub folded: [bool; 4],
     /// Expanded pages of the 我的文档 tree.
     pub expanded: HashSet<String>,
     /// Where a drag from outside the tree (the Finder, 本机文件) would land in the sidebar.
@@ -824,6 +824,7 @@ impl Workspace {
         crate::settings::check_fonts(cx);
         if !cx.has_global::<SharedStore>() { cx.set_global(SharedStore::open().expect("open document library")); }
         let mut store = cx.global::<SharedStore>().clone();
+        let _ = store.migrate_local_epubs();
         let entries = store.list();
         let search = cx.new(|cx| {
             let mut f = TextField::new("搜索", cx);
@@ -1304,7 +1305,7 @@ impl Workspace {
             more_btn_bounds: Rc::new(Cell::new(None)),
             native_sidebar: Default::default(),
             shortcuts: false,
-            folded: [false; 3],
+            folded: [false; 4],
             expanded: HashSet::new(),
             sidebar_drop: None,
             move_dlg: None,
@@ -2477,13 +2478,17 @@ impl Workspace {
         let mut crumbs: Vec<AnyElement> = vec![];
         let sep = || div().mx(px(3.)).flex_none().child(icon("chevron-right", 12., Theme::icon())).into_any_element();
         // Every path starts at the library, as a folder page's does; a file
-        // under 本机文件 starts there, which has no page of its own.
-        let local = self.current.as_ref().and_then(|id| self.entries.iter().find(|e| &e.id == id)).is_some_and(|e| e.meta.local());
-        let start = if local { crate::settings::tr("本机文件", "Files on this computer") } else { crate::settings::tr("我的文档", "My documents") };
+        // under 本机文件 starts there, and EPUB books start at 阅读.
+        let cur_meta = self.current.as_ref().and_then(|id| self.entries.iter().find(|e| &e.id == id)).map(|e| e.meta.clone());
+        let local = cur_meta.as_ref().is_some_and(|m| m.local());
+        let reading = cur_meta.as_ref().is_some_and(|m| m.kind == crate::store::DocKind::Epub);
+        let start = if reading { crate::settings::tr("阅读", "Reading") }
+            else if local { crate::settings::tr("本机文件", "Files on this computer") }
+            else { crate::settings::tr("我的文档", "My documents") };
         if self.current.is_some() {
             crumbs.push(div().id("crumb-library").no_drag().flex_none().px(px(4.)).rounded(px(4.))
                 .whitespace_nowrap().text_color(Theme::text_caption())
-                .when(!local, |d| d.cursor_pointer().hover(|s| s.text_color(Theme::primary_500())).on_click(cx.listener(|w, _, _, cx| w.show_view(View::Home, cx))))
+                .when(!local && !reading, |d| d.cursor_pointer().hover(|s| s.text_color(Theme::primary_500())).on_click(cx.listener(|w, _, _, cx| w.show_view(View::Home, cx))))
                 .child(ui_text(start.to_string()))
                 .into_any_element());
             crumbs.push(sep());

@@ -85,6 +85,8 @@ impl SharedStore {
     pub fn snapshot_table(&self, _id: &str, _force: bool) -> Result<bool> { Ok(false) }
     pub fn front_matter_of(&self, id: &str) -> String { self.0.borrow().front_matter_of(id) }
     pub fn open_local(&mut self, path: &std::path::Path) -> Result<String> { self.0.borrow_mut().open_local(path) }
+    pub fn import_epub(&mut self, path: &std::path::Path) -> Result<String> { self.0.borrow_mut().import_epub(path) }
+    pub fn migrate_local_epubs(&mut self) -> Result<()> { self.0.borrow_mut().migrate_local_epubs() }
     pub fn local_path(&self, id: &str) -> Option<std::path::PathBuf> { self.0.borrow().local_path(id) }
     pub fn folder_dir(&self, id: Option<&str>) -> Option<std::path::PathBuf> { self.0.borrow().folder_dir(id) }
     pub fn file_path(&self, id: &str) -> Option<std::path::PathBuf> { self.0.borrow().file_path(id) }

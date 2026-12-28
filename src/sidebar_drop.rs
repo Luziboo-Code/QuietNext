@@ -36,7 +36,7 @@ impl SidebarDropAt {
 
 fn importable(p: &std::path::Path) -> bool {
     p.fs_is_dir() || crate::local_files::is_markdown_path(p) || p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml"))
-        || crate::transfer::is_csv_path(p) || crate::transfer::is_bookmark_path(p)
+        || crate::transfer::is_csv_path(p) || crate::transfer::is_bookmark_path(p) || crate::local_files::is_epub_path(p)
 }
 
 impl Workspace {
@@ -56,14 +56,18 @@ impl Workspace {
     }
 
     /// Files from the Finder let go over the sidebar.
-    pub(crate) fn sidebar_files_dropped(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub(crate) fn sidebar_files_dropped(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.sidebar_drop.take() else { return };
-        let (dirs, files): (Vec<_>, Vec<_>) = paths.into_iter().filter(|p| importable(p)).partition(|p| p.fs_is_dir());
-        if dirs.is_empty() && files.is_empty() {
+        let (epubs, other): (Vec<_>, Vec<_>) = paths.into_iter().filter(|p| importable(p)).partition(|p| crate::local_files::is_epub_path(p));
+        // EPUB books go straight into the library's 阅读 section (and sync).
+        if !epubs.is_empty() { self.open_paths(&epubs, window, cx); }
+        let (dirs, files): (Vec<_>, Vec<_>) = other.into_iter().partition(|p| p.fs_is_dir());
+        if epubs.is_empty() && dirs.is_empty() && files.is_empty() {
             self.show_toast_kind(crate::ui::ToastKind::Error, tr("这些文件不能导入：支持 Markdown、DocxXML 文件和文件夹", "These files can't be imported: Markdown, DocxXML files and folders are supported"), cx);
             cx.notify();
             return;
         }
+        if dirs.is_empty() && files.is_empty() { return; }
         self.ask_import(crate::app::DropImport::Files(dirs.into_iter().chain(files).collect()), target, cx);
     }
 
@@ -172,7 +176,7 @@ impl Workspace {
                 if ev.bounds.contains(&at) { w.sidebar_drop_at(at, true, cx); } else if w.sidebar_drop.take().is_some() { cx.notify(); }
             }))
             // Where it is let go decides, not the last move heard.
-            .on_drop(cx.listener(|w, paths: &ExternalPaths, window, cx| { w.sidebar_drop_at(window.mouse_position(), false, cx); w.sidebar_files_dropped(paths.paths().to_vec(), cx) }))
+            .on_drop(cx.listener(|w, paths: &ExternalPaths, window, cx| { w.sidebar_drop_at(window.mouse_position(), false, cx); w.sidebar_files_dropped(paths.paths().to_vec(), window, cx) }))
             .on_drop(cx.listener(|w, d: &LocalRowDrag, window, cx| { w.sidebar_drop_at(window.mouse_position(), true, cx); w.local_row_dropped(&d.id, cx) }))
     }
 }

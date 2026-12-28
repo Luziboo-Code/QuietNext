@@ -40,7 +40,7 @@ fn pick(cx: &mut App) -> impl std::future::Future<Output = Option<Vec<PathBuf>>>
 impl Workspace {
     /// 本机文件 (single files and opened folders, not what is in them), last opened first.
     pub(crate) fn local_entries(&self) -> Vec<&Entry> {
-        let mut v: Vec<&Entry> = self.entries.iter().filter(|e| e.meta.local() && e.meta.parent.is_none()).collect();
+        let mut v: Vec<&Entry> = self.entries.iter().filter(|e| e.meta.local() && e.meta.kind != crate::store::DocKind::Epub && e.meta.parent.is_none()).collect();
         v.sort_by(|a, b| b.meta.opened.cmp(&a.meta.opened).then_with(|| a.id.cmp(&b.id)));
         v
     }
@@ -65,9 +65,18 @@ impl Workspace {
         if !dirs.is_empty() { self.mount_dirs(&dirs, window, cx); }
         let mut last = None;
         for p in &md {
-            match self.store.open_local(p) {
-                Ok(id) => last = Some(id),
-                Err(e) => self.show_toast_kind(ToastKind::Error, &crate::localized_format!("无法打开文件：{}", "Could not open file: {}", crate::settings::diagnostic(&e.to_string())), cx),
+            if is_epub_path(p) {
+                // EPUB books are imported into the library's 阅读 section (and
+                // sync with it), not opened as 本机文件.
+                match self.store.import_epub(p) {
+                    Ok(id) => { self.folded[3] = false; last = Some(id); }
+                    Err(e) => self.show_toast_kind(ToastKind::Error, &crate::localized_format!("无法导入 EPUB：{}", "Could not import EPUB: {}", crate::settings::diagnostic(&e.to_string())), cx),
+                }
+            } else {
+                match self.store.open_local(p) {
+                    Ok(id) => last = Some(id),
+                    Err(e) => self.show_toast_kind(ToastKind::Error, &crate::localized_format!("无法打开文件：{}", "Could not open file: {}", crate::settings::diagnostic(&e.to_string())), cx),
+                }
             }
         }
         self.entries = self.store.list();
