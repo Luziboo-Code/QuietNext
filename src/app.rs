@@ -1436,7 +1436,7 @@ impl Workspace {
         if let Some(cur) = self.current.clone() && table(self, &cur) { let _ = self.store.snapshot_table(&cur, true); }
         if table(self, id) { let _ = self.store.snapshot_table(id, true); }
         let shared = !self.document_peers(id, window, cx).is_empty();
-        let doc = match self.store.load_for_edit(id, shared) {
+        let mut doc = match self.store.load_for_edit(id, shared) {
             Ok(d) => d,
             Err(e) => {
                 self.show_toast_kind(ToastKind::Error, &crate::localized_format!("无法打开文档：{}", "Could not open document: {}", crate::settings::diagnostic(&e.to_string())), cx);
@@ -1445,6 +1445,37 @@ impl Workspace {
             }
         };
         let meta = self.entries.iter().find(|e| e.id == id).map(|e| e.meta.clone());
+        // EPUB: read the package from the file itself; the placeholder document
+        // only carries its title while the reader fills the pane.
+        let epub_loaded = if meta.as_ref().is_some_and(|m| m.kind == crate::store::DocKind::Epub) {
+            let Some(path) = self.store.file_path(id) else {
+                self.show_toast_kind(ToastKind::Error, &crate::localized_format!("无法打开 EPUB：{}", "Could not open EPUB: {}", crate::settings::tr("找不到文件", "file not found")), cx);
+                cx.notify();
+                return false;
+            };
+            let bytes = match fdl_core::vfs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.show_toast_kind(ToastKind::Error, &crate::localized_format!("无法打开 EPUB：{}", "Could not open EPUB: {}", crate::settings::diagnostic(&e.to_string())), cx);
+                    cx.notify();
+                    return false;
+                }
+            };
+            match crate::epub::parse(&bytes) {
+                Ok(book) => {
+                    if !book.title.trim().is_empty() { doc.title = crate::model::RichText::plain(book.title.clone()); }
+                    Some(book)
+                }
+                Err(e) => {
+                    self.show_toast_kind(ToastKind::Error, &crate::localized_format!("无法打开 EPUB：{}", "Could not open EPUB: {}", e), cx);
+                    cx.notify();
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+        let is_epub = epub_loaded.is_some();
         let modified = meta.as_ref().map_or_else(crate::time::now, |m| m.modified);
         let width = meta.as_ref().and_then(|m| m.width).unwrap_or_else(|| crate::settings::prefs().page_width());
         let pinned = meta.as_ref().is_some_and(|m| !m.catalogue_closed);
@@ -1454,11 +1485,12 @@ impl Workspace {
             e.markdown = meta.as_ref().is_some_and(|m| m.markdown);
             e.board_file = meta.as_ref().is_some_and(|m| m.kind == crate::store::DocKind::Board);
             e.table_file = meta.as_ref().is_some_and(|m| m.kind == crate::store::DocKind::Table);
+            if let Some(book) = epub_loaded { e.open_epub(book); }
             if let Some(m) = &meta {
                 e.created = m.created;
                 e.info = m.info;
                 e.locked = m.locked;
-                if !e.board_file && !e.table_file { e.set_read_only(m.reading || m.locked, cx); }
+                if !e.board_file && !e.table_file && !is_epub { e.set_read_only(m.reading || m.locked, cx); }
                 // a build without 数据表 shows a table file's page as a placeholder, not to be edited
                 if e.table_file && !crate::DATATABLE { e.set_read_only(true, cx); }
             }
@@ -1572,6 +1604,28 @@ impl Workspace {
                     let _ = self.store.set_catalogue(&id, *pinned);
                 }
             }
+            EditorEvent::EpubSummarize => self.epub_ai(true, window, cx),
+            EditorEvent::EpubExtract => self.epub_ai(false, window, cx),
+            EditorEvent::EpubSplitNote => self.epub_split_note(window, cx),
+        }
+    }
+
+    /// EPUB 阅读器 › 分屏记笔记: keep the book in its pane and open a note
+    /// beside it (creating a blank one when the other pane is empty).
+    pub(crate) fn epub_split_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editor.as_ref().is_some_and(|e| e.read(cx).is_epub()) { return; }
+        if self.split.is_none() {
+            self.open_split(None, window, cx);
+        } else {
+            // Clicking inside the reader made that pane active; move to the other.
+            self.set_active_pane(!self.active_second, cx);
+        }
+        if self.current.is_none() {
+            self.new_doc(window, cx);
+        } else {
+            let focus = self.editor.as_ref().map(|e| e.read(cx).focus.clone());
+            if let Some(f) = focus { window.focus(&f, cx); }
+            cx.notify();
         }
     }
 

@@ -24,7 +24,7 @@ const MARKDOWN_EXTS: [&str; 4] = ["md", "markdown", "mark", "txt"];
 
 /// What the header's 导入 menu picks.
 #[derive(Clone, Copy)]
-pub(crate) enum ImportKind { Markdown, Folder, DocxXml, Csv, Bookmarks }
+pub(crate) enum ImportKind { Markdown, Folder, DocxXml, Csv, Bookmarks, Epub }
 
 /// 导入文件夹 refuses folders with more documents than this.
 pub(crate) const IMPORT_FOLDER_LIMIT: usize = 2000;
@@ -556,6 +556,7 @@ impl Workspace {
             ImportKind::DocxXml => (false, &["xml"]),
             ImportKind::Csv => (false, &["csv", "tsv"]),
             ImportKind::Bookmarks => (false, &["html", "htm", "json"]),
+            ImportKind::Epub => (false, &["epub"]),
         };
         let options = PathPromptOptions {
             files: !folders, directories: folders, multiple: !folders, prompt: Some(crate::settings::text("导入").into()),
@@ -570,6 +571,7 @@ impl Workspace {
             let Some(paths) = paths.filter(|p| !p.is_empty()) else { return };
             let _ = this.update_in(cx, |w, window, cx| match kind {
                 ImportKind::Folder => w.import_folder(&paths[0], parent.clone(), true, window, cx),
+                ImportKind::Epub => w.open_paths(&paths, window, cx),
                 _ => w.import_paths(&paths, parent.clone(), true, window, cx),
             });
         })
@@ -590,6 +592,7 @@ impl Workspace {
                 .child(item("import-md", "doc-md", crate::settings::tr("导入 Markdown 文件…", "Import Markdown Files…"), ImportKind::Markdown))
                 .child(item("import-folder", "folder", crate::settings::tr("导入文件夹…", "Import Folder…"), ImportKind::Folder))
                 .child(item("import-xml", "doc", crate::settings::tr("导入 DocxXML…", "Import DocxXML…"), ImportKind::DocxXml))
+                .child(item("import-epub", "library-stack", crate::settings::tr("打开 EPUB 电子书…", "Open EPUB book…"), ImportKind::Epub))
                 .child(item("import-bookmarks", "globe", crate::settings::tr("导入浏览器书签…", "Import Browser Bookmarks…"), ImportKind::Bookmarks))
                 .when(crate::DATATABLE, |d| d.child(item("import-csv", "datatable", crate::settings::tr("从 CSV 新建数据表…", "New Data Table from CSV…"), ImportKind::Csv))),
         )).with_priority(3).into_any_element())

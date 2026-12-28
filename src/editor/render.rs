@@ -1679,6 +1679,8 @@ fn code_rows(cache: &HashMap<BlockId, super::text::TextLayout>) -> HashMap<Block
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t0 = web_time::Instant::now();
+        // An EPUB reader fills the pane instead of the note page.
+        if self.epub.is_some() { return self.epub_el(window, cx); }
         // A board open over the whole window covers the note: only the board
         // renders (the note would otherwise be laid out again on every frame
         // the board draws, and its keys and pointer handlers sit under it).

@@ -108,6 +108,8 @@ pub enum DocKind {
     /// 数据表: a `.sqlite` file (`table::sqlite`). Read and written by the
     /// table itself; the store only knows it as a page holding one 数据表 block.
     Table,
+    /// EPUB 电子书: a `.epub` file, read by the reader; never rewritten.
+    Epub,
 }
 
 impl DocKind {
@@ -119,6 +121,7 @@ impl DocKind {
             DocKind::Doc => if markdown { "md" } else { "xml" },
             DocKind::Board => "excalidraw",
             DocKind::Table => "sqlite",
+            DocKind::Epub => "epub",
         }
     }
 
@@ -131,6 +134,7 @@ impl DocKind {
             "md" | "markdown" | "mdown" => Some((DocKind::Doc, true)),
             "excalidraw" => Some((DocKind::Board, false)),
             "sqlite" => Some((DocKind::Table, false)),
+            "epub" => Some((DocKind::Epub, false)),
             _ => None,
         }
     }
@@ -1275,6 +1279,15 @@ impl Store {
     fn parse_doc(&self, id: &str, text: &str) -> Result<Document> {
         if self.kind(id) == DocKind::Board { return crate::whiteboard::parse_file(text, &self.markdown_title(id)); }
         if self.kind(id) == DocKind::Table { return Ok(crate::table::file_doc(&self.markdown_title(id), &self.index[id].rel)); }
+        if self.kind(id) == DocKind::Epub {
+            // The EPUB reader reads the file itself; this placeholder only
+            // supplies the title for the page/header and shared document slots.
+            return Ok(Document {
+                title: crate::model::RichText::plain(self.markdown_title(id)),
+                blocks: vec![crate::model::Block::text("")],
+                ..Default::default()
+            });
+        }
         if !self.is_markdown(id) {
             let mut doc = docxml::parse(text)?;
             if text.contains("href=") { self.links_to_ids(&self.doc_dir(id), &mut doc); }
@@ -1294,7 +1307,7 @@ impl Store {
     /// it: (source, path relative to its folder).
     fn serialize_with_copies(&self, id: &str, doc: &Document, disk: Option<&str>) -> (String, Vec<(PathBuf, String)>) {
         if self.kind(id) == DocKind::Board { return (crate::whiteboard::write_file(doc), vec![]); }
-        if self.kind(id) == DocKind::Table { return (String::new(), vec![]); }
+        if self.kind(id) == DocKind::Table || self.kind(id) == DocKind::Epub { return (String::new(), vec![]); }
         if !self.is_markdown(id) {
             if !self.flat && !doc.doc_links().is_empty() {
                 let mut doc = doc.clone();
@@ -1724,9 +1737,10 @@ impl Store {
                 None => {
                     // a 数据表 is not text: its words come from the file's cells
                     let table = table_file(&p);
-                    let Ok(text) = (if table { Ok(String::new()) } else { crate::vfs::read_to_string(&p) }) else { continue };
+                    let epub = self.index.get(&id).is_some_and(|m| m.kind == DocKind::Epub);
+                    let Ok(text) = (if table || epub { Ok(String::new()) } else { crate::vfs::read_to_string(&p) }) else { continue };
                     let doc = if table { Document::default() } else { self.parse_doc(&id, &text).unwrap_or_default() };
-                    let body = if table { crate::table::block_text(&self.root, &crate::table::TableRef::new(p.strip_prefix(&self.root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default())) } else { doc.plain_text() };
+                    let body = if table { crate::table::block_text(&self.root, &crate::table::TableRef::new(p.strip_prefix(&self.root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default())) } else if epub { String::new() } else { doc.plain_text() };
                     let parsed = Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: body.into(), reminders: doc.reminders(), links: doc.doc_links() };
                     if let Some((t, len)) = stamp { self.parsed.insert(id.clone(), (t, len, parsed.clone())); reparsed = true; }
                     parsed
@@ -1782,6 +1796,7 @@ impl Store {
         let p = self.path(id);
         // a 数据表 is not text: the table reads its own file
         if self.kind(id) == DocKind::Table { anyhow::ensure!(p.fs_exists(), "数据表文件已不在原处，可能已被移动或删除"); return Ok(String::new()); }
+        if self.kind(id) == DocKind::Epub { anyhow::ensure!(p.fs_exists(), "EPUB 文件已不在原处，可能已被移动或删除"); return Ok(String::new()); }
         match crate::vfs::read_to_string(&p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && layout::placeholder(&p).is_some_and(|ph| ph.fs_exists()) => {
                 if let Some(ph) = layout::placeholder(&p) { layout::download(&ph); }
@@ -1854,6 +1869,15 @@ impl Store {
         if self.kind(id) == DocKind::Table {
             let title = doc.title.text.trim().to_string();
             if !title.is_empty() && title != self.markdown_title(id) && let Err(e) = self.follow_title(id, &title) { self.warnings.push(format!("未能按标题重命名文件：{e}")); }
+            let t = now();
+            let m = self.index.get_mut(id).ok_or_else(|| anyhow::anyhow!("文档不存在"))?;
+            m.modified = t;
+            let m = m.clone();
+            self.save_index()?;
+            return Ok(m);
+        }
+        // An EPUB is read-only: its file is never rewritten by autosave.
+        if self.kind(id) == DocKind::Epub {
             let t = now();
             let m = self.index.get_mut(id).ok_or_else(|| anyhow::anyhow!("文档不存在"))?;
             m.modified = t;
@@ -2105,7 +2129,8 @@ impl Store {
         }
         if self.flat { self.require_markdown_format()?; }
         let id = uuid::Uuid::new_v4().to_string();
-        self.index.insert(id.clone(), Meta { created: t, modified: t, opened: t, markdown: true, path: Some(key), ..Default::default() });
+        let (kind, markdown) = path.file_name().and_then(|n| n.to_str()).and_then(DocKind::of_name).unwrap_or((DocKind::Doc, true));
+        self.index.insert(id.clone(), Meta { created: t, modified: t, opened: t, markdown, kind, path: Some(key), ..Default::default() });
         if let Err(e) = self.save_index() { self.index.remove(&id); return Err(e); }
         Ok(id)
     }
@@ -4561,6 +4586,24 @@ mod tests {
         let lib = Lib::new("sweep-none");
         page_at(&lib, "note.md", "no pictures here");
         assert!(spare_assets(&lib, vec![]).is_empty());
+    }
+
+    #[test]
+    fn a_local_epub_is_listed_and_never_rewritten() {
+        let lib = Lib::new("local-epub");
+        let mut s = lib.open();
+        let path = lib.0.join("book.epub");
+        let raw = b"PK\x03\x04 binary \xff\xfe\x00 bytes";
+        crate::vfs::write(&path, raw).unwrap();
+        let id = s.open_local(&path).unwrap();
+        assert_eq!(s.kind(&id), DocKind::Epub);
+        let entries = s.list();
+        assert!(entries.iter().any(|e| e.id == id && e.meta.kind == DocKind::Epub && e.title == "book"));
+        let doc = s.load(&id).unwrap();
+        assert_eq!(doc.title.text, "book");
+        s.save(&id, &doc).unwrap();
+        assert_eq!(crate::vfs::read(&path).unwrap(), raw, "the original EPUB stays untouched");
+        assert_eq!(DocKind::of_name("Book.EPUB"), Some((DocKind::Epub, false)));
     }
 
 }

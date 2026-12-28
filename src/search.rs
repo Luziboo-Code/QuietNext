@@ -258,6 +258,7 @@ pub(crate) fn file_glyph(m: &crate::store::Meta) -> &'static str {
     match m.kind {
         crate::store::DocKind::Board => "whiteboard",
         crate::store::DocKind::Table => "storage",
+        crate::store::DocKind::Epub => "library-stack",
         _ if m.markdown => "doc-md",
         _ => "doc",
     }

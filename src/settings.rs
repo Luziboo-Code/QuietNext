@@ -187,6 +187,21 @@ pub struct Preferences {
     pub migrate_later: u64,
     /// 查找 › `.*`: the find box takes regular expressions.
     pub find_regex: bool,
+    /// EPUB 阅读: 字体样式 ("", "serif", "sans", "kai", "mono").
+    #[serde(default)]
+    pub epub_font: String,
+    /// EPUB 阅读: 字号 (px).
+    #[serde(default = "epub_font_size_default")]
+    pub epub_font_size: f32,
+    /// EPUB 阅读: 行距 (字体大小的倍数).
+    #[serde(default = "epub_line_height_default")]
+    pub epub_line_height: f32,
+    /// EPUB 阅读: 段距 (字体大小的倍数).
+    #[serde(default = "epub_para_gap_default")]
+    pub epub_para_gap: f32,
+    /// EPUB 阅读: 双页显示.
+    #[serde(default)]
+    pub epub_double_page: bool,
     /// 退格键回到标题: Backspace at the start of the body merges the first
     /// paragraph into the title (the default); off keeps the caret in the body.
     pub backspace_to_title: bool,
@@ -265,9 +280,13 @@ pub struct AiProfile {
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), icon_color: true, ai_provider: String::new(), ai_profiles: Vec::new(), move_recent: Vec::new(), sidebar_color: String::new(), plugins_off: Vec::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ai_recent_skills: Vec::new(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), icon_color: true, ai_provider: String::new(), ai_profiles: Vec::new(), move_recent: Vec::new(), sidebar_color: String::new(), plugins_off: Vec::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ai_recent_skills: Vec::new(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, epub_font: String::new(), epub_font_size: epub_font_size_default(), epub_line_height: epub_line_height_default(), epub_para_gap: epub_para_gap_default(), epub_double_page: false, backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
     }
 }
+
+fn epub_font_size_default() -> f32 { 17. }
+fn epub_line_height_default() -> f32 { 1.65 }
+fn epub_para_gap_default() -> f32 { 0.85 }
 
 impl Preferences {
     pub fn theme_id(&self) -> String {

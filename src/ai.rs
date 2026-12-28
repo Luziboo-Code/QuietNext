@@ -631,6 +631,10 @@ impl Workspace {
     /// The answer at the caret, parsed as Markdown so headings, lists and
     /// quotes come in as themselves.
     pub(crate) fn ai_insert(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.as_ref().is_some_and(|e| e.read(cx).is_epub()) {
+            self.show_toast(tr("当前是 EPUB 阅读器；请先用「分屏记笔记」打开文档", "The EPUB reader is active; split a note first"), cx);
+            return;
+        }
         let Some(text) = self.ai_messages.get(index).map(|m| m.text.clone()) else { return };
         let Some(editor) = self.editor.clone() else {
             self.show_toast(tr("请先打开一篇文档", "Open a document first"), cx);
@@ -649,6 +653,10 @@ impl Workspace {
     /// one undo step. Markdown is parsed so headings, lists and quotes keep
     /// their shapes.
     pub(crate) fn ai_replace_doc(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.as_ref().is_some_and(|e| e.read(cx).is_epub()) {
+            self.show_toast(tr("当前是 EPUB 阅读器；请先用「分屏记笔记」打开文档", "The EPUB reader is active; split a note first"), cx);
+            return;
+        }
         let Some(text) = self.ai_messages.get(index).map(|m| m.text.clone()) else { return };
         let Some(editor) = self.editor.clone() else {
             self.show_toast(tr("请先打开一篇文档", "Open a document first"), cx);
@@ -658,6 +666,36 @@ impl Workspace {
             e.replace_body_with_markdown(&text, window, cx);
         });
         self.show_toast(tr("已替换整篇文档", "Document replaced"), cx);
+    }
+
+    /// EPUB 阅读器: open the assistant panel and ask it to summarize or extract
+    /// the open EPUB. The book's text is attached as the current document.
+    pub(crate) fn epub_ai(&mut self, summarize: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editor.as_ref().is_some_and(|e| e.read(cx).epub_ai_text().is_some()) { return; }
+        if !self.ai_open {
+            self.ai_open = true;
+            self.comments_open = false;
+            self.excerpt_open = false;
+            self.ai_menu = None;
+            if self.ai_skills.is_none() { self.ai_skills = Some(load_skills()); }
+        }
+        self.ai_attach_doc = true;
+        let prompt = if summarize {
+            tr(
+                "请总结这本 EPUB 电子书的主要内容、章节脉络和核心观点，用清晰的要点列出。",
+                "Summarize this EPUB book: main content, chapter structure and core ideas, as clear bullet points.",
+            )
+        } else {
+            tr(
+                "请从这本 EPUB 电子书中提炼关键要点、金句和可行动的结论，按主题整理，方便我记入笔记。",
+                "Extract the key points, notable passages and actionable conclusions from this EPUB, organized by theme for my notes.",
+            )
+        };
+        self.ai_input.update(cx, |f, cx| f.set_text(prompt, cx));
+        let focus = self.ai_input.focus_handle(cx);
+        window.focus(&focus, cx);
+        self.ai_send(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn ai_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -699,16 +737,22 @@ impl Workspace {
         // (say, 临时记录) into events, so it must not be dropped there.
         if self.ai_attach_doc && let Some(editor) = &self.editor {
             let editor = editor.read(cx);
-            let title = crate::settings::display_title(&editor.core.doc.title.text);
-            // A long note is quoted whole: cutting it is what made the answer
-            // skip the part the model never saw.
-            let body = editor.core.doc.plain_text();
-            if !body.trim().is_empty() {
-                system.push_str(&format!("\n\n当前文档《{title}》的内容：\n{body}"));
-            }
-            let selected = editor.core.selected_text();
-            if !selected.trim().is_empty() {
-                system.push_str(&format!("\n\n用户当前选中的文字：\n{selected}"));
+            if let Some((title, body)) = editor.epub_ai_text() {
+                if !body.trim().is_empty() {
+                    system.push_str(&format!("\n\n当前打开的 EPUB 电子书《{title}》的内容（过长时已截断）：\n{body}"));
+                }
+            } else {
+                let title = crate::settings::display_title(&editor.core.doc.title.text);
+                // A long note is quoted whole: cutting it is what made the answer
+                // skip the part the model never saw.
+                let body = editor.core.doc.plain_text();
+                if !body.trim().is_empty() {
+                    system.push_str(&format!("\n\n当前文档《{title}》的内容：\n{body}"));
+                }
+                let selected = editor.core.selected_text();
+                if !selected.trim().is_empty() {
+                    system.push_str(&format!("\n\n用户当前选中的文字：\n{selected}"));
+                }
             }
         }
         // 引用文档: documents and folders picked beside the open note, for

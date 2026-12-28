@@ -48,6 +48,12 @@ pub enum EditorEvent {
     Leave,
     /// Esc while 版本历史 is open: back to the live document, then close.
     HistoryEscape,
+    /// EPUB 阅读器: ask the assistant to summarize the book.
+    EpubSummarize,
+    /// EPUB 阅读器: ask the assistant to extract key points for notes.
+    EpubExtract,
+    /// EPUB 阅读器: open a note in a split pane beside the book.
+    EpubSplitNote,
 }
 
 /// A child page shown by 子页面列表 blocks.
@@ -321,6 +327,8 @@ pub struct Editor {
     pub(super) datatables: super::datatable::DataTablesUi,
     /// A standalone 数据表 (`.sqlite`): its table fills the pane.
     pub table_file: bool,
+    /// EPUB 阅读器: Some while an EPUB is open in place of the note page.
+    pub epub: Option<super::epub::EpubReader>,
     pub(super) btn: super::button::BtnUi,
     pub(super) rm: super::reminder::RmUi,
     pub(super) file: super::file::FileUi,
@@ -572,6 +580,7 @@ impl Editor {
             boards: Default::default(),
             datatables: Default::default(),
             table_file: false,
+            epub: None,
             btn,
             rm,
             _subs: subs,

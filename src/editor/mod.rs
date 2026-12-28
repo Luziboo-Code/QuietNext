@@ -18,6 +18,7 @@ pub use fdl_core::editor::core;
 mod drag;
 pub mod emoji;
 mod emoji_picker;
+mod epub;
 mod file;
 mod find;
 mod gap;
