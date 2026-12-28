@@ -24,7 +24,7 @@ const MARKDOWN_EXTS: [&str; 4] = ["md", "markdown", "mark", "txt"];
 
 /// What the header's 导入 menu picks.
 #[derive(Clone, Copy)]
-pub(crate) enum ImportKind { Markdown, Folder, DocxXml, Csv }
+pub(crate) enum ImportKind { Markdown, Folder, DocxXml, Csv, Bookmarks }
 
 /// 导入文件夹 refuses folders with more documents than this.
 pub(crate) const IMPORT_FOLDER_LIMIT: usize = 2000;
@@ -135,6 +135,28 @@ fn open_paths(cx: &mut App) -> impl std::future::Future<Output = Option<Vec<Path
 
 /// A CSV or TSV file, imported as a 数据表 (only while they are offered).
 pub(crate) fn is_csv_path(p: &Path) -> bool { crate::DATATABLE && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("csv") || x.eq_ignore_ascii_case("tsv")) }
+
+/// A browser bookmark export: Chrome/Edge/Firefox/Safari HTML or Chrome / Firefox JSON.
+pub(crate) fn is_bookmark_path(p: &Path) -> bool {
+    p.extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "html" | "htm" | "json"))
+}
+
+/// A browser bookmark export as a note of 网页书签 cards, grouped by folder.
+fn bookmark_document(path: &Path) -> anyhow::Result<Document> {
+    let bytes = crate::store::read_bounded(path, IMPORT_FILE_LIMIT)?;
+    let entries = crate::bookmarks::parse(path, &bytes).map_err(anyhow::Error::msg)?;
+    if entries.is_empty() {
+        anyhow::bail!("没有找到可导入的书签 / No bookmarks found");
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).map(|s| s.trim().to_string()).unwrap_or_default();
+    let lower = stem.to_ascii_lowercase();
+    let title = if stem.is_empty() || matches!(lower.as_str(), "bookmarks" | "bookmarks bar" | "favorites" | "收藏夹" | "书签") {
+        crate::settings::tr("浏览器书签", "Browser bookmarks").to_string()
+    } else {
+        stem
+    };
+    Ok(crate::bookmarks::document(&entries, &title))
+}
 
 /// A CSV or TSV file as a new 数据表 file named after it: the first row
 /// names the columns, each column's type is guessed from its cells.
@@ -358,6 +380,39 @@ impl Workspace {
         .detach();
     }
 
+    /// 下载为 → Word 文档 (.docx): a real OOXML file written where the user picks.
+    pub fn export_docx(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menus();
+        cx.notify();
+        let Some(doc) = self.doc_of(id, cx) else { return };
+        let name = file_name(&doc);
+        let path = save_path(&format!("{name}.docx"), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(mut path) = path.await else { return };
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("docx")) {
+                let mut p = path.into_os_string();
+                p.push(".docx");
+                path = PathBuf::from(p);
+                if path.fs_exists() {
+                    let msg = crate::localized_format!("已有同名文件：{}", "A file with this name already exists: {}", path.display());
+                    let _ = this.update(cx, |w, cx| w.show_toast_kind(ToastKind::Error, &msg, cx));
+                    return;
+                }
+            }
+            let bytes = crate::docx_export::export(&doc);
+            match fdl_core::vfs::write(&path, &bytes) {
+                Ok(()) => {
+                    let _ = this.update(cx, |w, cx| w.show_toast(crate::settings::tr("已导出 Word 文档", "Word document exported"), cx));
+                }
+                Err(e) => {
+                    let msg = crate::localized_format!("Word 文档导出失败：{}", "Could not export the Word document: {}", crate::settings::diagnostic(&e.to_string()));
+                    let _ = this.update(cx, |w, cx| w.show_toast_kind(ToastKind::Error, &msg, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
     /// 下载为 → 图片: the whole page laid out by WebView2, saved as PNG.
     pub fn export_image(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.close_menus();
@@ -461,6 +516,7 @@ impl Workspace {
                     _ if crate::local_files::is_markdown_path(p) => import_markdown(&mut writer, p, None, parent.as_deref()),
                     e if MARKDOWN_EXTS.contains(&e) => markdown_document(p).map_err(anyhow::Error::from).and_then(|doc| writer.create_from_in(&doc, parent.as_deref())),
                     "xml" => writer.import_into(p, parent.as_deref()),
+                    "html" | "htm" | "json" => bookmark_document(p).and_then(|doc| writer.create_from_in(&doc, parent.as_deref())),
                     "csv" | "tsv" if crate::DATATABLE => import_csv(&mut writer, p, parent.as_deref()),
                     _ => Err(anyhow::anyhow!("文件格式不支持")),
                 };
@@ -499,6 +555,7 @@ impl Workspace {
             ImportKind::Folder => (true, &[]),
             ImportKind::DocxXml => (false, &["xml"]),
             ImportKind::Csv => (false, &["csv", "tsv"]),
+            ImportKind::Bookmarks => (false, &["html", "htm", "json"]),
         };
         let options = PathPromptOptions {
             files: !folders, directories: folders, multiple: !folders, prompt: Some(crate::settings::text("导入").into()),
@@ -533,6 +590,7 @@ impl Workspace {
                 .child(item("import-md", "doc-md", crate::settings::tr("导入 Markdown 文件…", "Import Markdown Files…"), ImportKind::Markdown))
                 .child(item("import-folder", "folder", crate::settings::tr("导入文件夹…", "Import Folder…"), ImportKind::Folder))
                 .child(item("import-xml", "doc", crate::settings::tr("导入 DocxXML…", "Import DocxXML…"), ImportKind::DocxXml))
+                .child(item("import-bookmarks", "globe", crate::settings::tr("导入浏览器书签…", "Import Browser Bookmarks…"), ImportKind::Bookmarks))
                 .when(crate::DATATABLE, |d| d.child(item("import-csv", "datatable", crate::settings::tr("从 CSV 新建数据表…", "New Data Table from CSV…"), ImportKind::Csv))),
         )).with_priority(3).into_any_element())
     }

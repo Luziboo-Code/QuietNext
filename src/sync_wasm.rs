@@ -136,6 +136,46 @@ pub fn begin() -> Option<BusyGuard> {
     BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| BusyGuard)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Preparing,
+    Scanning,
+    Uploading,
+    Downloading,
+    Syncing,
+    Finishing,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub phase: Phase,
+    pub total: u32,
+    pub done: u32,
+    pub current: String,
+}
+
+static PROGRESS: std::sync::Mutex<Progress> = std::sync::Mutex::new(Progress {
+    phase: Phase::Preparing,
+    total: 0,
+    done: 0,
+    current: String::new(),
+});
+
+pub fn progress() -> Progress {
+    PROGRESS.lock().map(|p| p.clone()).unwrap_or_default()
+}
+
+fn set_progress(phase: Phase, total: u32, done: u32, current: &str) {
+    if let Ok(mut p) = PROGRESS.lock() {
+        *p = Progress { phase, total, done, current: current.to_string() };
+    }
+}
+
+fn start_phase(phase: Phase, total: u32) { set_progress(phase, total, 0, ""); }
+fn step_progress(phase: Phase, total: u32, done: u32, rel: &str) { set_progress(phase, total, done, rel); }
+fn finish_progress() { set_progress(Phase::Preparing, 0, 0, ""); }
+
 /// Credentials and last-sync state live in the app-data area beside the
 /// library, not inside it: they are never mirrored to the cloud.
 fn config_path() -> PathBuf { PathBuf::from("/appdata/sync-config.json") }
@@ -649,8 +689,17 @@ fn same_bytes(path: &Path, bytes: &[u8]) -> bool {
 /// Run one sync. The library is the in-memory file system; HTTP awaits the
 /// page's fetch/native bridge, so this must run on the UI executor.
 pub async fn run_async(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
+    finish_progress();
+    let result = run_async_inner(root, cfg, direction).await;
+    finish_progress();
+    result
+}
+
+async fn run_async_inner(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
+    set_progress(Phase::Preparing, 0, 0, "");
     let remote = Remote::new(cfg)?;
     let mut manifest = load_manifest(&remote).await?;
+    set_progress(Phase::Scanning, 0, 0, "");
     let mut local = scan(root);
     let mut state = load_state();
     let mut report = Report::default();
@@ -667,7 +716,12 @@ pub async fn run_async(root: &Path, cfg: &Config, direction: Direction) -> Resul
 
     match direction {
         Direction::Upload => {
+            let total = local.len() as u32;
+            start_phase(Phase::Uploading, total);
+            let mut done = 0;
             for (rel, sig) in &local {
+                done += 1;
+                step_progress(Phase::Uploading, total, done, rel);
                 if manifest.files.get(rel) == Some(sig) { report.skipped += 1; continue }
                 match read_local(root, rel) {
                     Ok(bytes) => match remote.put(rel, &bytes).await {
@@ -679,8 +733,13 @@ pub async fn run_async(root: &Path, cfg: &Config, direction: Direction) -> Resul
             }
         }
         Direction::Overwrite => {
+            let total = local.len() as u32;
+            start_phase(Phase::Uploading, total);
+            let mut done = 0;
             let mut fresh: BTreeMap<String, Sig> = BTreeMap::new();
             for (rel, sig) in &local {
+                done += 1;
+                step_progress(Phase::Uploading, total, done, rel);
                 match read_local(root, rel) {
                     Ok(bytes) => match remote.put(rel, &bytes).await {
                         Ok(()) => { fresh.insert(rel.clone(), *sig); report.uploaded += 1; }
@@ -693,7 +752,12 @@ pub async fn run_async(root: &Path, cfg: &Config, direction: Direction) -> Resul
         }
         Direction::OverwriteLocal => {
             let files = manifest.files.clone();
+            let total = files.len() as u32;
+            start_phase(Phase::Downloading, total);
+            let mut done = 0;
             for (rel, _sig) in files {
+                done += 1;
+                step_progress(Phase::Downloading, total, done, &rel);
                 match remote.get(&rel).await {
                     Ok(Some(bytes)) => {
                         if same_bytes(&remote_path(root, &rel)?, &bytes) { report.skipped += 1; continue }
@@ -706,7 +770,12 @@ pub async fn run_async(root: &Path, cfg: &Config, direction: Direction) -> Resul
         }
         Direction::Download => {
             let files = manifest.files.clone();
+            let total = files.len() as u32;
+            start_phase(Phase::Downloading, total);
+            let mut done = 0;
             for (rel, sig) in files {
+                done += 1;
+                step_progress(Phase::Downloading, total, done, &rel);
                 if state.remote.get(&rel) == Some(&sig) && local.contains_key(&rel) { report.skipped += 1; continue }
                 match remote.get(&rel).await {
                     Ok(Some(bytes)) => {
@@ -721,7 +790,12 @@ pub async fn run_async(root: &Path, cfg: &Config, direction: Direction) -> Resul
             let mut keys: Vec<String> = manifest.files.keys().chain(local.keys()).chain(state.local.keys()).chain(state.remote.keys()).cloned().collect();
             keys.sort();
             keys.dedup();
+            let total = keys.len() as u32;
+            start_phase(Phase::Syncing, total);
+            let mut done = 0;
             for rel in keys {
+                done += 1;
+                step_progress(Phase::Syncing, total, done, &rel);
                 let l = local.get(&rel).copied();
                 let r = manifest.files.get(&rel).copied();
                 let sl = state.local.get(&rel).copied();
@@ -826,6 +900,7 @@ pub async fn run_async(root: &Path, cfg: &Config, direction: Direction) -> Resul
         }
     }
 
+    set_progress(Phase::Finishing, 0, 0, "");
     manifest.moves.retain(|old, _| !(local.contains_key(old) && manifest.files.contains_key(old)));
     manifest.version = 1;
     manifest.updated = now();

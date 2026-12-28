@@ -88,6 +88,39 @@ pub enum Filter {
     Done,
 }
 
+/// The search box's matcher: plain terms (all must appear, case-insensitive)
+/// or an optional case-insensitive regular expression.
+enum Matcher {
+    Plain(Vec<String>),
+    Regex(regex::Regex),
+}
+
+impl Matcher {
+    fn matches(&self, e: &Event) -> bool {
+        match self {
+            Matcher::Plain(terms) => {
+                let haystack = format!("{}\n{}\n{}", e.title, e.content, e.notes).to_lowercase();
+                terms.iter().all(|t| haystack.contains(t))
+            }
+            // Test each field on its own so ^ / $ behave as expected.
+            Matcher::Regex(re) => re.is_match(&e.title) || re.is_match(&e.content) || re.is_match(&e.notes),
+        }
+    }
+}
+
+fn build_matcher(query: &str, regex: bool) -> Result<Option<Matcher>, String> {
+    let q = query.trim();
+    if q.is_empty() { return Ok(None) }
+    if regex {
+        regex::RegexBuilder::new(q).case_insensitive(true).build()
+            .map(|r| Some(Matcher::Regex(r)))
+            .map_err(|e| e.to_string())
+    } else {
+        let terms: Vec<String> = q.split_whitespace().map(|t| t.to_lowercase()).collect();
+        Ok(Some(Matcher::Plain(terms)))
+    }
+}
+
 pub struct Draft {
     id: Option<String>,
     day: i64,
@@ -737,15 +770,23 @@ impl Calendar {
         match self.filter { Filter::All => true, Filter::Open => !done, Filter::Done => done }
     }
 
-    /// The filter box's list: matching events for the shown month, or all of them.
-    fn filtered_events(&self) -> Vec<Event> {
+    /// The filter box's list: matching events for the shown month, or all of
+    /// them. A non-empty search query always spans every month; `regex` uses
+    /// regular-expression syntax (case-insensitive) instead of plain text.
+    fn filtered_events(&self, query: &str, regex: bool) -> (Vec<Event>, Option<String>) {
+        let matcher = match build_matcher(query, regex) {
+            Ok(m) => m,
+            Err(e) => return (Vec::new(), Some(e)),
+        };
         let (vy, vm) = self.cursor;
+        let searching = matcher.is_some();
         let mut out: Vec<Event> = self.events.iter()
             .filter(|e| self.matches(e.done))
-            .filter(|e| self.filter_all_months || month_of(day_of(e.start)) == (vy, vm))
+            .filter(|e| searching || self.filter_all_months || month_of(day_of(e.start)) == (vy, vm))
+            .filter(|e| matcher.as_ref().is_none_or(|m| m.matches(e)))
             .cloned().collect();
         out.sort_by_key(|e| (day_of(e.start), !e.all_day, e.start));
-        out
+        (out, None)
     }
 
     fn next_event_start(&self, day: i64) -> u32 {
@@ -934,9 +975,34 @@ impl Workspace {
                         .on_click(cx.listener(move |w, _, _, cx| { w.calendar.filter_all_months = all; cx.notify(); }))
                 }))
         };
-        let items = self.calendar.filtered_events();
+        let query = self.calendar_query.read(cx).text.clone();
+        let regex_on = self.calendar_regex;
+        let (items, query_error) = self.calendar.filtered_events(&query, regex_on);
+        let search = div().mt(px(8.)).flex().items_center().gap(px(6.))
+            .child(div().flex_1().min_w(px(0.)).h(px(28.)).px(px(8.)).flex().items_center().gap(px(6.))
+                .rounded(px(7.)).bg(Theme::fill_hover())
+                .child(icon("search", 13., Theme::icon()))
+                .child(div().flex_1().min_w(px(0.)).child(self.calendar_query.clone()))
+                .when(!query.trim().is_empty(), |d| d.child(
+                    div().id("cal-query-clear").size(px(18.)).flex_none().flex().items_center().justify_center()
+                        .rounded(px(5.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover_strong()))
+                        .child(icon("x", 11., Theme::icon()))
+                        .on_click(cx.listener(|w, _, _, cx| {
+                            w.calendar_query.update(cx, |f, cx| f.set_text("", cx));
+                            cx.notify();
+                        })))))
+            .child(div().id("cal-regex").h(px(28.)).px(px(8.)).flex_none().flex().items_center().justify_center()
+                .rounded(px(7.)).cursor_pointer().text_size(px(11.)).line_height(px(16.)).font_weight(FontWeight::SEMIBOLD)
+                .when(regex_on, |d| d.bg(Theme::primary()).text_color(gpui::white()))
+                .when(!regex_on, |d| d.bg(Theme::fill_hover()).text_color(Theme::text_caption())
+                    .hover(|s| s.bg(Theme::fill_hover_strong())))
+                .child(tr("正则", "Regex"))
+                .on_click(cx.listener(|w, _, _, cx| { w.calendar_regex = !w.calendar_regex; cx.notify(); })));
+        let invalid = query_error.map(|err| div().mt(px(4.)).px(px(2.)).text_size(px(10.)).line_height(px(14.))
+            .text_color(Theme::danger())
+            .child(crate::localized_format!("正则表达式无效：{}", "Invalid regular expression: {}", err)));
         let mut filter_list = div().id("cal-filter-list").mt(px(8.)).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(1.));
-        if items.is_empty() {
+        if items.is_empty() && invalid.is_none() {
             filter_list = filter_list.child(div().px(px(6.)).py(px(10.)).text_size(px(11.)).text_color(Theme::text_placeholder()).child(tr("没有符合筛选的事项", "No matching events")));
         }
         for e in &items {
@@ -972,6 +1038,8 @@ impl Workspace {
             .child(div().mt(px(18.)).flex().items_center().justify_between()
                 .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text_caption()).child(tr("筛选", "Filter")))
                 .child(scope))
+            .child(div().mt(px(6.)).child(search))
+            .children(invalid)
             .child(div().mt(px(6.)).child(status))
             .child(filter_list)
             .child(div().pt(px(8.)).px(px(4.)).text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_placeholder())
@@ -1445,7 +1513,10 @@ impl Workspace {
     }
 
     fn batch_all(&mut self, all: bool, cx: &mut Context<Self>) {
-        let ids: Vec<String> = if all { self.calendar.filtered_events().into_iter().map(|e| e.id).collect() } else { vec![] };
+        let query = self.calendar_query.read(cx).text.clone();
+        let ids: Vec<String> = if all {
+            self.calendar.filtered_events(&query, self.calendar_regex).0.into_iter().map(|e| e.id).collect()
+        } else { vec![] };
         if let Some(b) = &mut self.calendar.batch {
             b.sel = ids.into_iter().collect();
             b.confirm = false;
@@ -1470,7 +1541,8 @@ impl Workspace {
     }
 
     fn calendar_batch(&self, b: &Batch, cx: &mut Context<Self>) -> Div {
-        let events = self.calendar.filtered_events();
+        let query = self.calendar_query.read(cx).text.clone();
+        let events = self.calendar.filtered_events(&query, self.calendar_regex).0;
         let mut list = div().id("cal-batch-list").flex().flex_col().gap(px(1.)).max_h(px(300.)).overflow_y_scroll();
         if events.is_empty() {
             list = list.child(div().py(px(10.)).text_size(px(11.)).text_color(Theme::text_placeholder())
@@ -1772,5 +1844,67 @@ mod import_tests {
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].title, "生日");
         assert!(e[0].all_day);
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::{Calendar, Event, Filter, Mode};
+
+    fn event(title: &str, (y, m, d): (i64, u32, u32), content: &str, notes: &str) -> Event {
+        let start = crate::time::local_to_unix(y, m, d, 9, 0);
+        Event {
+            id: title.to_string(), title: title.to_string(), start, end: start + 3600,
+            all_day: false, color: 0, done: false, content: content.to_string(),
+            notes: notes.to_string(), reminder_before: None,
+        }
+    }
+
+    #[test]
+    fn search_matches_fields_and_supports_regex() {
+        let cal = Calendar {
+            events: vec![
+                event("项目评审会议", (2026, 3, 8), "讨论方案", "三楼会议室"),
+                event("April trip", (2026, 4, 2), "book flights", "London"),
+            ],
+            mode: Mode::Month,
+            cursor: (2026, 3),
+            selected: 0,
+            draft: None,
+            import: None,
+            batch: None,
+            show_events: true,
+            filter: Filter::All,
+            filter_all_months: false,
+            _subs: Vec::new(),
+        };
+        // Plain search checks title, content and notes case-insensitively; all terms must match.
+        let (hits, err) = cal.filtered_events("项目 会议室", false);
+        assert!(err.is_none());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "项目评审会议");
+        let (hits, _) = cal.filtered_events("伦敦", false);
+        assert!(hits.is_empty());
+        let (hits, _) = cal.filtered_events("london", false);
+        assert_eq!(hits.len(), 1, "notes matched case-insensitively");
+        // A query searches every month even while 本月 is selected.
+        let (hits, _) = cal.filtered_events("flights", false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "April trip");
+        // Empty query keeps the shown-month scope.
+        let (hits, _) = cal.filtered_events("", false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "项目评审会议");
+        // Regex mode (case-insensitive) can use patterns and groups.
+        let (hits, err) = cal.filtered_events("^(项目|april).*(会议|trip)$", true);
+        assert!(err.is_none());
+        assert_eq!(hits.len(), 2);
+        let (hits, err) = cal.filtered_events(r"book\s+flights", true);
+        assert!(err.is_none());
+        assert_eq!(hits.len(), 1);
+        // An invalid regex reports an error instead of panicking.
+        let (hits, err) = cal.filtered_events("(", true);
+        assert!(hits.is_empty());
+        assert!(err.is_some());
     }
 }

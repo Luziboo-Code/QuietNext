@@ -1127,6 +1127,11 @@ impl Workspace {
                             .child(canvas(move |b, _, _| record.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
                             .when(crate::printing::SUPPORTED, |d| d.child(crate::docmenu::sub_item("rm-pdf", "PDF").on_click(cx.listener(move |w, _, window, cx| w.export_pdf(&pdf, window, cx)))))
                             .child(crate::docmenu::sub_item("rm-md", "Markdown").on_click(cx.listener(move |w, _, _, cx| w.open_export_md(&md, cx))))
+                            .child({
+                                let docx = dl.clone();
+                                crate::docmenu::sub_item("rm-docx", crate::settings::tr("Word 文档 (.docx)", "Word document (.docx)"))
+                                    .on_click(cx.listener(move |w, _, window, cx| w.export_docx(&docx, window, cx)))
+                            })
                             .when(crate::printing::IMAGE_SUPPORTED, |d| d.child({
                                 let png = dl.clone();
                                 crate::docmenu::sub_item("rm-image", crate::settings::text("图片")).on_click(cx.listener(move |w, _, window, cx| w.export_image(&png, window, cx)))

@@ -128,6 +128,58 @@ pub fn begin() -> Option<BusyGuard> {
     BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| BusyGuard)
 }
 
+/// What one sync is doing right now (shown in 设置 › 同步 while it runs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Preparing,
+    Scanning,
+    Uploading,
+    Downloading,
+    Syncing,
+    Finishing,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub phase: Phase,
+    /// Files this run will go through (0 until they are known).
+    pub total: u32,
+    /// Files already checked / transferred.
+    pub done: u32,
+    /// The relative path being handled now.
+    pub current: String,
+}
+
+static PROGRESS: std::sync::Mutex<Progress> = std::sync::Mutex::new(Progress {
+    phase: Phase::Preparing,
+    total: 0,
+    done: 0,
+    current: String::new(),
+});
+
+pub fn progress() -> Progress {
+    PROGRESS.lock().map(|p| p.clone()).unwrap_or_default()
+}
+
+fn set_progress(phase: Phase, total: u32, done: u32, current: &str) {
+    if let Ok(mut p) = PROGRESS.lock() {
+        *p = Progress { phase, total, done, current: current.to_string() };
+    }
+}
+
+fn start_phase(phase: Phase, total: u32) {
+    set_progress(phase, total, 0, "");
+}
+
+fn step_progress(phase: Phase, total: u32, done: u32, rel: &str) {
+    set_progress(phase, total, done, rel);
+}
+
+fn finish_progress() {
+    set_progress(Phase::Preparing, 0, 0, "");
+}
+
 /// `quietnext/sync/<library>` under the local application data folder.
 fn data_dir(root: &Path) -> PathBuf {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -770,8 +822,17 @@ pub async fn run_async(root: &Path, cfg: &Config, direction: Direction) -> Resul
 
 /// Run one sync. Blocking (HTTP and file I/O): call it on the background executor.
 pub fn run(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
+    finish_progress();
+    let result = run_inner(root, cfg, direction);
+    finish_progress();
+    result
+}
+
+fn run_inner(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
+    set_progress(Phase::Preparing, 0, 0, "");
     let remote = Remote::new(cfg)?;
     let mut manifest = load_manifest(&remote)?;
+    set_progress(Phase::Scanning, 0, 0, "");
     let mut local = scan(root);
     let mut state = load_state(root);
     let mut report = Report::default();
@@ -789,7 +850,12 @@ pub fn run(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
 
     match direction {
         Direction::Upload => {
+            let total = local.len() as u32;
+            start_phase(Phase::Uploading, total);
+            let mut done = 0;
             for (rel, sig) in &local {
+                done += 1;
+                step_progress(Phase::Uploading, total, done, rel);
                 if manifest.files.get(rel) == Some(sig) { report.skipped += 1; continue }
                 match fs::read(remote_path(root, rel)?) {
                     Ok(bytes) => match upload_file(rel, &bytes, &remote) {
@@ -804,8 +870,13 @@ pub fn run(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
         // library. A file the cloud had and this one does not stays in the
         // bucket but leaves the manifest, so no other device downloads it.
         Direction::Overwrite => {
+            let total = local.len() as u32;
+            start_phase(Phase::Uploading, total);
+            let mut done = 0;
             let mut fresh: BTreeMap<String, Sig> = BTreeMap::new();
             for (rel, sig) in &local {
+                done += 1;
+                step_progress(Phase::Uploading, total, done, rel);
                 match fs::read(remote_path(root, rel)?) {
                     Ok(bytes) => match upload_file(rel, &bytes, &remote) {
                         Ok(()) => { fresh.insert(rel.clone(), *sig); report.uploaded += 1; }
@@ -818,7 +889,12 @@ pub fn run(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
         }
         Direction::Download => {
             let files = manifest.files.clone();
+            let total = files.len() as u32;
+            start_phase(Phase::Downloading, total);
+            let mut done = 0;
             for (rel, sig) in files {
+                done += 1;
+                step_progress(Phase::Downloading, total, done, &rel);
                 if state.remote.get(&rel) == Some(&sig) && local.contains_key(&rel) { report.skipped += 1; continue }
                 match read_remote(&remote, &rel) {
                     Ok(bytes) => if let Err(e) = download_file(root, &mut local, &remote, &rel, &bytes, &mut report) { errors.push(format!("{rel}: {e}")) },
@@ -830,7 +906,12 @@ pub fn run(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
         // computer changed the file. Each local file replaced is backed up.
         Direction::OverwriteLocal => {
             let files = manifest.files.clone();
+            let total = files.len() as u32;
+            start_phase(Phase::Downloading, total);
+            let mut done = 0;
             for (rel, _sig) in files {
+                done += 1;
+                step_progress(Phase::Downloading, total, done, &rel);
                 match read_remote(&remote, &rel) {
                     Ok(bytes) => {
                         if same_bytes(&remote_path(root, &rel)?, &bytes) { report.skipped += 1; continue }
@@ -844,7 +925,12 @@ pub fn run(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
             let mut keys: Vec<String> = manifest.files.keys().chain(local.keys()).chain(state.local.keys()).chain(state.remote.keys()).cloned().collect();
             keys.sort();
             keys.dedup();
+            let total = keys.len() as u32;
+            start_phase(Phase::Syncing, total);
+            let mut done = 0;
             for rel in keys {
+                done += 1;
+                step_progress(Phase::Syncing, total, done, &rel);
                 let l = local.get(&rel).copied();
                 let r = manifest.files.get(&rel).copied();
                 let sl = state.local.get(&rel).copied();
@@ -901,6 +987,7 @@ pub fn run(root: &Path, cfg: &Config, direction: Direction) -> Result<Report> {
     // A file that was created again (or uploaded) at an old path means the
     // old place is live again: forget the move note for it. Done after the
     // file loop so just-moved or just-uploaded files are seen.
+    set_progress(Phase::Finishing, 0, 0, "");
     manifest.moves.retain(|old, _| !(local.contains_key(old) && manifest.files.contains_key(old)));
     manifest.version = 1;
     manifest.updated = now();

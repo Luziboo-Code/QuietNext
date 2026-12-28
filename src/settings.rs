@@ -389,6 +389,10 @@ pub(crate) fn refresh_all(this: &mut Workspace, cx: &mut Context<Workspace>) {
     fn refresh(ws: &mut Workspace, cx: &mut Context<Workspace>) {
         ws.settings_filter.update(cx, |f, cx| { f.placeholder_color = Theme::text_disabled(); f.set_placeholder(tr("搜索快捷键", "Search shortcuts"), cx) });
         ws.search.update(cx, |f, _| f.placeholder_color = Theme::text_disabled());
+        ws.calendar_query.update(cx, |f, cx| {
+            f.placeholder_color = Theme::text_disabled();
+            f.set_placeholder(tr("搜索事件", "Search events"), cx)
+        });
         if let Some(editor) = &ws.editor {
             editor.update(cx, |e, cx| { e.cache.borrow_mut().clear(); e.refresh_theme(); cx.notify(); });
         }
@@ -1794,7 +1798,36 @@ impl Workspace {
         storage.push(row(tr("保存同步设置", "Save sync settings"), None,
             button("sync-save", tr("保存", "Save")).on_click(cx.listener(|w, _, _, cx| w.save_sync_settings(cx)))).into_any_element());
 
-        let status: SharedString = if self.sync_running { tr("正在同步…", "Syncing…").into() } else { self.sync_status.clone().unwrap_or_else(|| tr("尚未同步", "Not synced yet").into()) };
+        let status = if self.sync_running {
+            let p = &self.sync_progress;
+            let label = match p.phase {
+                crate::sync::Phase::Preparing => tr("正在连接云端…", "Connecting to the cloud…"),
+                crate::sync::Phase::Scanning => tr("正在扫描本地文件…", "Scanning local files…"),
+                crate::sync::Phase::Uploading => tr("正在上传", "Uploading"),
+                crate::sync::Phase::Downloading => tr("正在下载", "Downloading"),
+                crate::sync::Phase::Syncing => tr("正在同步", "Syncing"),
+                crate::sync::Phase::Finishing => tr("正在保存同步清单…", "Saving sync manifest…"),
+            };
+            let detail: SharedString = if p.total > 0 {
+                format!("{label} {}/{}", p.done.min(p.total), p.total).into()
+            } else {
+                label.into()
+            };
+            let ratio = if p.total > 0 { (p.done as f32 / p.total as f32).clamp(0., 1.) } else { 0. };
+            div().w(px(280.)).flex().flex_col().gap(px(5.))
+                .child(div().text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.))
+                    .text_color(Theme::text()).child(detail))
+                .child(div().w_full().h(px(4.)).rounded_full().bg(Theme::fill_hover_strong()).overflow_hidden()
+                    .child(div().h_full().rounded_full().bg(Theme::primary()).w(px(280. * ratio))))
+                .when(!p.current.is_empty(), |d| d.child(
+                    div().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_placeholder())
+                        .child(p.current.clone())))
+        } else {
+            let status: SharedString = self.sync_status.clone().unwrap_or_else(|| tr("尚未同步", "Not synced yet").into());
+            div().w(px(280.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.))
+                .text_color(Theme::text_caption()).child(status)
+        };
         let actions = div().flex().items_center().gap(px(8.))
             .child(button("sync-upload", tr("同步到云端", "Upload")).on_click(cx.listener(|w, _, window, cx| w.sync_now(crate::sync::Direction::Upload, window, cx))))
             .child(button("sync-download", tr("从云端同步到本地", "Download")).on_click(cx.listener(|w, _, window, cx| w.sync_now(crate::sync::Direction::Download, window, cx))))
@@ -1822,8 +1855,7 @@ impl Workspace {
                         tr("以云端为准", "Cloud wins"),
                         tr("较新者优先", "Newer wins"),
                     ], cfg.conflict.index(), |w, i, cx| w.set_sync_conflict(i, cx), cx)).into_any_element(),
-                row(tr("同步状态", "Status"), None,
-                    div().w(px(280.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption()).child(status)).into_any_element(),
+                row(tr("同步状态", "Status"), None, status).into_any_element(),
             ]))
             .child(div().px(px(4.)).text_size(px(theme::ui_font_small())).line_height(px(theme::ui_font_small() + 5.)).text_color(Theme::text_caption())
                 .child(tr("同步会复制整个文档库，包括 .quiet 中的设置与数据。账号和密钥只保存在本机；同步不会自动删除文件，冲突的另一侧版本会另存为副本。",
@@ -2167,7 +2199,9 @@ impl Workspace {
         self.sync_config = cfg.clone();
         self.sync_running = true;
         self.sync_status = Some(tr("正在同步…", "Syncing…").into());
+        self.sync_progress = crate::sync::Progress::default();
         cx.notify();
+        self.poll_sync_progress(window, cx);
         let root = crate::store::Store::root_dir();
         let current = self.current.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -2178,6 +2212,7 @@ impl Workspace {
             drop(guard);
             let _ = this.update_in(cx, |w, window, cx| {
                 w.sync_running = false;
+                w.sync_progress = crate::sync::Progress::default();
                 match result {
                     Ok(r) => {
                         let msg = crate::localized_format!("同步完成：上传 {}，下载 {}，冲突 {}。", "Sync complete: {} uploaded, {} downloaded, {} conflicts.", r.uploaded, r.downloaded, r.conflicts);
@@ -2223,7 +2258,9 @@ impl Workspace {
         self.sync_config = cfg.clone();
         self.sync_running = true;
         self.sync_status = Some(tr("正在同步…", "Syncing…").into());
+        self.sync_progress = crate::sync::Progress::default();
         cx.notify();
+        self.poll_sync_progress(window, cx);
         let root = crate::store::Store::root_dir();
         let current = self.current.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -2234,6 +2271,7 @@ impl Workspace {
             drop(guard);
             let _ = this.update_in(cx, |w, window, cx| {
                 w.sync_running = false;
+                w.sync_progress = crate::sync::Progress::default();
                 match result {
                     Ok(r) => {
                         let msg = crate::localized_format!("自动同步完成：上传 {}，下载 {}，冲突 {}。", "Automatic sync: {} uploaded, {} downloaded, {} conflicts.", r.uploaded, r.downloaded, r.conflicts);
@@ -2262,6 +2300,25 @@ impl Workspace {
                 }
                 let _ = crate::sync::save_config(&crate::store::Store::root_dir(), &w.sync_config);
             });
+        })
+        .detach();
+    }
+
+    /// While a sync runs, copy the engine's progress into the window so the
+    /// status row shows the count, bar and file being handled.
+    fn poll_sync_progress(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+            let more = this.update_in(cx, |w, _, cx| {
+                if !w.sync_running { return false; }
+                let p = crate::sync::progress();
+                if p != w.sync_progress {
+                    w.sync_progress = p;
+                    cx.notify();
+                }
+                true
+            }).unwrap_or(false);
+            if !more { break; }
         })
         .detach();
     }

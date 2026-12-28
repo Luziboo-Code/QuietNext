@@ -84,6 +84,8 @@ mod editor_theme;
 mod editor_ui;
 mod theme;
 mod transfer;
+mod docx_export;
+mod bookmarks;
 mod trash;
 mod tree;
 mod ui;

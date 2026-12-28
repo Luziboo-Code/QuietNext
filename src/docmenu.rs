@@ -1,5 +1,5 @@
 //! The header "…" menu: page width, find & replace, move, pin, star,
-//! duplicate, 下载为 PDF / Markdown, 打印, document info and delete.
+//! duplicate, 下载为 PDF / Word (.docx) / Markdown / 图片, 打印, document info and delete.
 
 use crate::app::Workspace;
 use crate::settings::display_title;
@@ -397,6 +397,11 @@ impl Workspace {
                         .py(px(PAD))
                         .child(recorder())
                         .when(crate::printing::SUPPORTED, |d| d.child(sub_item("dm-pdf", "PDF").on_click(cx.listener(move |w, _, window, cx| w.export_pdf(&pdf, window, cx)))))
+                        .child({
+                            let docx = id.clone();
+                            sub_item("dm-docx", crate::settings::tr("Word 文档 (.docx)", "Word document (.docx)"))
+                                .on_click(cx.listener(move |w, _, window, cx| w.export_docx(&docx, window, cx)))
+                        })
                         .child(sub_item("dm-md", "Markdown").on_click(cx.listener(move |w, _, _, cx| w.open_export_md(&md, cx))))
                         .when(crate::printing::IMAGE_SUPPORTED, |d| d.child({
                             let png = id.clone();

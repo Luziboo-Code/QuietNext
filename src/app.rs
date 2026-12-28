@@ -404,6 +404,8 @@ pub struct Workspace {
     pub sync_config: crate::sync::Config,
     pub sync_running: bool,
     pub sync_status: Option<SharedString>,
+    /// Live progress of the running sync (polled from the sync engine).
+    pub sync_progress: crate::sync::Progress,
     pub sync_dav_url_field: Entity<TextField>,
     pub sync_dav_user_field: Entity<TextField>,
     pub sync_dav_password_field: Entity<TextField>,
@@ -589,6 +591,9 @@ pub struct Workspace {
     nav_restoring: bool,
     pub home: crate::home::Home,
     pub calendar: crate::calendar::Calendar,
+    /// 日历筛选的搜索框与「正则」开关.
+    pub calendar_query: Entity<TextField>,
+    pub calendar_regex: bool,
     pub review: crate::review::Review,
     pub settings_scroll: ScrollHandle,
     /// 回收站 rows, refreshed when the page opens or changes.
@@ -835,6 +840,11 @@ impl Workspace {
             f.placeholder_color = Theme::text_disabled();
             f
         });
+        let calendar_query = cx.new(|cx| {
+            let mut f = TextField::new(crate::settings::tr("搜索事件", "Search events"), cx);
+            f.placeholder_color = Theme::text_disabled();
+            f
+        });
         let p = crate::settings::prefs();
         let ai_base_field = cx.new(|cx| {
             let mut f = TextField::new("https://api.openai.com/v1", cx);
@@ -989,6 +999,7 @@ impl Workspace {
         let mut subs = vec![
             cx.subscribe(&settings_filter, |_, _, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { cx.notify(); }),
             cx.subscribe(&random_filter, |_, _, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { cx.notify(); }),
+            cx.subscribe(&calendar_query, |_, _, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { cx.notify(); }),
             cx.subscribe(&ai_skill_filter, |w, _, ev: &TextFieldEvent, cx| match ev {
                 TextFieldEvent::Changed => cx.notify(),
                 // Escape in the search box closes the sheet rather than the panel.
@@ -1157,6 +1168,8 @@ impl Workspace {
             font_anchors: Default::default(),
             settings_filter,
             random_filter,
+            calendar_query,
+            calendar_regex: false,
             ai_base_field,
             ai_model_field,
             ai_key_field,
@@ -1165,6 +1178,7 @@ impl Workspace {
             sync_config,
             sync_running: false,
             sync_status,
+            sync_progress: crate::sync::Progress::default(),
             sync_dav_url_field,
             sync_dav_user_field,
             sync_dav_password_field,
