@@ -85,6 +85,12 @@ pub struct Meta {
     /// What the file holds; follows from its extension like `markdown`.
     #[serde(default, skip_serializing_if = "DocKind::is_doc")]
     pub kind: DocKind,
+    /// EPUB 上次阅读位置: 章节序号 (0-based).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub epub_chapter: u64,
+    /// EPUB 上次阅读位置: 章节内的起始段落序号 (0-based).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub epub_start: u64,
 }
 
 impl Meta {
@@ -153,6 +159,7 @@ impl Default for Meta {
             parent: None, order: 0, starred: 0, rating: 0, reading: false, locked: false,
             info: InfoRow::default(), refs_hidden: false,
             markdown: false, path: None, name: None, rel: String::new(), kind: DocKind::Doc,
+            epub_chapter: 0, epub_start: 0,
         }
     }
 }
@@ -481,6 +488,10 @@ struct Attached {
     info: InfoRow,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     refs_hidden: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    epub_chapter: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    epub_start: u64,
 }
 
 type DiskIndex = BTreeMap<String, Attached>;
@@ -488,11 +499,13 @@ type DiskIndex = BTreeMap<String, Attached>;
 impl Attached {
     fn of(id: &str, m: &Meta) -> Self {
         Attached { id: id.to_string(), created: m.created, modified: m.modified, pinned: m.pinned, starred: m.starred, rating: m.rating, order: m.order, root_order: m.root_order,
-            width: m.width, catalogue_closed: m.catalogue_closed, reading: m.reading, locked: m.locked, info: m.info, refs_hidden: m.refs_hidden }
+            width: m.width, catalogue_closed: m.catalogue_closed, reading: m.reading, locked: m.locked, info: m.info, refs_hidden: m.refs_hidden,
+            epub_chapter: m.epub_chapter, epub_start: m.epub_start }
     }
     fn meta(&self) -> Meta {
         Meta { created: self.created, modified: self.modified, pinned: self.pinned, starred: self.starred, rating: self.rating, order: self.order, root_order: self.root_order,
-            width: self.width, catalogue_closed: self.catalogue_closed, reading: self.reading, locked: self.locked, info: self.info, refs_hidden: self.refs_hidden, ..Default::default() }
+            width: self.width, catalogue_closed: self.catalogue_closed, reading: self.reading, locked: self.locked, info: self.info, refs_hidden: self.refs_hidden,
+            epub_chapter: self.epub_chapter, epub_start: self.epub_start, ..Default::default() }
     }
 }
 

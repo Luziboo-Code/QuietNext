@@ -15,6 +15,8 @@ use gpui::*;
 #[derive(Clone)]
 struct Page {
     chapter: usize,
+    /// Index of the first block of this page within its chapter.
+    start: usize,
     blocks: Vec<EBlock>,
 }
 
@@ -23,13 +25,27 @@ pub struct EpubReader {
     pub page: usize,
     pages: Vec<Page>,
     layout_key: Option<String>,
+    /// 上次阅读位置 to jump to once the first layout is ready.
+    pending_progress: Option<(u64, u64)>,
     pub toc_open: bool,
     pub settings_open: bool,
 }
 
 impl EpubReader {
-    pub fn new(book: Book) -> Self {
-        Self { book, page: 0, pages: vec![], layout_key: None, toc_open: false, settings_open: false }
+    pub fn new(book: Book, progress: Option<(u64, u64)>) -> Self {
+        Self { book, page: 0, pages: vec![], layout_key: None, pending_progress: progress, toc_open: false, settings_open: false }
+    }
+
+    fn apply_pending_progress(&mut self) {
+        let Some((chapter, start)) = self.pending_progress.take() else { return };
+        let (chapter, start) = (chapter as usize, start as usize);
+        if let Some(pos) = self.pages.iter().rposition(|p| p.chapter == chapter && p.start <= start) {
+            self.page = pos;
+        } else if let Some(pos) = self.pages.iter().position(|p| p.chapter == chapter) {
+            self.page = pos;
+        } else {
+            self.page = 0;
+        }
     }
 
     pub fn plain_text(&self, max_chars: usize) -> String { self.book.plain_text(max_chars) }
@@ -43,9 +59,13 @@ impl EpubReader {
             "{double}|{}|{:.0}|{:.0}|{:.1}|{:.2}|{:.2}|{}",
             self.toc_open, width, page_h, prefs.epub_font_size, prefs.epub_line_height, prefs.epub_para_gap, prefs.epub_font
         );
-        if self.layout_key.as_deref() == Some(key.as_str()) && !self.pages.is_empty() { return }
+        if self.layout_key.as_deref() == Some(key.as_str()) && !self.pages.is_empty() {
+            if self.pending_progress.is_some() { self.apply_pending_progress(); }
+            return;
+        }
         self.pages = paginate(&self.book, prefs.epub_font_size, prefs.epub_line_height, prefs.epub_para_gap, width, inner_h);
         self.layout_key = Some(key);
+        self.apply_pending_progress();
         if self.page >= self.pages.len() { self.page = self.pages.len().saturating_sub(1); }
     }
 
@@ -113,11 +133,13 @@ fn paginate(book: &Book, fs: f32, line_mult: f32, gap_mult: f32, page_w: f32, pa
     for (ci, ch) in book.chapters.iter().enumerate() {
         let mut cur: Vec<EBlock> = Vec::new();
         let mut used = 0f32;
-        for b in &ch.blocks {
+        let mut start = 0usize;
+        for (bi, b) in ch.blocks.iter().enumerate() {
             let h = estimate_height(b, fs, line_h, gap, width_px);
             if !cur.is_empty() && used + h > page_h {
-                pages.push(Page { chapter: ci, blocks: std::mem::take(&mut cur) });
+                pages.push(Page { chapter: ci, start, blocks: std::mem::take(&mut cur) });
                 used = 0.;
+                start = bi;
             }
             cur.push(b.clone());
             used += h;
@@ -125,10 +147,10 @@ fn paginate(book: &Book, fs: f32, line_mult: f32, gap_mult: f32, page_w: f32, pa
         if cur.is_empty() {
             cur.push(EBlock::Paragraph(ch.title.clone()));
         }
-        pages.push(Page { chapter: ci, blocks: cur });
+        pages.push(Page { chapter: ci, start, blocks: cur });
     }
     if pages.is_empty() {
-        pages.push(Page { chapter: 0, blocks: vec![EBlock::Paragraph(crate::settings::tr("（空书）", "(Empty book)").into())] });
+        pages.push(Page { chapter: 0, start: 0, blocks: vec![EBlock::Paragraph(crate::settings::tr("（空书）", "(Empty book)").into())] });
     }
     pages
 }
@@ -341,8 +363,8 @@ fn block_el(b: &EBlock, prefs: &Preferences, pal: &ReaderColors) -> AnyElement {
 }
 
 impl Editor {
-    pub fn open_epub(&mut self, book: Book) {
-        self.epub = Some(EpubReader::new(book));
+    pub fn open_epub(&mut self, book: Book, progress: Option<(u64, u64)>) {
+        self.epub = Some(EpubReader::new(book, progress));
     }
 
     pub fn is_epub(&self) -> bool { self.epub.is_some() }
@@ -374,7 +396,15 @@ impl Editor {
         let max = reader.pages.len().saturating_sub(1) as isize;
         reader.page = (reader.page as isize + dir * step).clamp(0, max) as usize;
         if double { reader.page -= reader.page % 2; }
+        let progress = reader.pages.get(reader.page).map(|p| (p.chapter as u64, p.start as u64));
+        if let Some((chapter, start)) = progress { cx.emit(EditorEvent::EpubProgress(chapter, start)); }
         cx.notify();
+    }
+
+    fn epub_progress(&self) -> Option<(u64, u64)> {
+        let reader = self.epub.as_ref()?;
+        let page = reader.pages.get(reader.page)?;
+        Some((page.chapter as u64, page.start as u64))
     }
 
     pub(super) fn epub_el(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -488,10 +518,12 @@ impl Editor {
                     .when(!chapter_active, |d| d.text_color(pal.text).hover(move |s| s.text_color(pal.accent)))
                     .child(title.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(r) = this.epub.as_mut() {
+                        let progress = if let Some(r) = this.epub.as_mut() {
                             r.page = page_target;
                             r.toc_open = false;
-                        }
+                            r.pages.get(r.page).map(|p| (p.chapter as u64, p.start as u64))
+                        } else { None };
+                        if let Some((chapter, start)) = progress { cx.emit(EditorEvent::EpubProgress(chapter, start)); }
                         cx.notify();
                     })));
             }
@@ -715,7 +747,12 @@ impl Editor {
                 .when(!double, |d| d.bg(pal.bg).shadow(theme::shadow_button()).text_color(pal.accent).font_weight(FontWeight::SEMIBOLD))
                 .when(double, move |d| d.text_color(pal.muted).hover(move |s| s.text_color(pal.text)))
                 .child(if tiny { tr("单", "1") } else { tr("单页", "Single") })
-                .on_click(cx.listener(|this, _, _, cx| this.save_epub_prefs(cx, |p| p.epub_double_page = false))))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.save_epub_prefs(cx, |p| p.epub_double_page = false);
+                    if let Some((chapter, start)) = this.epub_progress() {
+                        cx.emit(EditorEvent::EpubProgress(chapter, start));
+                    }
+                })))
             .child(div().id(("epub-hdr-double", eid)).no_drag().h_full().px(px(7.)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer()
                 .text_size(px(11.)).line_height(px(15.))
                 .when(double, |d| d.bg(pal.bg).shadow(theme::shadow_button()).text_color(pal.accent).font_weight(FontWeight::SEMIBOLD))
@@ -723,7 +760,11 @@ impl Editor {
                 .child(if tiny { tr("双", "2") } else { tr("双页", "Double") })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.save_epub_prefs(cx, |p| p.epub_double_page = true);
-                    if let Some(r) = this.epub.as_mut() { r.page -= r.page % 2; }
+                    let progress = if let Some(r) = this.epub.as_mut() {
+                        r.page -= r.page % 2;
+                        r.pages.get(r.page).map(|p| (p.chapter as u64, p.start as u64))
+                    } else { None };
+                    if let Some((chapter, start)) = progress { cx.emit(EditorEvent::EpubProgress(chapter, start)); }
                     cx.notify();
                 })));
         let settings_btn = if full {
@@ -783,11 +824,15 @@ mod tests {
         assert_eq!(pages[0].chapter, 0);
         let last = pages.last().unwrap();
         assert_eq!(last.chapter, 1);
-        let mut r = EpubReader::new(book());
+        let mut r = EpubReader::new(book(), None);
         r.ensure_layout(&prefs, 1400., 900.);
         assert!(r.pages.len() >= 2);
         assert_eq!(r.first_page_of(1), r.pages.iter().position(|p| p.chapter == 1).unwrap());
         assert!(r.plain_text(10_000).contains("第二章内容"));
+        // Reopening jumps back to the saved chapter.
+        let mut restored = EpubReader::new(book(), Some((1, 0)));
+        restored.ensure_layout(&prefs, 1400., 900.);
+        assert_eq!(restored.pages[restored.page].chapter, 1);
     }
 
     #[test]

@@ -1444,6 +1444,11 @@ impl Workspace {
             cx.notify();
         }
         if self.current.as_deref() == Some(id) {
+            if let Some(m) = self.store.touch(id)
+                && let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+                    e.meta.opened = m.opened;
+                }
+            self.schedule_view_state(cx);
             self.nav_record(before);
             return true;
         }
@@ -1499,6 +1504,7 @@ impl Workspace {
             None
         };
         let is_epub = epub_loaded.is_some();
+        let epub_progress = meta.as_ref().map(|m| (m.epub_chapter, m.epub_start));
         let modified = meta.as_ref().map_or_else(crate::time::now, |m| m.modified);
         let width = meta.as_ref().and_then(|m| m.width).unwrap_or_else(|| crate::settings::prefs().page_width());
         let pinned = meta.as_ref().is_some_and(|m| !m.catalogue_closed);
@@ -1508,7 +1514,7 @@ impl Workspace {
             e.markdown = meta.as_ref().is_some_and(|m| m.markdown);
             e.board_file = meta.as_ref().is_some_and(|m| m.kind == crate::store::DocKind::Board);
             e.table_file = meta.as_ref().is_some_and(|m| m.kind == crate::store::DocKind::Table);
-            if let Some(book) = epub_loaded { e.open_epub(book); }
+            if let Some(book) = epub_loaded { e.open_epub(book, epub_progress); }
             if let Some(m) = &meta {
                 e.created = m.created;
                 e.info = m.info;
@@ -1630,6 +1636,18 @@ impl Workspace {
             EditorEvent::EpubAiAssistant => {
                 if !self.ai_open { self.ai_attach_doc = true; }
                 self.toggle_ai(window, cx);
+            },
+            EditorEvent::EpubProgress(chapter, start) => {
+                let (chapter, start) = (*chapter, *start);
+                if let Some(id) = self.current.clone() {
+                    if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+                        e.meta.epub_chapter = chapter;
+                        e.meta.epub_start = start;
+                    }
+                    if let Err(e) = self.store.update_meta(&id, move |m| { m.epub_chapter = chapter; m.epub_start = start; }) {
+                        crate::logging::write(&format!("Could not save the EPUB reading position: {e:#}"));
+                    }
+                }
             },
             EditorEvent::EpubSplitNote => self.epub_split_note(window, cx),
         }
@@ -1938,6 +1956,7 @@ impl Workspace {
     /// 重命名: the row's title turns into an input; Enter or clicking away saves, Esc cancels.
     pub fn start_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(title) = self.entries.iter().find(|e| e.id == id).map(|e| e.title.trim().to_string()) else { return };
+        let epub = self.entries.iter().any(|e| e.id == id && e.meta.kind == crate::store::DocKind::Epub);
         let field = cx.new(|cx| {
             let mut f = TextField::new(crate::model::UNTITLED, cx);
             f.set_text(&title, cx);
@@ -1957,8 +1976,11 @@ impl Workspace {
         self.rename = Some(Rename { id: id.to_string(), field, _subs: subs });
         // From 主页 the row may be hidden: show it in the sidebar (not on a
         // phone, where that would open the drawer over the rename field).
-        if !self.narrow { self.sidebar_open = true; }
-        self.reveal_in_tree(id);
+        // EPUB books are renamed on their card in 阅读 instead of in the tree.
+        if !epub {
+            if !self.narrow { self.sidebar_open = true; }
+            self.reveal_in_tree(id);
+        }
         self.row_menu = None;
         cx.notify();
     }

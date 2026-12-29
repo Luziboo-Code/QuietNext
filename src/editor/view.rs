@@ -50,6 +50,8 @@ pub enum EditorEvent {
     HistoryEscape,
     /// EPUB 阅读器: open the full AI assistant panel with this book attached.
     EpubAiAssistant,
+    /// EPUB 阅读器: remember the current reading position (chapter, block).
+    EpubProgress(u64, u64),
     /// EPUB 阅读器: open a note in a split pane beside the book.
     EpubSplitNote,
 }

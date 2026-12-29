@@ -2,7 +2,7 @@
 //! reader library: a quiet shelf rail, a title filter and a cover grid with
 //! relative dates over each cover.
 
-use crate::app::Workspace;
+use crate::app::{RowMenu, Workspace};
 use crate::settings::{display_title, tr};
 use crate::theme::{self, Theme};
 use crate::ui::icon;
@@ -104,7 +104,7 @@ impl Workspace {
         let header_inner = div().w_full();
         let header = crate::trash::page_header_with(self, header_inner, 26., cx);
 
-        let mut root = div().flex_1().min_w_0().h_full().flex().bg(Theme::bg_body())
+        let mut root = div().flex_1().min_w_0().h_full().flex().flex_col().bg(Theme::bg_body())
             .font_family(theme::ui_family()).text_color(Theme::text())
             .child(header);
         let mut row = div().flex_1().min_h(px(0.)).min_w(px(0.)).flex();
@@ -231,10 +231,41 @@ impl Workspace {
             let mut grid = div().flex().flex_wrap().items_start().gap_x(px(56.)).gap_y(px(40.));
             for e in &books {
                 let id = e.id.clone();
+                let id_menu = e.id.clone();
+                let id_menu_more = e.id.clone();
                 let title = display_title(&e.title);
-                let age = shelf_age(now, e.meta.created);
+                let when = if e.meta.opened > 0 {
+                    crate::localized_format!("上次阅读：{}", "Last read: {}", shelf_age(now, e.meta.opened))
+                } else {
+                    crate::localized_format!("尚未阅读 · {}添加", "Not read · added {}", shelf_age(now, e.meta.created))
+                };
                 let (body_c, spine_c) = cover_colors(&title);
                 let title_size = cover_title_size(&title);
+                let renaming = self.rename.as_ref().is_some_and(|r| r.id == e.id);
+                let rename_field = if renaming { self.rename.as_ref().map(|r| r.field.clone()) } else { None };
+                let more_key = format!("reading-more-{}", e.id);
+                let (more_rec, more_lookup, more_key2) = (self.more_bounds.clone(), self.more_bounds.clone(), more_key.clone());
+                let menu_open = self.row_menu.as_ref().is_some_and(|m| m.id == e.id && m.corner == Anchor::TopRight && m.pos.x > px(0.));
+                let more_btn = div().id(SharedString::from(more_key.clone())).relative().size(px(26.)).flex_none()
+                    .flex().items_center().justify_center().rounded_full().cursor_pointer()
+                    .bg(theme::rgbaf(255, 255, 255, 0.9)).hover(|s| s.bg(gpui::white()))
+                    .shadow(theme::shadow_button())
+                    .child(icon("ellipsis", 14., theme::rgbaf(48, 52, 58, 1.)))
+                    .child(canvas(move |b, _, _| { more_rec.borrow_mut().insert(more_key.clone(), b); }, |_, _, _, _| {}).absolute().inset_0())
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if menu_open {
+                            w.row_menu = None;
+                            cx.notify();
+                            return;
+                        }
+                        let b = more_lookup.borrow().get(&more_key2).copied();
+                        let pos = b.map_or(ev.position, |b| point(b.right(), b.bottom() + px(2.)));
+                        w.row_menu = Some(RowMenu { id: id_menu_more.clone(), pos, corner: Anchor::TopRight, sub: false, rate: false, batch: false });
+                        w.reading_sort_open = false;
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()));
                 let cover = div().relative().w(px(174.)).h(px(238.)).flex_none().overflow_hidden()
                     .rounded(px(2.)).border_1().border_color(Theme::line_border()).bg(body_c)
                     .shadow(theme::shadow_card())
@@ -248,14 +279,32 @@ impl Workspace {
                             .text_color(gpui::white()).line_clamp(4).overflow_hidden().child(title.clone())))
                     .child(div().absolute().left(px(24.)).right(px(12.)).bottom(px(14.))
                         .text_size(px(8.5)).text_color(theme::rgbaf(255, 255, 255, 0.66)).child(tr("电子书", "E-BOOK")));
+                let title_el: AnyElement = if let Some(field) = rename_field {
+                    div().mt(px(10.)).w_full().h(px(34.)).px(px(6.)).flex().items_center().rounded(px(6.))
+                        .border_1().border_color(Theme::primary()).bg(Theme::bg_body())
+                        .child(div().w_full().min_w(px(0.)).child(field))
+                        .into_any_element()
+                } else {
+                    div().mt(px(13.)).w_full().text_center().text_size(px(13.5)).line_height(px(19.))
+                        .text_color(Theme::text()).line_clamp(2).overflow_hidden().child(title)
+                        .into_any_element()
+                };
                 let tile = div().id(SharedString::from(format!("reading-book-{}", e.id)))
                     .group("reading-tile")
-                    .flex().flex_col().items_center().w(px(190.)).cursor_pointer()
-                    .child(div().w(px(174.)).h(px(18.)).mb(px(8.)).text_size(px(12.5)).line_height(px(17.)).text_color(Theme::text_placeholder()).child(age))
-                    .child(div().hover(|s| s.shadow(theme::shadow_menu())).child(cover))
-                    .child(div().mt(px(13.)).w_full().text_center().text_size(px(13.5)).line_height(px(19.))
-                        .text_color(Theme::text()).line_clamp(2).overflow_hidden().child(title))
-                    .on_click(cx.listener(move |w, _, window, cx| w.open(&id, window, cx)));
+                    .flex().flex_col().items_center().w(px(190.))
+                    .when(!renaming, |d| d.cursor_pointer())
+                    .when(!renaming, |d| d.on_click(cx.listener(move |w, _, window, cx| w.open(&id, window, cx))))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
+                        w.row_menu = Some(RowMenu { id: id_menu.clone(), pos: ev.position, corner: Anchor::TopLeft, sub: false, rate: false, batch: false });
+                        w.reading_sort_open = false;
+                        cx.notify();
+                    }))
+                    .child(div().w(px(174.)).h(px(18.)).mb(px(8.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .text_size(px(12.)).line_height(px(17.)).text_color(Theme::text_placeholder()).child(when))
+                    .child(div().relative().hover(|s| s.shadow(theme::shadow_menu()))
+                        .child(cover)
+                        .when(!renaming, |d| d.child(more_btn.absolute().top(px(8.)).right(px(8.)))))
+                    .child(title_el);
                 grid = grid.child(tile);
             }
             div().id("reading-scroll").flex_1().min_h(px(0.)).overflow_y_scroll()

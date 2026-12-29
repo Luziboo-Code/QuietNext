@@ -924,6 +924,7 @@ impl Workspace {
         if !m.batch && self.entries.iter().any(|e| e.id == m.id && e.meta.folder.is_some()) { return self.folder_row_menu(m, cx); }
         if !m.batch && self.entries.iter().any(|e| e.id == m.id && e.meta.local()) { return self.local_row_menu(m, cx); }
         let Some((pinned, starred, rating)) = self.entries.iter().find(|e| e.id == m.id).map(|e| (e.meta.pinned, e.meta.starred > 0, e.meta.rating)) else { return vec![] };
+        let is_epub = self.entries.iter().any(|e| e.id == m.id && e.meta.kind == crate::store::DocKind::Epub);
         // The context menu: rows on the quiet hover fill.
         let item_c = |id: &'static str, ic: &'static str, label: &'static str, color: Hsla, icon_color: Hsla| {
             let g = SharedString::from(id);
@@ -1021,16 +1022,16 @@ impl Workspace {
                         w.open_split(Some(&split), window, cx);
                     })),
             )
-            .child(
+            .when(!is_epub, |d| d.child(
                 item("rm-copy", "copy", crate::settings::text("创建副本"))
                     .on_hover(set_sub(false))
                     .on_click(cx.listener(move |w, _, window, cx| w.duplicate_doc(&dup, window, cx))),
-            )
-            .child(
+            ))
+            .when(!is_epub, |d| d.child(
                 item("rm-move", "folder-input", crate::settings::text("移动到"))
                     .on_hover(set_sub(false))
                     .on_click(cx.listener(move |w, _, window, cx| w.open_move(vec![mv.clone()], window, cx))),
-            )
+            ))
             .child(
                 item("rm-path", "copy", crate::settings::text("复制文件地址"))
                     .on_hover(set_sub(false))
@@ -1060,22 +1061,22 @@ impl Workspace {
                     .on_hover(set_rate(true)),
             )
             .child(divider())
-            .child(
+            .when(!is_epub, |d| d.child(
                 item("rm-download", "export", crate::settings::text("下载"))
                     .when(m.sub, |d| d.bg(Theme::fill_hover()))
                     .child(icon("chevron-right", 10., Theme::icon()))
                     .on_hover(set_sub(true)),
-            )
+            ))
             .child(
                 item("rm-rename", "square-pen", crate::settings::text("重命名"))
                     .on_hover(set_sub(false))
                     .on_click(cx.listener(move |w, _, window, cx| w.start_rename(&ren, window, cx))),
             )
-            .child(
+            .when(!is_epub, |d| d.child(
                 item("rm-encrypt", "ft-lock", crate::settings::text("加密"))
                     .on_hover(set_sub(false))
                     .on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.begin_encrypt(vec![encrypt.clone()], window, cx); })),
-            )
+            ))
             .child(divider())
             .child(
                 item_c("rm-del", "bin", crate::settings::text("删除"), Theme::danger(), Theme::danger())
