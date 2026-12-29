@@ -27,6 +27,15 @@ pub struct Chapter {
 pub struct TocEntry {
     pub title: String,
     pub chapter: usize,
+    /// Index of the block inside the chapter where this section begins.
+    pub start: usize,
+}
+
+#[derive(Clone, Debug)]
+struct TocLink {
+    title: String,
+    path: String,
+    fragment: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -120,42 +129,59 @@ pub fn parse(bytes: &[u8]) -> Result<Book, String> {
         return Err("EPUB 没有可阅读的章节".into());
     }
 
-    let nav_path = manifest.values().find(|it| it.props.split_whitespace().any(|p| p == "nav")).map(|it| it.path.clone());
+    let nav_path = manifest.values().find(|it| it.props.split_whitespace().any(|p| p.eq_ignore_ascii_case("nav"))).map(|it| it.path.clone());
     let ncx_id = tag_attr(&spine_tag, "toc");
     let ncx_path = ncx_id.and_then(|id| manifest.get(&id)).map(|it| it.path.clone())
-        .or_else(|| manifest.values().find(|it| it.media == "application/x-dtbncx+xml").map(|it| it.path.clone()));
+        .or_else(|| manifest.values().find(|it| it.media.eq_ignore_ascii_case("application/x-dtbncx+xml")).map(|it| it.path.clone()));
 
     let path_index: HashMap<String, usize> = chapter_paths.iter().enumerate().map(|(i, p)| (p.clone(), i)).collect();
-    let mut toc = if let Some(nav) = nav_path.as_deref().and_then(|p| zip.text(p)) {
-        toc_from_nav(&nav, nav_path.as_deref().unwrap_or(""), &path_index)
-    } else {
-        vec![]
-    };
-    if toc.is_empty()
-        && let Some(ncx) = ncx_path.as_deref().and_then(|p| zip.text(p)) {
-        toc = toc_from_ncx(&ncx, &path_index);
-    }
+    let lower_index: HashMap<String, usize> = chapter_paths.iter().enumerate().map(|(i, p)| (normalize_path(p), i)).collect();
 
-    let mut chapters: Vec<Chapter> = vec![];
+    // Parse every spine document first, recording anchor ids → block indexes so
+    // a contents entry can point inside a single-file chapter.
+    let mut parsed: Vec<(Vec<Block>, HashMap<String, usize>)> = Vec::with_capacity(chapter_paths.len());
+    let mut chapters: Vec<Chapter> = Vec::with_capacity(chapter_paths.len());
     for (i, path) in chapter_paths.iter().enumerate() {
         let text = zip.text(path).unwrap_or_default();
-        let blocks = parse_xhtml(&text);
+        let (blocks, anchors) = parse_xhtml(&text);
         let first_heading = blocks.iter().find_map(|b| match b {
-            Block::Heading(_, t) => Some(t.clone()),
+            Block::Heading(_, t) if !t.trim().is_empty() => Some(t.clone()),
             _ => None,
         });
-        let from_toc = toc.iter().find(|t| t.chapter == i).map(|t| t.title.clone());
-        let title = from_toc.or(first_heading).filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| format!("第 {} 节", i + 1));
-        chapters.push(Chapter { title, blocks });
+        chapters.push(Chapter {
+            title: first_heading.unwrap_or_else(|| format!("第 {} 节", i + 1)),
+            blocks: blocks.clone(),
+        });
+        parsed.push((blocks, anchors));
     }
-    for t in &mut toc {
-        if t.title.trim().is_empty() {
-            t.title = chapters.get(t.chapter).map(|c| c.title.clone()).unwrap_or_default();
-        }
+
+    let nav_toc = nav_path.as_deref().and_then(|p| zip.text(p)).map(|nav| {
+        let links = nav_links(&nav, nav_path.as_deref().unwrap_or(""));
+        entries_from_links(&links, &path_index, &lower_index, &parsed)
+    }).unwrap_or_default();
+    let ncx_toc = ncx_path.as_deref().and_then(|p| zip.text(p)).map(|ncx| {
+        let links = ncx_links(&ncx, ncx_path.as_deref().unwrap_or(""));
+        entries_from_links(&links, &path_index, &lower_index, &parsed)
+    }).unwrap_or_default();
+    let mut toc = if nav_toc.len() >= ncx_toc.len() { nav_toc } else { ncx_toc };
+    // A missing, partial or anchor-less contents list: fall back to the
+    // document's headings (common for single-file EPUBs).
+    let headings = heading_toc(&chapters);
+    let collapsed = toc.is_empty()
+        || toc.len() <= 1
+        || toc.iter().all(|t| t.chapter == toc[0].chapter && t.start == toc[0].start);
+    if collapsed && !headings.is_empty() {
+        toc = headings;
     }
     if toc.is_empty() {
-        toc = chapters.iter().enumerate().map(|(i, c)| TocEntry { title: c.title.clone(), chapter: i }).collect();
+        toc = chapters.iter().enumerate().map(|(i, c)| TocEntry { title: c.title.clone(), chapter: i, start: 0 }).collect();
+    }
+    for (i, ch) in chapters.iter_mut().enumerate() {
+        let from_toc = toc.iter().find(|t| t.chapter == i && t.start == 0 && !t.title.trim().is_empty())
+            .or_else(|| toc.iter().find(|t| t.chapter == i && !t.title.trim().is_empty()));
+        if let Some(t) = from_toc {
+            ch.title = t.title.clone();
+        }
     }
     let fallback_title = chapter_paths.first().and_then(|p| p.rsplit('/').next()).and_then(|n| n.rsplit_once('.').map(|(s, _)| s.to_string())).unwrap_or_else(|| "EPUB".into());
     Ok(Book {
@@ -166,48 +192,124 @@ pub fn parse(bytes: &[u8]) -> Result<Book, String> {
     })
 }
 
+fn normalize_path(p: &str) -> String {
+    p.trim_start_matches('/').replace('\\', "/").to_ascii_lowercase()
+}
+
+fn split_href(href: &str) -> (String, String) {
+    let (path, frag) = href.split_once('#').map(|(p, f)| (p, Some(f))).unwrap_or((href, None));
+    let path = path.split('?').next().unwrap_or("").to_string();
+    let fragment = frag.map(percent_decode).unwrap_or_default();
+    (path, fragment)
+}
+
+fn nav_links(nav: &str, nav_path: &str) -> Vec<TocLink> {
+    // Prefer the <nav epub:type="toc"> (or role="doc-toc") section; fall back
+    // to the first <nav>, then to the whole document.
+    let section = {
+        let re = Regex::new(r"(?is)<nav\b([^>]*)>(.*?)</nav>").unwrap();
+        let mut first: Option<&str> = None;
+        let mut toc: Option<&str> = None;
+        for c in re.captures_iter(nav) {
+            let body = c.get(2).map(|m| m.as_str()).unwrap_or("");
+            if first.is_none() { first = Some(body); }
+            let attrs = c.get(1).map(|m| m.as_str()).unwrap_or("");
+            let typ = tag_attr(attrs, "epub:type").or_else(|| tag_attr(attrs, "type")).unwrap_or_default().to_ascii_lowercase();
+            let role = tag_attr(attrs, "role").unwrap_or_default().to_ascii_lowercase();
+            if typ.split_whitespace().any(|p| p == "toc") || role == "doc-toc" {
+                toc = Some(body);
+                break;
+            }
+        }
+        toc.or(first).unwrap_or(nav)
+    };
+    let re = Regex::new(r"(?is)<a\b([^>]*)>(.*?)</a>").unwrap();
+    let mut out: Vec<TocLink> = vec![];
+    for c in re.captures_iter(section) {
+        let Some(href) = tag_attr(&c[1], "href") else { continue };
+        let title = clean_text(&c[2]);
+        if title.is_empty() { continue }
+        let (path, fragment) = split_href(&href);
+        out.push(TocLink { title, path: resolve(nav_path, &percent_decode(&path)), fragment });
+    }
+    out
+}
+
+fn ncx_links(ncx: &str, ncx_path: &str) -> Vec<TocLink> {
+    let re = Regex::new(r#"(?is)<(?:\w+:)?navLabel\b[^>]*>\s*<(?:\w+:)?text\b[^>]*>(.*?)</(?:\w+:)?text>\s*(?:</(?:\w+:)?navLabel>\s*)?<(?:\w+:)?content\b([^>]*)>"#).unwrap();
+    let mut out: Vec<TocLink> = vec![];
+    for c in re.captures_iter(ncx) {
+        let title = clean_text(&c[1]);
+        if title.is_empty() { continue }
+        let Some(attrs) = c.get(2).map(|m| m.as_str()) else { continue };
+        let Some(src) = tag_attr(attrs, "src") else { continue };
+        let (path, fragment) = split_href(&src);
+        out.push(TocLink { title, path: resolve(ncx_path, &percent_decode(&path)), fragment });
+    }
+    if out.is_empty() {
+        let fallback = Regex::new(r#"(?is)<(?:\w+:)?text\b[^>]*>(.*?)</(?:\w+:)?text>.*?<(?:\w+:)?content\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']"#).unwrap();
+        for c in fallback.captures_iter(ncx) {
+            let title = clean_text(&c[1]);
+            if title.is_empty() { continue }
+            let src = decode_entities(&c[2]);
+            let (path, fragment) = split_href(&src);
+            out.push(TocLink { title, path: resolve(ncx_path, &percent_decode(&path)), fragment });
+        }
+    }
+    out
+}
+
+fn entries_from_links(
+    links: &[TocLink],
+    paths: &HashMap<String, usize>,
+    lower: &HashMap<String, usize>,
+    parsed: &[(Vec<Block>, HashMap<String, usize>)],
+) -> Vec<TocEntry> {
+    let mut out: Vec<TocEntry> = vec![];
+    for link in links {
+        let idx = paths.get(&link.path).copied()
+            .or_else(|| lower.get(&normalize_path(&link.path)).copied());
+        let Some(idx) = idx else { continue };
+        let start = if link.fragment.is_empty() {
+            0
+        } else {
+            parsed.get(idx).and_then(|(_, a)| a.get(&link.fragment)).copied().unwrap_or(0)
+        };
+        if out.iter().any(|t| t.chapter == idx && t.start == start && t.title == link.title) { continue }
+        out.push(TocEntry { title: link.title.clone(), chapter: idx, start });
+    }
+    out
+}
+
+fn heading_toc(chapters: &[Chapter]) -> Vec<TocEntry> {
+    let mut out = vec![];
+    for (ci, ch) in chapters.iter().enumerate() {
+        let mut found = false;
+        for (bi, b) in ch.blocks.iter().enumerate() {
+            if let Block::Heading(_, title) = b
+                && !title.trim().is_empty() {
+                out.push(TocEntry { title: title.clone(), chapter: ci, start: bi });
+                found = true;
+            }
+        }
+        if !found {
+            out.push(TocEntry { title: ch.title.clone(), chapter: ci, start: 0 });
+        }
+    }
+    out
+}
+
 struct ManifestItem {
     path: String,
     media: String,
     props: String,
 }
 
-fn toc_from_nav(nav: &str, nav_path: &str, paths: &HashMap<String, usize>) -> Vec<TocEntry> {
-    let re = Regex::new(r"(?is)<a\b([^>]*)>(.*?)</a>").unwrap();
-    let href_re = Regex::new(r#"(?i)href\s*=\s*["']([^"']+)["']"#).unwrap();
-    let mut out: Vec<TocEntry> = vec![];
-    for c in re.captures_iter(nav) {
-        let Some(href) = href_re.captures(&c[1]).map(|m| m[1].to_string()) else { continue };
-        let title = clean_text(&c[2]);
-        if title.is_empty() { continue }
-        let target = resolve(nav_path, &percent_decode(&href));
-        if let Some(&idx) = paths.get(&target)
-            && !out.iter().any(|t| t.chapter == idx && t.title == title) {
-            out.push(TocEntry { title, chapter: idx });
-        }
-    }
-    out
-}
-
-fn toc_from_ncx(ncx: &str, paths: &HashMap<String, usize>) -> Vec<TocEntry> {
-    let re = Regex::new(r#"(?is)<text\b[^>]*>(.*?)</text>\s*(?:</navLabel>\s*)?<content\b[^>]*?src\s*=\s*["']([^"']+)["']"#).unwrap();
-    let mut out: Vec<TocEntry> = vec![];
-    for c in re.captures_iter(ncx) {
-        let title = clean_text(&c[1]);
-        let src = percent_decode(&c[2]);
-        let target = resolve("", &src);
-        if let Some(&idx) = paths.get(&target)
-            && !out.iter().any(|t| t.chapter == idx && t.title == title) {
-            out.push(TocEntry { title, chapter: idx });
-        }
-    }
-    out
-}
-
-fn parse_xhtml(html: &str) -> Vec<Block> {
+fn parse_xhtml(html: &str) -> (Vec<Block>, HashMap<String, usize>) {
     let body = Regex::new(r"(?is)<body\b[^>]*>(.*?)</body>").unwrap();
     let partial = body.captures(html).and_then(|c| c.get(1)).map(|m| m.as_str()).unwrap_or(html);
     let mut blocks: Vec<Block> = vec![];
+    let mut anchors: HashMap<String, usize> = HashMap::new();
     let mut kind: Option<BlockKind> = None;
     let mut buf = String::new();
     let mut skip = 0usize;
@@ -287,13 +389,17 @@ fn parse_xhtml(html: &str) -> Vec<Block> {
             }
             _ => {}
         }
+        if let Some(id) = tag_attr(body_part, "id").or_else(|| tag_attr(body_part, "name"))
+            && !id.trim().is_empty() {
+            anchors.entry(id).or_insert(blocks.len());
+        }
     }
     flush_block(&mut kind, &mut buf, &mut blocks);
     if blocks.is_empty() {
         let text = clean_text(partial);
         if !text.is_empty() { blocks.push(Block::Paragraph(text)); }
     }
-    blocks
+    (blocks, anchors)
 }
 
 #[derive(Clone, Copy)]
@@ -702,5 +808,85 @@ mod tests {
         assert_eq!(resolve("OEBPS/content.opf", "text/ch1.xhtml#a"), "OEBPS/text/ch1.xhtml");
         assert_eq!(resolve("OEBPS/nav/toc.xhtml", "../text/ch 1.xhtml"), "OEBPS/text/ch 1.xhtml");
         assert_eq!(resolve("OEBPS/content.opf", "/text/a.xhtml"), "text/a.xhtml");
+    }
+
+    #[test]
+    fn ncx_contents_resolve_from_the_ncx_folder_and_map_anchors() {
+        let container = br#"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let opf = r#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>旧式书</dc:title></metadata>
+<manifest>
+<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+<item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+<item id="c2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+</manifest>
+<spine toc="ncx"><itemref idref="c1"/><itemref idref="c2"/></spine>
+</package>"#;
+        let ncx = r#"<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/"><navMap>
+<navPoint id="n1"><navLabel><text>第一章</text></navLabel><content src="text/ch1.xhtml"/></navPoint>
+<navPoint id="n2"><navLabel><text>第二节</text></navLabel><content src="text/ch2.xhtml#s1"/></navPoint>
+</navMap></ncx>"#;
+        let ch1 = r#"<html><body><h1>第一章</h1><p>甲。</p></body></html>"#;
+        let ch2 = r#"<html><body><p>引子。</p><h2 id="s1">第二节</h2><p>乙。</p></body></html>"#;
+        let files: Vec<(&str, &[u8])> = vec![
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", container),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/toc.ncx", ncx.as_bytes()),
+            ("OEBPS/text/ch1.xhtml", ch1.as_bytes()),
+            ("OEBPS/text/ch2.xhtml", ch2.as_bytes()),
+        ];
+        let book = parse(&zip_stored(&files)).unwrap();
+        assert_eq!(book.toc.len(), 2);
+        assert_eq!(book.toc[0].title, "第一章");
+        assert_eq!(book.toc[0].chapter, 0);
+        assert_eq!(book.toc[0].start, 0);
+        assert_eq!(book.toc[1].title, "第二节");
+        assert_eq!(book.toc[1].chapter, 1);
+        assert_eq!(book.toc[1].start, 1);
+    }
+
+    #[test]
+    fn single_file_chapter_contents_keep_anchor_sections_and_heading_fallback() {
+        let container = br#"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let book_html = r#"<html><body><h1 id="a1">第一节</h1><p>甲。</p><h2 id="a2">第二节</h2><p>乙。</p></body></html>"#;
+        let opf_nav = r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>单文件</dc:title></metadata>
+<manifest>
+<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="book" href="text/book.xhtml" media-type="application/xhtml+xml"/>
+</manifest>
+<spine><itemref idref="book"/></spine>
+</package>"#;
+        let nav = r#"<html><body><nav epub:type="toc"><ol>
+<li><a href="text/book.xhtml#a1">第一节</a></li>
+<li><a href="text/book.xhtml#a2">第二节</a></li>
+</ol></nav></body></html>"#;
+        let files: Vec<(&str, &[u8])> = vec![
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", container),
+            ("OEBPS/content.opf", opf_nav.as_bytes()),
+            ("OEBPS/nav.xhtml", nav.as_bytes()),
+            ("OEBPS/text/book.xhtml", book_html.as_bytes()),
+        ];
+        let book = parse(&zip_stored(&files)).unwrap();
+        assert_eq!(book.chapters.len(), 1);
+        assert_eq!(book.toc.len(), 2);
+        assert_eq!(book.toc[0].chapter, 0);
+        assert_eq!(book.toc[0].start, 0);
+        assert_eq!(book.toc[1].chapter, 0);
+        assert_eq!(book.toc[1].start, 2);
+
+        let opf_plain = opf_nav.replace(r#"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>"#, "");
+        let files: Vec<(&str, &[u8])> = vec![
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", container),
+            ("OEBPS/content.opf", opf_plain.as_bytes()),
+            ("OEBPS/text/book.xhtml", book_html.as_bytes()),
+        ];
+        let book = parse(&zip_stored(&files)).unwrap();
+        assert_eq!(book.toc.len(), 2);
+        assert_eq!(book.toc[1].title, "第二节");
+        assert_eq!(book.toc[1].start, 2);
     }
 }

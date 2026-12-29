@@ -4,7 +4,7 @@
 //! AI summarize/extract buttons and a split-to-note button.
 
 use super::view::{Editor, EditorEvent};
-use crate::epub::{Block as EBlock, Book};
+use crate::epub::{Block as EBlock, Book, TocEntry};
 use crate::epub_theme::{self, ReaderColors, THEMES};
 use crate::settings::Preferences;
 use crate::theme;
@@ -69,9 +69,23 @@ impl EpubReader {
         if self.page >= self.pages.len() { self.page = self.pages.len().saturating_sub(1); }
     }
 
-    fn first_page_of(&self, chapter: usize) -> usize {
-        self.pages.iter().position(|p| p.chapter == chapter).unwrap_or(0)
+    fn page_of_block(&self, chapter: usize, start: usize) -> usize {
+        self.pages.iter().rposition(|p| p.chapter == chapter && p.start <= start)
+            .or_else(|| self.pages.iter().position(|p| p.chapter == chapter))
+            .unwrap_or(0)
     }
+}
+
+/// Index of the contents row covering a position inside a chapter.
+fn toc_index_at(toc: &[TocEntry], chapter: usize, start: usize) -> Option<usize> {
+    toc.iter().enumerate()
+        .filter(|(_, t)| t.chapter == chapter && t.start <= start)
+        .last()
+        .map(|(i, _)| i)
+}
+
+fn toc_title_at(toc: &[TocEntry], chapter: usize, start: usize) -> Option<&str> {
+    toc_index_at(toc, chapter, start).map(|i| toc[i].title.as_str())
 }
 
 fn page_height(win_h: f32) -> f32 { (win_h - 88.).clamp(240., 1020.) }
@@ -419,15 +433,19 @@ impl Editor {
         let total = reader.pages.len().max(1);
         let page = reader.page.min(total - 1);
         if reader.page != page { reader.page = page; }
-        let toc: Vec<(String, usize, usize)> = reader.book.toc.iter().map(|t| (t.title.clone(), t.chapter, reader.first_page_of(t.chapter))).collect();
+        let toc: Vec<(String, usize, usize)> = reader.book.toc.iter()
+            .map(|t| (t.title.clone(), t.chapter, reader.page_of_block(t.chapter, t.start)))
+            .collect();
         let toc_open = reader.toc_open;
         let settings_open = reader.settings_open;
         let book_title = reader.book.title.clone();
-        let current_chapter = reader.pages.get(page).map(|p| p.chapter).unwrap_or(0);
+        let (current_chapter, current_start) = reader.pages.get(page).map(|p| (p.chapter, p.start)).unwrap_or((0, 0));
+        let active_toc = toc_index_at(&reader.book.toc, current_chapter, current_start);
         let indices: Vec<usize> = if double { (page..(page + 2).min(total)).collect() } else { vec![page] };
         let views: Vec<(usize, String, Vec<EBlock>)> = indices.iter().filter_map(|&idx| {
             reader.pages.get(idx).map(|p| {
-                let title = reader.book.chapters.get(p.chapter).map(|c| c.title.clone()).unwrap_or_default();
+                let fallback = reader.book.chapters.get(p.chapter).map(|c| c.title.clone()).unwrap_or_default();
+                let title = toc_title_at(&reader.book.toc, p.chapter, p.start).map(str::to_string).unwrap_or(fallback);
                 (idx, title, p.blocks.clone())
             })
         }).collect();
@@ -508,9 +526,9 @@ impl Editor {
         let toc_panel: Option<AnyElement> = if toc_open {
             let mut toc_list = div().id((SharedString::from(format!("epub-toc-list-{eid}")), 0usize)).flex_1().min_h_0()
                 .overflow_y_scroll().py(px(10.)).flex().flex_col();
-            for (i, (title, chapter, first_page)) in toc.iter().enumerate() {
+            for (i, (title, _chapter, first_page)) in toc.iter().enumerate() {
                 let page_target = *first_page;
-                let chapter_active = *chapter == current_chapter;
+                let chapter_active = Some(i) == active_toc;
                 toc_list = toc_list.child(div().id((SharedString::from(format!("epub-toc-row-{eid}")), i))
                     .px(px(18.)).py(px(8.)).cursor_pointer()
                     .text_size(px(13.)).line_height(px(21.))
@@ -569,10 +587,10 @@ impl Editor {
                 content = content.child(block_el(b, &prefs, &pal));
             }
             column = column.child(content)
-                .child(div().mx(px(6.)).pt(px(9.)).w_full().border_t_1().border_color(pal.line)
+                .child(div().mx(px(6.)).pt(px(9.)).border_t_1().border_color(pal.line)
                     .flex().items_center().justify_between()
-                    .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(10.5)).text_color(pal.muted).child(ch_title))
-                    .child(div().flex_none().text_size(px(10.5)).text_color(pal.muted).child(format!("{} / {total}", idx + 1))));
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(10.5)).text_color(pal.muted).child(ch_title))
+                    .child(div().flex_none().ml(px(8.)).text_size(px(10.5)).text_color(pal.muted).child(format!("{} / {total}", idx + 1))));
             pages_row = pages_row.child(column);
         }
         let mut body = div().id((SharedString::from(format!("epub-body-{eid}")), 0usize)).relative().flex_1().min_h_0().w_full().flex()
@@ -812,7 +830,7 @@ mod tests {
                 Chapter { title: "一".into(), blocks: vec![EBlock::Heading(1, "一".into()), EBlock::Paragraph("这是一段很长的正文。".repeat(80))] },
                 Chapter { title: "二".into(), blocks: vec![EBlock::Paragraph("第二章内容".into())] },
             ],
-            toc: vec![TocEntry { title: "一".into(), chapter: 0 }, TocEntry { title: "二".into(), chapter: 1 }],
+            toc: vec![TocEntry { title: "一".into(), chapter: 0, start: 0 }, TocEntry { title: "二".into(), chapter: 1, start: 0 }],
         }
     }
 
@@ -827,7 +845,7 @@ mod tests {
         let mut r = EpubReader::new(book(), None);
         r.ensure_layout(&prefs, 1400., 900.);
         assert!(r.pages.len() >= 2);
-        assert_eq!(r.first_page_of(1), r.pages.iter().position(|p| p.chapter == 1).unwrap());
+        assert_eq!(r.page_of_block(1, 0), r.pages.iter().position(|p| p.chapter == 1).unwrap());
         assert!(r.plain_text(10_000).contains("第二章内容"));
         // Reopening jumps back to the saved chapter.
         let mut restored = EpubReader::new(book(), Some((1, 0)));
