@@ -54,6 +54,7 @@ mod native_header;
 mod native_header;
 mod printing;
 mod review;
+mod reading;
 mod search;
 mod sidebar;
 mod local_files;

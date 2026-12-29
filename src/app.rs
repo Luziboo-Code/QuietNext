@@ -225,6 +225,7 @@ pub enum View {
     Settings,
     Calendar,
     Review,
+    Reading,
     #[allow(dead_code)]
     Vault,
 }
@@ -605,8 +606,8 @@ pub struct Workspace {
     /// 日期提醒 / 日历提醒 shown inside the app.
     pub reminder_popup: Option<(SharedString, SharedString)>,
     toast_task: Option<Task<()>>,
-    /// Folded sidebar sections: 置顶, 我的文档, 本机文件, 阅读.
-    pub folded: [bool; 4],
+    /// Folded sidebar sections: 置顶, 我的文档, 本机文件.
+    pub folded: [bool; 3],
     /// Expanded pages of the 我的文档 tree.
     pub expanded: HashSet<String>,
     /// Where a drag from outside the tree (the Finder, 本机文件) would land in the sidebar.
@@ -1305,7 +1306,7 @@ impl Workspace {
             more_btn_bounds: Rc::new(Cell::new(None)),
             native_sidebar: Default::default(),
             shortcuts: false,
-            folded: [false; 4],
+            folded: [false; 3],
             expanded: HashSet::new(),
             sidebar_drop: None,
             move_dlg: None,
@@ -2450,7 +2451,40 @@ impl Workspace {
     /// `pane_w`: the width the header spans, to fold the breadcrumbs when narrow.
     /// `second`: this header belongs to the second pane of 分屏 (its ids differ
     /// from the first pane's, which is drawn in the same window).
-    fn top_bar(&self, pane_w: f32, second: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn top_bar(&self, pane_w: f32, second: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // EPUB 阅读器: one compact header row with the reader controls, leaving
+        // the whole rest of the pane for the book.
+        if let Some(ed) = self.editor.as_ref().filter(|e| e.read(cx).is_epub()) {
+            let ed = ed.clone();
+            let side = self.sidebar_open && !self.narrow;
+            let id = move |name: &str| if second { format!("{name}-2") } else { name.to_string() };
+            let controls = ed.update(cx, |e, cx| e.epub_header_el(pane_w, window, cx));
+            let mut bar = div().id(id("top-bar")).relative().h(px(HEADER_H)).flex_none().flex().items_center()
+                .pr(px(crate::ui::header_right_inset()))
+                .pl(if side { px(18.) } else { px(theme::TRAFFIC_LIGHTS_W) })
+                .title_bar()
+                .capture_any_mouse_down(cx.listener(move |w, _, _, cx| w.set_active_pane(second, cx)));
+            if !side && !second {
+                bar = bar.child(
+                    div().id("open-sidebar").no_drag().flex_none().ml(px(4.)).size(px(28.))
+                        .flex().items_center().justify_center().rounded(px(8.)).cursor_pointer()
+                        .hover(|s| s.bg(Theme::fill_hover_strong()))
+                        .tip(crate::settings::tr("展开侧栏", "Show sidebar"), Some(crate::shortcuts::hint("workspace::ToggleSidebar", "⌘ + ]")))
+                        .child(icon("panel-left-open", 17., Theme::icon()))
+                        .on_click(cx.listener(|w, _, _, cx| { w.sidebar_open = true; cx.notify(); })),
+                );
+            }
+            let reading_btn = div().id(id("epub-reading")).no_drag().flex_none().ml(px(4.)).size(px(28.))
+                .flex().items_center().justify_center().rounded(px(8.)).cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover_strong()))
+                .tip(crate::settings::tr("阅读", "Reading"), None)
+                .child(icon("library-stack", 17., Theme::icon()))
+                .on_click(cx.listener(|w, _, _, cx| w.show_view(View::Reading, cx)));
+            return bar.child(reading_btn)
+                .child(div().mx(px(4.)).flex_none().w(px(1.)).h(px(18.)).bg(Theme::line_divider()))
+                .child(controls)
+                .into_any_element();
+        }
         let mut title = self
             .editor
             .as_ref()
@@ -2488,7 +2522,9 @@ impl Workspace {
         if self.current.is_some() {
             crumbs.push(div().id("crumb-library").no_drag().flex_none().px(px(4.)).rounded(px(4.))
                 .whitespace_nowrap().text_color(Theme::text_caption())
-                .when(!local && !reading, |d| d.cursor_pointer().hover(|s| s.text_color(Theme::primary_500())).on_click(cx.listener(|w, _, _, cx| w.show_view(View::Home, cx))))
+                .when(!local, |d| d.cursor_pointer().hover(|s| s.text_color(Theme::primary_500())).on_click(cx.listener(move |w, _, _, cx| {
+                    w.show_view(if reading { View::Reading } else { View::Home }, cx)
+                })))
                 .child(ui_text(start.to_string()))
                 .into_any_element());
             crumbs.push(sep());
@@ -2729,6 +2765,7 @@ impl Workspace {
                         seg(id("doc-new"), "plus").tip(crate::settings::tr("新建文档", "New document"), None).on_click(cx.listener(|w, _, window, cx| w.new_doc(window, cx))),
                     ).into_any_element()
             )
+            .into_any_element()
     }
 
     /// 分屏: the two documents side by side, each with its own top bar, editor
@@ -2863,7 +2900,7 @@ impl Workspace {
             .h_full()
             .flex()
             .flex_col()
-            .child(self.top_bar(pane_w, second, cx))
+            .child(self.top_bar(pane_w, second, window, cx))
             .children(self.render_history_banner(cx))
             .child(
                 div()
@@ -2993,7 +3030,7 @@ impl Render for Workspace {
                 .h_full()
                 .flex()
                 .flex_col()
-                .child(self.top_bar(f32::from(window.viewport_size().width) - if side_room { self.sidebar_w(window) } else { 0. }, false, cx))
+                .child(self.top_bar(f32::from(window.viewport_size().width) - if side_room { self.sidebar_w(window) } else { 0. }, false, window, cx))
                 .children(self.render_history_banner(cx))
                 .child(
                     div()
@@ -3020,6 +3057,7 @@ impl Render for Workspace {
             View::Settings => self.render_settings(cx),
             View::Calendar => self.render_calendar(window, cx),
             View::Review => self.render_review(window, cx),
+            View::Reading => self.render_reading(window, cx),
             View::Vault => self.render_vault_page(window, cx),
         };
         let move_dlg = self.render_move_dialog(cx);

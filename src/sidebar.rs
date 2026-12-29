@@ -156,6 +156,7 @@ impl Workspace {
         let home_on = self.view == View::Home;
         let cal_on = self.view == View::Calendar;
         let rev_on = self.view == View::Review;
+        let read_on = self.view == View::Reading || (self.view == View::Doc && self.editor.as_ref().is_some_and(|e| e.read(cx).is_epub()));
         let nav_row = |id: &'static str, glyph: &'static str, label: &'static str, on: bool, view: View, cx: &mut Context<Self>| {
             div()
                 .id(id)
@@ -183,7 +184,8 @@ impl Workspace {
         let nav = div().flex_none().pt(px(4.)).pb(px(4.)).px(px(SB_X)).flex().flex_col().gap(px(ROW_GAP))
             .child(nav_row("nav-home", "home", crate::settings::tr("主页", "Home"), home_on, View::Home, cx))
             .child(nav_row("nav-calendar", "calendar", crate::settings::tr("日历", "Calendar"), cal_on, View::Calendar, cx))
-            .child(nav_row("nav-review", "review", crate::settings::tr("复习", "Review"), rev_on, View::Review, cx));
+            .child(nav_row("nav-review", "review", crate::settings::tr("复习", "Review"), rev_on, View::Review, cx))
+            .child(nav_row("nav-reading", "library-stack", crate::settings::tr("阅读", "Reading"), read_on, View::Reading, cx));
 
         let mut list = div().flex().flex_col().px(px(SB_X)).pb(px(8.));
         // Pinned docs are shortcuts: they stay in 我的文档 too.
@@ -202,19 +204,6 @@ impl Workspace {
         list = list.child(self.section(1, crate::settings::text("我的文档"), cx).rounded(px(ROW_R)).when(self.sidebar_drop_top(), |d| d.bg(Theme::sidebar_selected())));
         if !self.folded[1] {
             list = list.child(self.render_folder_rows(window, cx));
-        }
-        // 阅读: EPUB books stored in the library (and synced with it).
-        let mut reading: Vec<&Entry> = entries.iter().filter(|e| e.meta.kind == crate::store::DocKind::Epub).collect();
-        reading.sort_by(|a, b| b.meta.opened.cmp(&a.meta.opened).then_with(|| a.title.cmp(&b.title)));
-        if !reading.is_empty() {
-            let mut section = div().id("reading-section").flex().flex_col().rounded(px(ROW_R))
-                .child(self.section(3, crate::settings::tr("阅读", "Reading"), cx));
-            if !self.folded[3] {
-                for e in reading {
-                    section = section.child(self.doc_row(e, "reading", 0, false, window, cx));
-                }
-            }
-            list = list.child(div().h(px(GROUP_GAP - SECTION_TOP))).child(section);
         }
         // 本机文件: Markdown files and folders edited where they are, outside the
         // library. Files or folders from the Finder let go here open the same way.
@@ -629,11 +618,6 @@ impl Workspace {
                 let (open, drag) = (e.id.clone(), crate::sidebar_drop::LocalRowDrag { id: e.id.clone(), title: crate::settings::display_title(&e.title), folder: e.meta.folder.is_some() });
                 d.on_click(cx.listener(move |w, _, window, cx| w.open(&open, window, cx)))
                     .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
-            })
-            // A 阅读 row opens its EPUB book on click.
-            .when(key == "reading", |d| {
-                let open = e.id.clone();
-                d.on_click(cx.listener(move |w, _, window, cx| w.open(&open, window, cx)))
             })
             // A folder under 本机文件 takes what is let go on it: moved there on disk.
             .when(key == "local" && e.meta.mounted() && e.meta.folder.is_some(), |d| {

@@ -69,7 +69,7 @@ impl Workspace {
                 // EPUB books are imported into the library's 阅读 section (and
                 // sync with it), not opened as 本机文件.
                 match self.store.import_epub(p) {
-                    Ok(id) => { self.folded[3] = false; last = Some(id); }
+                    Ok(id) => last = Some(id),
                     Err(e) => self.show_toast_kind(ToastKind::Error, &crate::localized_format!("无法导入 EPUB：{}", "Could not import EPUB: {}", crate::settings::diagnostic(&e.to_string())), cx),
                 }
             } else {
