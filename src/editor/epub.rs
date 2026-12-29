@@ -605,7 +605,7 @@ impl Editor {
     /// The EPUB controls shown in the app's top bar while a book is open:
     /// contents, page turns, position, title, AI actions, split note, page
     /// mode and reading settings — so the reader body uses the full height.
-    pub(crate) fn epub_header_el(&mut self, pane_w: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn epub_header_el(&mut self, pane_w: f32, ai_open: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let prefs = crate::settings::prefs();
         let pal = epub_theme::colors(&prefs);
         let vs = window.viewport_size();
@@ -679,18 +679,21 @@ impl Editor {
                     .on_click(cx.listener(|this, _, _, cx| this.save_epub_prefs(cx, |p| p.epub_font_size = (p.epub_font_size + 1.).clamp(12., 32.)))))
         });
 
-        let ai_sum = chip(("epub-hdr-ai-sum", eid), if compact { tr("总结", "Summary") } else { tr("AI 总结", "AI summary") }, false)
-            .tip(tr("AI 总结 EPUB", "AI summary of this EPUB"), None)
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(r) = this.epub.as_mut() { r.toc_open = false; r.settings_open = false; }
-                cx.emit(EditorEvent::EpubSummarize);
-            }));
-        let ai_ext = chip(("epub-hdr-ai-ext", eid), if compact { tr("提炼", "Extract") } else { tr("AI 提炼", "AI key points") }, false)
-            .tip(tr("AI 提炼 EPUB 要点", "AI key points from this EPUB"), None)
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(r) = this.epub.as_mut() { r.toc_open = false; r.settings_open = false; }
-                cx.emit(EditorEvent::EpubExtract);
-            }));
+        let ai_btn = if tiny {
+            icon_chip(("epub-hdr-ai", eid), "ai", ai_open)
+                .tip(tr("AI 助手", "AI assistant"), None)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(r) = this.epub.as_mut() { r.toc_open = false; r.settings_open = false; }
+                    cx.emit(EditorEvent::EpubAiAssistant);
+                }))
+        } else {
+            labeled_icon_chip(("epub-hdr-ai", eid), "ai", if compact { tr("AI", "AI") } else { tr("AI 助手", "AI assistant") }, ai_open)
+                .tip(tr("AI 助手：打开完整 AI 助手面板（自动引用这本 EPUB）", "AI assistant: open the full assistant with this EPUB attached"), None)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(r) = this.epub.as_mut() { r.toc_open = false; r.settings_open = false; }
+                    cx.emit(EditorEvent::EpubAiAssistant);
+                }))
+        };
         let split = if tiny {
             icon_chip(("epub-hdr-split", eid), "view-grid", false)
                 .tip(tr("分屏记笔记", "Split note"), None)
@@ -706,14 +709,14 @@ impl Editor {
                     cx.emit(EditorEvent::EpubSplitNote);
                 }))
         };
-        let mode_btn = div().h(px(28.)).p(px(2.)).flex().gap(px(2.)).rounded(px(8.)).bg(pal.hover)
-            .child(div().id(("epub-hdr-single", eid)).h_full().px(px(7.)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer()
+        let mode_btn = div().id(("epub-hdr-mode", eid)).no_drag().h(px(28.)).p(px(2.)).flex().gap(px(2.)).rounded(px(8.)).bg(pal.hover)
+            .child(div().id(("epub-hdr-single", eid)).no_drag().h_full().px(px(7.)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer()
                 .text_size(px(11.)).line_height(px(15.))
                 .when(!double, |d| d.bg(pal.bg).shadow(theme::shadow_button()).text_color(pal.accent).font_weight(FontWeight::SEMIBOLD))
                 .when(double, move |d| d.text_color(pal.muted).hover(move |s| s.text_color(pal.text)))
                 .child(if tiny { tr("单", "1") } else { tr("单页", "Single") })
                 .on_click(cx.listener(|this, _, _, cx| this.save_epub_prefs(cx, |p| p.epub_double_page = false))))
-            .child(div().id(("epub-hdr-double", eid)).h_full().px(px(7.)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer()
+            .child(div().id(("epub-hdr-double", eid)).no_drag().h_full().px(px(7.)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer()
                 .text_size(px(11.)).line_height(px(15.))
                 .when(double, |d| d.bg(pal.bg).shadow(theme::shadow_button()).text_color(pal.accent).font_weight(FontWeight::SEMIBOLD))
                 .when(!double, move |d| d.text_color(pal.muted).hover(move |s| s.text_color(pal.text)))
@@ -746,7 +749,7 @@ impl Editor {
                 row = row.child(div().w(px(3.))).child(font_ctrl);
             }
         }
-        row = row.child(ai_sum).child(ai_ext).child(split);
+        row = row.child(ai_btn).child(split);
         if !tiny {
             row = row.child(div().w(px(2.)));
         }

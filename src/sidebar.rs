@@ -175,7 +175,7 @@ impl Workspace {
                     div().size(px(20.)).flex_none().flex().items_center().justify_center().mr(px(9.)).child(icon(
                         glyph,
                         ROW_ICON,
-                        Theme::icon(),
+                        Theme::primary_500(),
                     )),
                 )
                 .child(label)

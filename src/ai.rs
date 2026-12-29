@@ -668,36 +668,6 @@ impl Workspace {
         self.show_toast(tr("已替换整篇文档", "Document replaced"), cx);
     }
 
-    /// EPUB 阅读器: open the assistant panel and ask it to summarize or extract
-    /// the open EPUB. The book's text is attached as the current document.
-    pub(crate) fn epub_ai(&mut self, summarize: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editor.as_ref().is_some_and(|e| e.read(cx).epub_ai_text().is_some()) { return; }
-        if !self.ai_open {
-            self.ai_open = true;
-            self.comments_open = false;
-            self.excerpt_open = false;
-            self.ai_menu = None;
-            if self.ai_skills.is_none() { self.ai_skills = Some(load_skills()); }
-        }
-        self.ai_attach_doc = true;
-        let prompt = if summarize {
-            tr(
-                "请总结这本 EPUB 电子书的主要内容、章节脉络和核心观点，用清晰的要点列出。",
-                "Summarize this EPUB book: main content, chapter structure and core ideas, as clear bullet points.",
-            )
-        } else {
-            tr(
-                "请从这本 EPUB 电子书中提炼关键要点、金句和可行动的结论，按主题整理，方便我记入笔记。",
-                "Extract the key points, notable passages and actionable conclusions from this EPUB, organized by theme for my notes.",
-            )
-        };
-        self.ai_input.update(cx, |f, cx| f.set_text(prompt, cx));
-        let focus = self.ai_input.focus_handle(cx);
-        window.focus(&focus, cx);
-        self.ai_send(window, cx);
-        cx.notify();
-    }
-
     pub(crate) fn ai_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ai_busy { return }
         let text = self.ai_input.read(cx).text.trim().to_string();

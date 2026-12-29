@@ -48,10 +48,8 @@ pub enum EditorEvent {
     Leave,
     /// Esc while 版本历史 is open: back to the live document, then close.
     HistoryEscape,
-    /// EPUB 阅读器: ask the assistant to summarize the book.
-    EpubSummarize,
-    /// EPUB 阅读器: ask the assistant to extract key points for notes.
-    EpubExtract,
+    /// EPUB 阅读器: open the full AI assistant panel with this book attached.
+    EpubAiAssistant,
     /// EPUB 阅读器: open a note in a split pane beside the book.
     EpubSplitNote,
 }

@@ -1627,8 +1627,10 @@ impl Workspace {
                     let _ = self.store.set_catalogue(&id, *pinned);
                 }
             }
-            EditorEvent::EpubSummarize => self.epub_ai(true, window, cx),
-            EditorEvent::EpubExtract => self.epub_ai(false, window, cx),
+            EditorEvent::EpubAiAssistant => {
+                if !self.ai_open { self.ai_attach_doc = true; }
+                self.toggle_ai(window, cx);
+            },
             EditorEvent::EpubSplitNote => self.epub_split_note(window, cx),
         }
     }
@@ -2480,7 +2482,7 @@ impl Workspace {
             let side = self.sidebar_open && !self.narrow;
             let id = move |name: &str| if second { format!("{name}-2") } else { name.to_string() };
             let pal = crate::epub_theme::colors(&crate::settings::prefs());
-            let controls = ed.update(cx, |e, cx| e.epub_header_el(pane_w, window, cx));
+            let controls = ed.update(cx, |e, cx| e.epub_header_el(pane_w, self.ai_open, window, cx));
             let mut bar = div().id(id("top-bar")).relative().h(px(HEADER_H)).flex_none().flex().items_center()
                 .pr(px(crate::ui::header_right_inset()))
                 .pl(if side { px(18.) } else { px(theme::TRAFFIC_LIGHTS_W) })
