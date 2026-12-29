@@ -595,6 +595,11 @@ pub struct Workspace {
     /// 日历筛选的搜索框与「正则」开关.
     pub calendar_query: Entity<TextField>,
     pub calendar_regex: bool,
+    /// 阅读: the library's title filter, sort order and shelf filter.
+    pub reading_query: Entity<TextField>,
+    pub reading_sort: crate::reading::ReadingSort,
+    pub reading_sort_open: bool,
+    pub reading_recent_only: bool,
     pub review: crate::review::Review,
     pub settings_scroll: ScrollHandle,
     /// 回收站 rows, refreshed when the page opens or changes.
@@ -847,6 +852,13 @@ impl Workspace {
             f.placeholder_color = Theme::text_disabled();
             f
         });
+        let reading_query = cx.new(|cx| {
+            let mut f = TextField::new(crate::settings::tr("输入书名，进行筛选", "Filter by title"), cx);
+            f.size = 13.5;
+            f.line_height = 22.;
+            f.placeholder_color = Theme::text_disabled();
+            f
+        });
         let p = crate::settings::prefs();
         let ai_base_field = cx.new(|cx| {
             let mut f = TextField::new("https://api.openai.com/v1", cx);
@@ -1002,6 +1014,11 @@ impl Workspace {
             cx.subscribe(&settings_filter, |_, _, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { cx.notify(); }),
             cx.subscribe(&random_filter, |_, _, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { cx.notify(); }),
             cx.subscribe(&calendar_query, |_, _, ev: &TextFieldEvent, cx| if matches!(ev, TextFieldEvent::Changed) { cx.notify(); }),
+            cx.subscribe(&reading_query, |_, _, ev: &TextFieldEvent, cx| match ev {
+                TextFieldEvent::Changed => { cx.notify(); }
+                TextFieldEvent::Cancel => { cx.notify(); }
+                _ => {}
+            }),
             cx.subscribe(&ai_skill_filter, |w, _, ev: &TextFieldEvent, cx| match ev {
                 TextFieldEvent::Changed => cx.notify(),
                 // Escape in the search box closes the sheet rather than the panel.
@@ -1172,6 +1189,10 @@ impl Workspace {
             random_filter,
             calendar_query,
             calendar_regex: false,
+            reading_query,
+            reading_sort: Default::default(),
+            reading_sort_open: false,
+            reading_recent_only: false,
             ai_base_field,
             ai_model_field,
             ai_key_field,
@@ -2458,30 +2479,40 @@ impl Workspace {
             let ed = ed.clone();
             let side = self.sidebar_open && !self.narrow;
             let id = move |name: &str| if second { format!("{name}-2") } else { name.to_string() };
+            let pal = crate::epub_theme::colors(&crate::settings::prefs());
             let controls = ed.update(cx, |e, cx| e.epub_header_el(pane_w, window, cx));
             let mut bar = div().id(id("top-bar")).relative().h(px(HEADER_H)).flex_none().flex().items_center()
                 .pr(px(crate::ui::header_right_inset()))
                 .pl(if side { px(18.) } else { px(theme::TRAFFIC_LIGHTS_W) })
+                .bg(pal.bg).border_b_1().border_color(pal.line)
                 .title_bar()
                 .capture_any_mouse_down(cx.listener(move |w, _, _, cx| w.set_active_pane(second, cx)));
             if !side && !second {
                 bar = bar.child(
                     div().id("open-sidebar").no_drag().flex_none().ml(px(4.)).size(px(28.))
                         .flex().items_center().justify_center().rounded(px(8.)).cursor_pointer()
-                        .hover(|s| s.bg(Theme::fill_hover_strong()))
+                        .hover(move |s| s.bg(pal.hover))
                         .tip(crate::settings::tr("展开侧栏", "Show sidebar"), Some(crate::shortcuts::hint("workspace::ToggleSidebar", "⌘ + ]")))
-                        .child(icon("panel-left-open", 17., Theme::icon()))
+                        .child(icon("panel-left-open", 17., pal.text))
                         .on_click(cx.listener(|w, _, _, cx| { w.sidebar_open = true; cx.notify(); })),
                 );
             }
-            let reading_btn = div().id(id("epub-reading")).no_drag().flex_none().ml(px(4.)).size(px(28.))
-                .flex().items_center().justify_center().rounded(px(8.)).cursor_pointer()
-                .hover(|s| s.bg(Theme::fill_hover_strong()))
-                .tip(crate::settings::tr("阅读", "Reading"), None)
-                .child(icon("library-stack", 17., Theme::icon()))
+            let wide_brand = pane_w >= 980.;
+            let reading_btn = div().id(id("epub-reading")).no_drag().flex_none().ml(px(5.))
+                .flex().items_center().justify_center().rounded(px(7.)).cursor_pointer()
+                .hover(move |s| s.bg(pal.hover))
+                .tip(crate::settings::tr("返回阅读书库", "Back to the reading library"), None)
                 .on_click(cx.listener(|w, _, _, cx| w.show_view(View::Reading, cx)));
+            let reading_btn = if wide_brand {
+                reading_btn.px(px(5.)).h(px(30.)).gap(px(6.))
+                    .child(icon("library-stack", 19., pal.accent))
+                    .child(div().text_size(px(14.)).line_height(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.accent)
+                        .whitespace_nowrap().child(crate::settings::tr("阅读", "Reading")))
+            } else {
+                reading_btn.size(px(28.)).child(icon("library-stack", 17., pal.text))
+            };
             return bar.child(reading_btn)
-                .child(div().mx(px(4.)).flex_none().w(px(1.)).h(px(18.)).bg(Theme::line_divider()))
+                .child(div().mx(px(4.)).flex_none().w(px(1.)).h(px(18.)).bg(pal.line))
                 .child(controls)
                 .into_any_element();
         }

@@ -88,6 +88,7 @@ mod transfer;
 mod docx_export;
 mod bookmarks;
 mod epub;
+mod epub_theme;
 mod trash;
 mod tree;
 mod ui;

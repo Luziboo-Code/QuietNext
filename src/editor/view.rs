@@ -329,6 +329,8 @@ pub struct Editor {
     pub table_file: bool,
     /// EPUB 阅读器: Some while an EPUB is open in place of the note page.
     pub epub: Option<super::epub::EpubReader>,
+    /// Width of the pane the EPUB reader is rendered in (set by the header).
+    pub(super) epub_pane_w: f32,
     pub(super) btn: super::button::BtnUi,
     pub(super) rm: super::reminder::RmUi,
     pub(super) file: super::file::FileUi,
@@ -581,6 +583,7 @@ impl Editor {
             datatables: Default::default(),
             table_file: false,
             epub: None,
+            epub_pane_w: 0.,
             btn,
             rm,
             _subs: subs,
