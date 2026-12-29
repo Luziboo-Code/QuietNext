@@ -80,7 +80,7 @@ impl EpubReader {
 fn toc_index_at(toc: &[TocEntry], chapter: usize, start: usize) -> Option<usize> {
     toc.iter().enumerate()
         .filter(|(_, t)| t.chapter == chapter && t.start <= start)
-        .last()
+        .next_back()
         .map(|(i, _)| i)
 }
 

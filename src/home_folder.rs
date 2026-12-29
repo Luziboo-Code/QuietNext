@@ -252,7 +252,9 @@ fn glass(o: Point<Pixels>, p: &Pose, window: &mut Window) {
 
 impl Workspace {
     fn folder_papers(&self, id: &str, front: Option<&String>) -> (Vec<Entry>, usize) {
-        let n = self.entries.iter().filter(|e| e.meta.parent.as_deref() == Some(id)).count();
+        let n = self.entries.iter()
+            .filter(|e| e.meta.parent.as_deref() == Some(id) && e.meta.kind != crate::store::DocKind::Epub)
+            .count();
         // Papers stand for documents. A folder drawn as a paper reads as a note
         // with the folder's name on it, so only documents are painted — but a
         // folder usually holds folders for a while before a document appears,
@@ -274,7 +276,8 @@ impl Workspace {
         if depth > 32 {
             return;
         }
-        for e in self.entries.iter().filter(|e| e.meta.parent.as_deref() == Some(id)) {
+        for e in self.entries.iter()
+            .filter(|e| e.meta.parent.as_deref() == Some(id) && e.meta.kind != crate::store::DocKind::Epub) {
             if e.meta.folder.is_some() {
                 self.documents_below(&e.id, out, depth + 1);
             } else {
