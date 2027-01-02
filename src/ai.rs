@@ -242,6 +242,55 @@ pub struct PickRow {
     pub picked: bool,
 }
 
+/// Keep every bookmark card from the old document when an AI rewrite replaces
+/// the body. Markdown cannot express a `Bookmark` block (URL, description and
+/// cover thumbnail), so without this the cards would be lost. The preserved
+/// cards are placed before the new body in their original order; a bookmark
+/// whose URL is already present in the new body is not duplicated.
+pub(crate) fn preserve_bookmarks(old_blocks: &[crate::model::Block], mut new_blocks: Vec<crate::model::Block>) -> Vec<crate::model::Block> {
+    use crate::model::BlockKind;
+    fn key(bm: &crate::model::Bookmark) -> String {
+        let url = bm.url.trim();
+        if url.is_empty() {
+            format!("title:{}", bm.title.trim())
+        } else {
+            format!("url:{url}")
+        }
+    }
+    fn collect_keys(blocks: &[crate::model::Block], out: &mut std::collections::HashSet<String>) {
+        for b in blocks {
+            if let BlockKind::Bookmark(bm) = &b.kind {
+                out.insert(key(bm));
+            }
+            collect_keys(&b.children, out);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    collect_keys(&new_blocks, &mut seen);
+    let mut kept = Vec::new();
+    fn collect_keep(
+        blocks: &[crate::model::Block],
+        seen: &mut std::collections::HashSet<String>,
+        kept: &mut Vec<crate::model::Block>,
+    ) {
+        for b in blocks {
+            if let BlockKind::Bookmark(bm) = &b.kind
+                && !(bm.url.trim().is_empty() && bm.title.trim().is_empty())
+                && seen.insert(key(bm))
+            {
+                kept.push(b.fresh_ids());
+            }
+            collect_keep(&b.children, seen, kept);
+        }
+    }
+    collect_keep(old_blocks, &mut seen, &mut kept);
+    if !kept.is_empty() {
+        kept.append(&mut new_blocks);
+        return kept;
+    }
+    new_blocks
+}
+
 /// 日历 AI: put the events the reply at `index` proposed on the calendar.
 impl Workspace {
     /// 引用文档: write each rewritten document back to the note it came from.
@@ -881,7 +930,11 @@ impl Workspace {
     fn replace_doc_body(&mut self, id: &str, markdown: &str) -> anyhow::Result<()> {
         let old = self.store.load(id)?;
         let mut doc = crate::markdown::parse_file(markdown, "", None);
-        doc.title = old.title;
+        doc.title = old.title.clone();
+        doc.icon = old.icon.clone();
+        doc.cover = old.cover.clone();
+        doc.numbering = old.numbering.clone();
+        doc.blocks = preserve_bookmarks(&old.blocks, doc.blocks);
         self.store.save(id, &doc)?;
         Ok(())
     }
@@ -1391,6 +1444,38 @@ mod tests {
         assert_eq!(out[0].1, "新的正文");
         assert!(super::docs_in_reply("普通的回答，没有 JSON。").is_empty());
         assert!(super::docs_in_reply(r#"{"events":[{"title":"x","date":"2026-01-01"}]}"#).is_empty());
+    }
+
+    /// AI 整理文档并替换正文时必须保留原有书签卡片（含封面缩略图），也不能重复。
+    #[test]
+    fn ai_rewrite_keeps_bookmark_cards() {
+        use crate::model::{Block, BlockKind, Bookmark, RichText};
+        let bookmark = Block::new(
+            BlockKind::Bookmark(Bookmark {
+                url: "https://www.bilibili.com/video/BV1GJ411x7h7".into(),
+                title: "示例视频".into(),
+                description: "哔哩哔哩 · 视频来源".into(),
+                thumbnail: ".assets/bookmarks/cover.jpg".into(),
+            }),
+            RichText::default(),
+        );
+        let old = vec![bookmark.clone(), Block::text("旧正文")];
+        let new = crate::paste::markdown_to_blocks("## 整理后的标题\n\n旧正文整理结果", crate::paste::Off::default());
+        let merged = super::preserve_bookmarks(&old, new);
+        let bookmarks: Vec<&BlockKind> = merged.iter().map(|b| &b.kind).filter(|k| matches!(k, BlockKind::Bookmark(_))).collect();
+        assert_eq!(bookmarks.len(), 1);
+        let BlockKind::Bookmark(bm) = bookmarks[0] else { unreachable!() };
+        assert_eq!(bm.thumbnail, ".assets/bookmarks/cover.jpg");
+        assert_eq!(bm.url, "https://www.bilibili.com/video/BV1GJ411x7h7");
+        assert!(matches!(&merged[0].kind, BlockKind::Bookmark(_)), "the bookmark stays at the top");
+        assert!(merged.iter().any(|b| matches!(&b.kind, BlockKind::Heading { .. })));
+        // Rewriting again with the bookmark already present does not duplicate it.
+        let again = super::preserve_bookmarks(&old, merged);
+        assert_eq!(again.iter().filter(|b| matches!(b.kind, BlockKind::Bookmark(_))).count(), 1);
+        // Empty/plain replacement still keeps the bookmark before the fallback paragraph.
+        let plain = super::preserve_bookmarks(&old, vec![Block::text("只有正文")]);
+        assert!(matches!(&plain[0].kind, BlockKind::Bookmark(_)));
+        assert!(matches!(&plain[1].kind, BlockKind::Text));
     }
 
     /// 日历 AI reads the events out of a reply however it is wrapped, and drops

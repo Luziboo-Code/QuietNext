@@ -810,17 +810,18 @@ impl Editor {
     }
 
     /// AI 助手 › 替换整篇文档: `markdown` replaces every body block, the title
-    /// kept. One undo step; the caret goes to the top of the new text.
+    /// kept, and the old bookmarks (with their cover thumbnails) stay at the
+    /// top. One undo step; the caret goes to the top of the new text.
     pub fn replace_body_with_markdown(&mut self, markdown: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.hover = None;
         self.core.clear_block_sel();
-        let blocks = crate::paste::markdown_to_blocks(markdown, crate::paste::Off::default());
+        let mut blocks = crate::paste::markdown_to_blocks(markdown, crate::paste::Off::default());
         if blocks.is_empty() {
-            self.core.replace_body(vec![crate::model::Block::text(markdown)]);
-        } else {
-            self.core.replace_body(blocks);
+            blocks = vec![crate::model::Block::text(markdown)];
         }
+        let blocks = crate::ai::preserve_bookmarks(&self.core.doc.blocks, blocks);
+        self.core.replace_body(blocks);
         self.changed(window, cx);
     }
 
