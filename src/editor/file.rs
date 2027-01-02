@@ -512,30 +512,24 @@ impl R<'_> {
                         .absolute()
                         .inset_0()
                 });
-                let ok = pl.is_some() || p.is_file();
+                let ok = pl.is_some();
                 let title = div()
                     .min_h(px(30.))
                     .mb(px(2.))
                     .flex()
                     .items_center()
                     .child(div().flex_1().min_w_0().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).text_ellipsis().whitespace_nowrap().overflow_hidden().child(f.name.clone()))
-                    .child(div().ml(px(8.)).flex_none().text_size(px(12.)).text_color(Theme::text_caption()).child(if let Some(pl) = pl.as_ref() {
-                        format!("{} / {}", clock(pl.time()), clock(pl.duration()))
-                    } else if ok {
-                        crate::settings::tr("点击播放", "Play").to_string()
-                    } else {
-                        crate::settings::text("无法播放").to_string()
-                    }));
+                    .child(div().ml(px(8.)).flex_none().text_size(px(12.)).text_color(Theme::text_caption()).child(if ok { format!("{} / {}", clock(t), clock(d)) } else { crate::settings::text("无法播放").into() }));
                 let icon_c = if ok { Theme::icon() } else { Theme::text_disabled() };
                 let play = shell_btn((if playing { "file-pause" } else { "file-play" }, id.0))
                     .tip_above(if playing { crate::settings::text("暂停") } else { crate::settings::text("播放") }, None)
                     .child(icon(if playing { "pause-filled" } else { "play-filled" }, 18., icon_c))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |e, _, window, cx| {
+                        cx.listener(move |e, _, _window, cx| {
                             cx.stop_propagation();
-                            window.prevent_default();
-                            e.toggle_audio(id, window, cx);
+                            _window.prevent_default();
+                            e.toggle_audio(id, cx);
                         }),
                     );
                 let muted = ed.file.muted;
@@ -821,7 +815,7 @@ impl Editor {
         self.file.player(&local_path(f)?)
     }
 
-    fn toggle_audio(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_audio(&mut self, id: BlockId, cx: &mut Context<Self>) {
         if let Some(pl) = self.audio_player(id) {
             if pl.playing() {
                 pl.pause();
@@ -837,20 +831,7 @@ impl Editor {
             }
             return cx.notify();
         }
-        let Some(BlockKind::File(f)) = self.core.kind_of(id).cloned() else { return self.toast(crate::settings::text("无法播放该音频"), cx) };
-        let Some(path) = local_path(&f) else { return self.toast(crate::settings::text("文件不存在"), cx) };
-        self.play_media_audio(path, f.name, window, cx);
-    }
-
-    /// Play a local audio attachment in the native player window.
-    pub(super) fn play_media_audio(&mut self, path: PathBuf, title: String, window: &mut Window, cx: &mut Context<Self>) {
-        let parent = crate::printing::parent_of(window);
-        let req = crate::media::MediaRequest::Audio { path, title };
-        cx.spawn_in(window, async move |this, cx| {
-            if let Err(e) = crate::media::play(req, parent, cx).await {
-                let _ = this.update(cx, |ed, cx| ed.toast(&e, cx));
-            }
-        }).detach();
+        self.toast(crate::settings::text("无法播放该音频"), cx);
     }
 
     /// Play a remote video attachment (Bilibili embed) in the native player window.
@@ -1251,7 +1232,99 @@ mod player {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Windows inline audio player: the system `MediaPlayer` (WinRT) plays the
+/// attachment directly from the document's player bar — no popup window.
+#[cfg(target_os = "windows")]
+mod player {
+    use std::path::Path;
+    use windows::core::{HSTRING, Interface as _};
+    use windows::Foundation::{TimeSpan, Uri};
+    use windows::Media::Core::MediaSource;
+    use windows::Media::Playback::{IMediaPlaybackSource, MediaPlaybackSession, MediaPlaybackState, MediaPlayer};
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+
+    const TICKS_PER_SECOND: f64 = 10_000_000.;
+
+    pub struct Player {
+        inner: MediaPlayer,
+        session: MediaPlaybackSession,
+    }
+
+    fn file_uri(path: &Path) -> String {
+        let mut url = String::from("file:///");
+        for b in path.to_string_lossy().replace('\\', "/").bytes() {
+            if b.is_ascii_alphanumeric() || b"/:-_.~".contains(&b) {
+                url.push(b as char);
+            } else {
+                url.push_str(&format!("%{b:02X}"));
+            }
+        }
+        url
+    }
+
+    impl Player {
+        pub fn open(path: &Path) -> Option<Self> {
+            unsafe {
+                // The UI thread may already live in an STA; RPC_E_CHANGED_MODE
+                // is fine because the apartment exists either way.
+                let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            }
+            let inner = MediaPlayer::new().ok()?;
+            let _ = inner.SetAutoPlay(false);
+            let uri = Uri::CreateUri(&HSTRING::from(file_uri(path))).ok()?;
+            let source = MediaSource::CreateFromUri(&uri).ok()?;
+            let playback_source: IMediaPlaybackSource = source.cast().ok()?;
+            inner.SetSource(&playback_source).ok()?;
+            let session = inner.PlaybackSession().ok()?;
+            let _ = inner.SetVolume(1.);
+            Some(Player { inner, session })
+        }
+
+        pub fn play(&self) {
+            let state = self.session.PlaybackState().unwrap_or(MediaPlaybackState::None);
+            let d = self.duration();
+            let at_end = d > 0. && self.time() >= d - 0.2;
+            if state == MediaPlaybackState::None || at_end {
+                let _ = self.session.SetPosition(TimeSpan { Duration: 0 });
+            }
+            let _ = self.inner.Play();
+        }
+
+        pub fn pause(&self) {
+            let _ = self.inner.Pause();
+        }
+
+        pub fn playing(&self) -> bool {
+            self.session.PlaybackState().map(|s| s == MediaPlaybackState::Playing).unwrap_or(false)
+        }
+
+        pub fn time(&self) -> f64 {
+            self.session.Position().map(|t| t.Duration as f64 / TICKS_PER_SECOND).unwrap_or(0.).max(0.)
+        }
+
+        pub fn seek(&self, t: f64) {
+            let ticks = (t.max(0.) * TICKS_PER_SECOND) as i64;
+            let _ = self.session.SetPosition(TimeSpan { Duration: ticks });
+        }
+
+        pub fn duration(&self) -> f64 {
+            self.session.NaturalDuration().map(|t| t.Duration as f64 / TICKS_PER_SECOND).unwrap_or(0.).max(0.)
+        }
+
+        pub fn set_volume(&self, v: f32) {
+            let _ = self.inner.SetVolume(v.clamp(0., 1.) as f64);
+        }
+    }
+
+    impl Drop for Player {
+        fn drop(&mut self) {
+            let _ = self.inner.Pause();
+            let _ = self.inner.Close();
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod player {
     use std::path::Path;
 

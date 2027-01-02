@@ -1,26 +1,22 @@
-//! Media playback window: a small native player for remote Bilibili videos and
-//! local audio attachments. Windows uses an embedded WebView2 (HTML5
-//! `<iframe>`/`<audio>`); other platforms hand the URL or file to the system
-//! player.
+//! Remote video playback window: a native player for Bilibili video links.
+//! Local audio plays inline in the document with the system media player.
+//! Windows uses an embedded WebView2 (HTML5 `<iframe>`/`<video>`); other
+//! platforms hand the URL to the default browser.
 
 #[derive(Clone, Debug)]
 pub enum MediaRequest {
     Video { url: String, title: String },
-    Audio { path: std::path::PathBuf, title: String },
 }
 
 #[cfg(not(target_os = "windows"))]
 pub async fn play(request: MediaRequest, _parent: usize, _cx: &mut gpui::AsyncApp) -> Result<(), String> {
-    let target = match request {
-        MediaRequest::Video { url, .. } => url,
-        MediaRequest::Audio { path, .. } => path.to_string_lossy().into_owned(),
-    };
+    let MediaRequest::Video { url: .. } = request;
     let mut cmd = if cfg!(target_os = "macos") {
         std::process::Command::new("open")
     } else {
         std::process::Command::new("xdg-open")
     };
-    cmd.arg(target).spawn().map_err(|e| format!("{}: {e}", crate::settings::tr("无法打开播放器", "Could not open the player")))?;
+    cmd.arg(url).spawn().map_err(|e| format!("{}: {e}", crate::settings::tr("无法打开播放器", "Could not open the player")))?;
     Ok(())
 }
 
@@ -91,56 +87,23 @@ mod webview {
         s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
     }
 
-    fn file_url(path: &std::path::Path) -> String {
-        let mut url = String::from("file:///");
-        for b in path.to_string_lossy().replace('\\', "/").bytes() {
-            if b.is_ascii_alphanumeric() || b"/:-_.~".contains(&b) {
-                url.push(b as char);
-            } else {
-                url.push_str(&format!("%{b:02X}"));
-            }
-        }
-        url
-    }
-
     fn page_html(req: &MediaRequest) -> String {
-        let (title, body) = match req {
-            MediaRequest::Video { url, title } => {
-                let lower = url.to_ascii_lowercase();
-                let media = if [".mp4", ".webm", ".mov", ".m4v"].iter().any(|e| lower.contains(e)) {
-                    format!("<video controls autoplay playsinline src=\"{}\"></video>", html_escape(url))
-                } else {
-                    format!(
-                        "<iframe src=\"{}\" allow=\"autoplay; fullscreen; encrypted-media; picture-in-picture\" allowfullscreen frameborder=\"0\"></iframe>",
-                        html_escape(url)
-                    )
-                };
-                (title.clone(), media)
-            }
-            MediaRequest::Audio { path, title } => {
-                let url = file_url(path);
-                (
-                    title.clone(),
-                    format!(
-                        "<div class=\"t\">{}</div><audio controls autoplay src=\"{}\"></audio>",
-                        html_escape(title),
-                        html_escape(&url)
-                    ),
-                )
-            }
+        let MediaRequest::Video { url, title } = req;
+        let lower = url.to_ascii_lowercase();
+        let media = if [".mp4", ".webm", ".mov", ".m4v"].iter().any(|e| lower.contains(e)) {
+            format!("<video controls autoplay playsinline src=\"{}\"></video>", html_escape(url))
+        } else {
+            format!(
+                "<iframe src=\"{}\" allow=\"autoplay; fullscreen; encrypted-media; picture-in-picture\" allowfullscreen frameborder=\"0\"></iframe>",
+                html_escape(url)
+            )
         };
-        let audio = matches!(req, MediaRequest::Audio { .. });
         format!(
             "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title><style>\
              html,body{{margin:0;width:100%;height:100%;background:#0c0d10;overflow:hidden}}\
              iframe,video{{border:0;width:100%;height:100%;display:block;background:#000}}\
-             body.audio{{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;color:#e8eaed;font-family:system-ui,'Microsoft YaHei',sans-serif}}\
-             body.audio .t{{width:100%;max-width:440px;margin-bottom:12px;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}\
-             audio{{width:100%;max-width:440px;outline:none}}\
-             </style></head><body class=\"{}\">{}</body></html>",
-            html_escape(&title),
-            if audio { "audio" } else { "video" },
-            body
+             </style></head><body>{}</body></html>",
+            html_escape(title), media
         )
     }
 
@@ -214,11 +177,8 @@ mod webview {
     }
 
     pub async fn play(req: MediaRequest, parent: usize, cx: &mut gpui::AsyncApp) -> Result<(), String> {
-        let audio = matches!(req, MediaRequest::Audio { .. });
-        let title = match &req {
-            MediaRequest::Video { title, .. } => format!("{title} · QuietNext"),
-            MediaRequest::Audio { title, .. } => format!("{title} · QuietNext"),
-        };
+        let MediaRequest::Video { title, .. } = &req;
+        let title = format!("{title} · QuietNext");
         // Close an earlier player window, keeping at most one open.
         let old = SESSION.with(|s| s.borrow_mut().take());
         if let Some(ses) = old {
@@ -229,8 +189,7 @@ mod webview {
                 unsafe { let _ = DestroyWindow(HWND(ses.hwnd as *mut std::ffi::c_void)); }
             }
         }
-        let (cw, ch) = if audio { (480, 140) } else { (960, 580) };
-        let hwnd = create_window(parent, &title, cw, ch)?;
+        let hwnd = create_window(parent, &title, 960, 580)?;
         SESSION.with(|s| *s.borrow_mut() = Some(Session { hwnd: hwnd.0 as isize, controller: None }));
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -298,14 +257,7 @@ mod webview {
         unsafe { let _ = controller.SetIsVisible(true); }
         let web = unsafe { controller.CoreWebView2().map_err(|_| missing())? };
         let html = page_html(req);
-        if matches!(req, MediaRequest::Audio { .. }) {
-            // A real file:// page so the local audio file is same-origin readable.
-            let page = fdl_core::vfs::temp_dir().join(format!("quietnext-media-{}.html", std::process::id()));
-            std::fs::write(&page, html).map_err(|e| format!("{}: {e}", crate::settings::tr("无法创建播放页面", "Could not create the playback page")))?;
-            unsafe { web.Navigate(&HSTRING::from(file_url(&page))).map_err(|e| e.to_string())?; }
-        } else {
-            unsafe { let _ = web.NavigateToString(&HSTRING::from(html)); }
-        }
+        unsafe { let _ = web.NavigateToString(&HSTRING::from(html)); }
         Ok(())
     }
 }
