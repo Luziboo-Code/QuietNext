@@ -323,6 +323,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
             url: e.attr("href").unwrap_or_default().to_string(),
             title: e.attr("title").unwrap_or_default().to_string(),
             description: e.attr("description").unwrap_or_default().to_string(),
+            thumbnail: e.attr("thumbnail").unwrap_or_default().to_string(),
         }), RichText::default()),
         "figure" if figure_source(e).is_some() => {
             let view = if e.attr("view-type").is_some_and(|v| v.eq_ignore_ascii_case("preview")) { FileView::Preview } else { FileView::Card };
@@ -525,7 +526,7 @@ fn figure_source(e: &Element) -> Option<&Element> {
 }
 
 fn file_of(e: &Element, view: FileView) -> FileBlock {
-    let (src_kind, src) = ["path", "token"]
+    let (src_kind, src) = ["path", "token", "url"]
         .iter()
         .find_map(|k| e.attr(k).map(|v| (k.to_string(), v.to_string())))
         .unwrap_or(("path".into(), String::new()));
@@ -533,12 +534,13 @@ fn file_of(e: &Element, view: FileView) -> FileBlock {
         // A local path names itself.
         if src_kind == "path" { src.rsplit('/').next().unwrap_or_default().to_string() } else { String::new() }
     });
-    FileBlock { src_kind, src, name, view }
+    FileBlock { src_kind, src, name, view, poster: e.attr("poster").unwrap_or_default().to_string() }
 }
 
 fn source_xml(f: &FileBlock) -> String {
-    let kind = if f.src_kind == "token" { "token" } else { "path" };
-    format!("<source {kind}=\"{}\" name=\"{}\"/>", esc_attr(&f.src), esc_attr(&f.name))
+    let kind = if f.src_kind == "token" { "token" } else if f.src_kind == "url" { "url" } else { "path" };
+    let poster = if f.poster.is_empty() { String::new() } else { format!(" poster=\"{}\"", esc_attr(&f.poster)) };
+    format!("<source {kind}=\"{}\" name=\"{}\"{poster}/>", esc_attr(&f.src), esc_attr(&f.name))
 }
 
 /// An inline object of `kind`, with its canonical element.
@@ -942,6 +944,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             s.push_str(&format!("<bookmark href=\"{}\"", esc_attr(&b.url)));
             if !b.title.is_empty() { s.push_str(&format!(" title=\"{}\"", esc_attr(&b.title))); }
             if !b.description.is_empty() { s.push_str(&format!(" description=\"{}\"", esc_attr(&b.description))); }
+            if !b.thumbnail.is_empty() { s.push_str(&format!(" thumbnail=\"{}\"", esc_attr(&b.thumbnail))); }
             s.push_str("/>\n");
         }
         BlockKind::Image { src_kind, src, width, height, caption, crop } => {
@@ -1404,6 +1407,17 @@ mod tests {
         let doc = parse("<title>T</title><source path=\"/x/y.mp4\"/>").unwrap();
         let BlockKind::File(f) = &doc.blocks[0].kind else { panic!("file expected") };
         assert_eq!((f.name.as_str(), f.view), ("y.mp4", FileView::Card));
+    }
+
+    #[test]
+    fn bookmark_cover_and_remote_video_keep_their_attributes() {
+        let x = "<title></title>\n<bookmark href=\"https://www.bilibili.com/video/BV1GJ411x7h7\" title=\"示例视频\" description=\"哔哩哔哩 · 视频来源\" thumbnail=\".assets/bookmarks/a.jpg\"/>\n<figure view-type=\"Preview\"><source url=\"https://player.bilibili.com/player.html?bvid=BV1GJ411x7h7&amp;cid=1\" name=\"示例视频\" poster=\".assets/bookmarks/a.jpg\"/></figure>\n";
+        let doc = parse(x).unwrap();
+        let bookmark = doc.blocks.iter().find_map(|b| match &b.kind { BlockKind::Bookmark(bm) => Some(bm), _ => None }).unwrap();
+        assert_eq!(bookmark.thumbnail, ".assets/bookmarks/a.jpg");
+        let file = doc.blocks.iter().find_map(|b| match &b.kind { BlockKind::File(f) => Some(f), _ => None }).unwrap();
+        assert_eq!((file.src_kind.as_str(), file.view, file.poster.as_str()), ("url", FileView::Preview, ".assets/bookmarks/a.jpg"));
+        assert_eq!(serialize(&doc), x);
     }
 
     /// Every block kind, in the canonical saved form: loading and saving it changes nothing.

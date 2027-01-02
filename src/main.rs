@@ -90,6 +90,7 @@ mod bookmarks;
 mod epub;
 mod epub_theme;
 mod extensions;
+mod media;
 mod xiangqi;
 mod trash;
 mod tree;

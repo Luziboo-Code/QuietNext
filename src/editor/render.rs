@@ -111,8 +111,8 @@ fn hash_block(b: &Block, orders: &rustc_hash::FxHashMap<BlockId, String>, h: &mu
             (src, width.map(f32::to_bits), height.map(f32::to_bits), caption.as_ref().map(String::len), crop.map(|c| c.map(f32::to_bits))).hash(h)
         }
         BlockKind::Column { ratio } => ratio.to_bits().hash(h),
-        BlockKind::File(f) => (&f.src, &f.name, f.view).hash(h),
-        BlockKind::Bookmark(b) => (&b.url, &b.title, &b.description).hash(h),
+        BlockKind::File(f) => (&f.src, &f.name, f.view, &f.poster).hash(h),
+            BlockKind::Bookmark(b) => (&b.url, &b.title, &b.description, &b.thumbnail).hash(h),
         BlockKind::Board(bd) => bd.height.to_bits().hash(h),
         BlockKind::DataTable(t) => (&t.src, t.height.to_bits()).hash(h),
         BlockKind::Table(t) => {

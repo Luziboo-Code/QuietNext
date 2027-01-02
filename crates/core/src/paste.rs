@@ -1119,7 +1119,7 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
         // is an attachment written by our own Markdown save: it comes back as
         // a file card, not as a link to retype.
         if off.file && let Some((name, src, view)) = file_link_line(body) {
-            let f = crate::model::FileBlock { src_kind: "path".into(), src: decode_local(src), name: name.to_string(), view };
+            let f = crate::model::FileBlock { src_kind: "path".into(), src: decode_local(src), name: name.to_string(), view, poster: String::new() };
             out.push(Block::new(BlockKind::File(f), RichText::default()));
             i += 1;
             continue;

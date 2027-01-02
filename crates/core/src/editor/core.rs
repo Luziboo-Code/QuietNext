@@ -685,7 +685,12 @@ impl Core {
             out.extend(doc.cover.as_ref().map(|c| c.src.clone()));
             doc.for_each_block(|b| {
                 match &b.kind {
-                    BlockKind::Image { src, .. } | BlockKind::File(FileBlock { src, .. }) => out.push(src.clone()),
+                    BlockKind::Image { src, .. } => out.push(src.clone()),
+                    BlockKind::File(FileBlock { src_kind, src, poster, .. }) => {
+                        if src_kind == "path" { out.push(src.clone()); }
+                        if src_kind == "url" && !poster.is_empty() { out.push(poster.clone()); }
+                    }
+                    BlockKind::Bookmark(b) if !b.thumbnail.is_empty() => out.push(b.thumbnail.clone()),
                     BlockKind::DataTable(t) => out.push(t.src.clone()),
                     _ => {}
                 }

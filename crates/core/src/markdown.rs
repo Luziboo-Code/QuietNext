@@ -215,10 +215,14 @@ impl Writer<'_> {
             BlockKind::DataTable(t) => crate::table::block_markdown(&self.opts.library_root.map(Path::to_path_buf).unwrap_or_else(crate::store::Store::root_dir), t),
             // The view is part of the attachment: Markdown has nowhere else to
             // keep it, so 预览视图 survives a save as a `"preview"` link title.
-            BlockKind::File(f) => self.file_link(f).map(|url| {
-                let title = match f.view { FileView::Preview => " \"preview\"", FileView::Card => "" };
-                format!("[{}]({url}{title})", escape(&f.name))
-            }).unwrap_or_else(|| escape(&f.name)),
+            BlockKind::File(f) => if f.src_kind == "url" {
+                format!("[{}]({})", escape(&f.name), f.src.replace(' ', "%20"))
+            } else {
+                self.file_link(f).map(|url| {
+                    let title = match f.view { FileView::Preview => " \"preview\"", FileView::Card => "" };
+                    format!("[{}]({url}{title})", escape(&f.name))
+                }).unwrap_or_else(|| escape(&f.name))
+            },
             BlockKind::Bookmark(b) => {
                 let label = if b.title.is_empty() { &b.url } else { &b.title };
                 format!("[{}]({})", escape(label), b.url.replace(' ', "%20"))
@@ -954,7 +958,7 @@ mod tests {
         let root = crate::vfs::temp_dir().join(format!("quiet-export-{}", uuid::Uuid::new_v4()));
         crate::vfs::create_dir_all(root.join("assets")).unwrap();
         crate::vfs::write(root.join("assets/report (1).pdf"), b"pdf").unwrap();
-        let file = FileBlock { src_kind: "path".into(), src: "assets/report (1).pdf".into(), name: "Report [1]".into(), view: FileView::Card };
+        let file = FileBlock { src_kind: "path".into(), src: "assets/report (1).pdf".into(), name: "Report [1]".into(), view: FileView::Card, poster: String::new() };
         let mut text = RichText::plain("before ");
         text.push("\u{fffc}", Marks { inline: Some(crate::docxml::to_inline(InlineKind::File(file))), ..Default::default() });
         text.push(" after", Marks::default());
@@ -977,7 +981,7 @@ mod tests {
         crate::vfs::create_dir_all(root.join(".assets/files")).unwrap();
         crate::vfs::write(root.join(".assets/files/a.pdf"), b"pdf").unwrap();
         for view in [FileView::Card, FileView::Preview] {
-            let f = FileBlock { src_kind: "path".into(), src: ".assets/files/a.pdf".into(), name: "a.pdf".into(), view };
+            let f = FileBlock { src_kind: "path".into(), src: ".assets/files/a.pdf".into(), name: "a.pdf".into(), view, poster: String::new() };
             let doc = Document {
                 blocks: vec![
                     Block::new(BlockKind::Text, RichText::plain("before")),
@@ -1007,7 +1011,7 @@ mod tests {
         let name = "鑫恒盈（A款）-利益演示器-保护版(Crack） - Copy.xlsx";
         crate::vfs::create_dir_all(root.join(dir)).unwrap();
         crate::vfs::write(root.join(dir).join(name), b"xlsx").unwrap();
-        let f = FileBlock { src_kind: "path".into(), src: format!("{dir}/{name}"), name: name.into(), view: FileView::Preview };
+        let f = FileBlock { src_kind: "path".into(), src: format!("{dir}/{name}"), name: name.into(), view: FileView::Preview, poster: String::new() };
         let doc = Document { blocks: vec![Block::new(BlockKind::File(f), RichText::default())], ..Default::default() };
         let out = write_file(&doc, "", None);
         assert!(out.contains("%28Crack") && out.contains("%20-%20Copy"), "{out}");

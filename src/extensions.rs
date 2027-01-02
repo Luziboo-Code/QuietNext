@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 pub const EXTENSION_FORMAT: u32 = 1;
 pub const EXTENSION_ABI: u32 = 1;
 pub const DEFAULT_ID: &str = "quietnext.xiangqi";
-const DEFAULT_BYTES: &[u8] = include_bytes!("../extensions/xiangqi/dist/QuietNext-Xiangqi-1.0.0.qxext");
+const DEFAULT_BYTES: &[u8] = include_bytes!("../extensions/xiangqi/dist/QuietNext-Xiangqi-1.1.0.qxext");
 
 fn default_abi() -> u32 { EXTENSION_ABI }
 fn default_icon() -> String { "view-grid".into() }
@@ -120,6 +120,18 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<ExtensionManifest, String> {
 
 fn safe_file_part(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect()
+}
+
+/// A package entry path as a relative path that cannot escape the cache folder.
+fn safe_asset_rel(name: &str) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in Path::new(name).components() {
+        match part {
+            std::path::Component::Normal(p) => out.push(p),
+            _ => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
 }
 
 pub struct ExtensionHost {
@@ -240,21 +252,46 @@ impl ExtensionHost {
             };
             let bytes = std::fs::read(&ext.path).map_err(|e| format!("读取扩展包失败：{e}"))?;
             let zip = Zip::open(&bytes).map_err(|e| format!("扩展包损坏：{e}"))?;
-            let lib_bytes = zip.get(&lib_rel).ok_or_else(|| format!("扩展包缺少运行库：{lib_rel}"))?;
+            if zip.get(&lib_rel).is_none() {
+                return Err(format!("扩展包缺少运行库：{lib_rel}"));
+            }
             let hash = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                lib_bytes.hash(&mut h);
+                bytes.hash(&mut h);
                 h.finish()
             };
-            let lib_name = Path::new(&lib_rel).file_name().and_then(|n| n.to_str()).unwrap_or("extension.dll");
             let out_dir = cache_dir().join(safe_file_part(id)).join(format!("{hash:016x}"));
             std::fs::create_dir_all(&out_dir).map_err(|e| format!("无法创建扩展缓存目录：{e}"))?;
-            let lib_path = out_dir.join(lib_name);
-            if !lib_path.exists() {
-                std::fs::write(&lib_path, &lib_bytes).map_err(|e| format!("写出扩展运行库失败：{e}"))?;
+            // Write the library and every bundled asset (engine binaries, NNUE
+            // weights, licenses …) into the cache folder. No code runs here.
+            for name in zip.entry_names() {
+                if name.ends_with('/') { continue }
+                let Some(rel) = safe_asset_rel(&name) else { continue };
+                let Some(data) = zip.get(&name) else { continue };
+                let dest = out_dir.join(&rel);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("无法创建扩展资源目录：{e}"))?;
+                }
+                let fresh = std::fs::metadata(&dest).map(|m| m.len() != data.len() as u64 || !m.is_file()).unwrap_or(true);
+                if fresh {
+                    std::fs::write(&dest, &data).map_err(|e| format!("写出扩展资源失败：{e}"))?;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+                }
             }
+            let lib_path = out_dir.join(safe_asset_rel(&lib_rel).ok_or_else(|| "扩展运行库路径无效".to_string())?);
             let loaded = LoadedExtension::open(&lib_path)?;
+            // Hand the extension its extracted asset directory (optional ABI
+            // command; extensions that don't know it simply ignore the reply).
+            let _ = loaded.call_json(serde_json::json!({
+                "cmd": "configure",
+                "asset_dir": out_dir.to_string_lossy(),
+                "platform": platform_key(),
+            }));
             self.loaded.insert(id.to_string(), loaded);
             Ok(())
         }
@@ -358,6 +395,17 @@ mod tests {
         assert_eq!(manifest.abi, EXTENSION_ABI);
         let zip = Zip::open(DEFAULT_BYTES).unwrap();
         assert!(zip.get(manifest.library_for_current().unwrap()).is_some());
+        let names = zip.entry_names();
+        assert!(names.iter().any(|n| n.ends_with("Pikafish-Windows-x86-64-universal.exe")), "{names:?}");
+        assert!(names.iter().any(|n| n.ends_with("pikafish.nnue")), "{names:?}");
+    }
+
+    #[test]
+    fn asset_paths_cannot_escape_the_cache() {
+        assert_eq!(safe_asset_rel("engine/pikafish.nnue"), Some(PathBuf::from("engine").join("pikafish.nnue")));
+        assert_eq!(safe_asset_rel("../evil"), None);
+        assert_eq!(safe_asset_rel("/absolute"), None);
+        assert_eq!(safe_asset_rel(""), None);
     }
 
     #[test]
@@ -384,6 +432,14 @@ mod tests {
         assert!(host.is_loaded(DEFAULT_ID));
         let out = host.call(DEFAULT_ID, serde_json::json!({"cmd":"new"})).unwrap();
         assert_eq!(out["state"]["side"], "r");
+        let engine = host.call(DEFAULT_ID, serde_json::json!({"cmd":"state"})).unwrap();
+        if host.find(DEFAULT_ID).is_some() {
+            assert_eq!(engine["state"]["pikafish"], true, "Pikafish engine files were extracted with the package");
+            let analysis = host.call(DEFAULT_ID, serde_json::json!({"cmd":"analyze","depth":1})).unwrap();
+            assert_eq!(analysis["ok"], true, "{analysis}");
+            assert_eq!(analysis["engine"], "pikafish", "{analysis}");
+            assert!(!analysis["lines"].as_array().unwrap().is_empty());
+        }
         host.unload(DEFAULT_ID);
         assert!(!host.is_loaded(DEFAULT_ID));
         unsafe {

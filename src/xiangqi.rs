@@ -9,6 +9,7 @@ use crate::ui::{TipExt, TitleBarExt, icon, ToastKind};
 use gpui::prelude::*;
 use gpui::*;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default)]
 pub struct Candidate {
@@ -16,6 +17,14 @@ pub struct Candidate {
     pub score: i64,
     pub from: (usize, usize),
     pub to: (usize, usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct XqRecord {
+    pub path: String,
+    pub name: String,
+    pub kind: &'static str,
+    pub modified: u64,
 }
 
 #[derive(Default)]
@@ -27,6 +36,26 @@ pub struct XiangqiUi {
     pub engine_black: bool,
     pub analysis: Vec<Candidate>,
     pub message: Option<String>,
+    pub editing: bool,
+    pub edit_piece: String,
+    pub edit_erase: bool,
+    pub library_tab: bool,
+    pub records: Vec<XqRecord>,
+    pub pending_delete: Option<String>,
+}
+
+fn xiangqi_root() -> PathBuf {
+    crate::store::Store::root_dir().join(".quiet").join("xiangqi")
+}
+
+fn stamp_name(prefix: &str, ext: &str) -> String {
+    let secs = fdl_core::time::now();
+    let (y, m, d, h, min) = fdl_core::time::civil(secs);
+    format!("{prefix}-{y:04}{m:02}{d:02}-{h:02}{min:02}{:02}.{ext}", secs % 60)
+}
+
+fn record_label(path: &str) -> String {
+    std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or(path).to_string()
 }
 
 fn val_point(v: &Value) -> Option<(usize, usize)> {
@@ -64,6 +93,13 @@ fn wood_color(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
+fn xq_action(id: &'static str, label: &'static str) -> Stateful<Div> {
+    div().id(id).no_drag().h(px(27.)).px(px(9.)).flex().items_center().justify_center().rounded(px(6.))
+        .border_1().border_color(Theme::line_border()).bg(Theme::bg_body()).cursor_pointer().whitespace_nowrap()
+        .text_size(px(11.5)).text_color(Theme::text_caption()).hover(|s| s.bg(Theme::fill_hover()).text_color(Theme::text()))
+        .child(label)
+}
+
 fn xq_button(id: &'static str, glyph: &'static str, label: &'static str, active: bool) -> Stateful<Div> {
     div().id(id).no_drag().flex_none().h(px(28.)).px(px(9.)).flex().items_center().gap(px(5.)).rounded(px(7.))
         .cursor_pointer().text_size(px(12.)).line_height(px(17.)).whitespace_nowrap()
@@ -93,10 +129,35 @@ impl Workspace {
                 self.xiangqi.flip = false;
                 self.xiangqi.engine_red = false;
                 self.xiangqi.engine_black = false;
+                self.xiangqi.editing = false;
+                self.xiangqi.edit_piece = "K".into();
+                self.xiangqi.edit_erase = false;
+                self.xiangqi.library_tab = false;
+                self.xiangqi.pending_delete = None;
                 self.xq_new(cx);
             }
         }
+        self.reload_xiangqi_records();
         self.show_view(View::Extension, cx);
+    }
+
+    pub(crate) fn reload_xiangqi_records(&mut self) {
+        let mut records = Vec::new();
+        for (dir, kind, ext) in [("games", "棋局", "pgn"), ("positions", "局面", "fen")] {
+            let dir_path = xiangqi_root().join(dir);
+            let Ok(rd) = std::fs::read_dir(&dir_path) else { continue };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_file() { continue }
+                if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext)) { continue }
+                let modified = entry.metadata().ok().and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+                let path_str = path.to_string_lossy().into_owned();
+                records.push(XqRecord { name: record_label(&path_str), path: path_str, kind, modified });
+            }
+        }
+        records.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.name.cmp(&a.name)));
+        self.xiangqi.records = records;
     }
 
     pub(crate) fn render_extension(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -156,6 +217,7 @@ impl Workspace {
             Ok(value) => {
                 let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
                 if let Some(state) = value.get("state").cloned() {
+                    self.xiangqi.editing = state.get("editing").and_then(Value::as_bool).unwrap_or(false);
                     let msg = state.get("message").and_then(Value::as_str).unwrap_or("").to_string();
                     self.xiangqi.state = Some(state);
                     self.xiangqi.message = if msg.is_empty() { None } else { Some(msg) };
@@ -194,6 +256,7 @@ impl Workspace {
     }
 
     fn xq_maybe_engine(&mut self, cx: &mut Context<Self>) {
+        if self.xiangqi.editing { return; }
         let Some(state) = self.xiangqi.state.as_ref() else { return };
         if game_over(state).is_some() { return }
         let side = state_side(state);
@@ -204,6 +267,10 @@ impl Workspace {
     }
 
     fn xq_engine_move(&mut self, cx: &mut Context<Self>) {
+        if self.xiangqi.editing {
+            self.xiangqi.message = Some(tr("请先完成局面编辑", "Finish editing the position first").into());
+            return cx.notify();
+        }
         self.xiangqi.analysis.clear();
         let _ = self.xq_call(json!({"cmd":"ai","depth":2}), cx);
     }
@@ -214,6 +281,10 @@ impl Workspace {
     }
 
     fn xq_analyze(&mut self, cx: &mut Context<Self>) {
+        if self.xiangqi.editing {
+            self.xiangqi.message = Some(tr("请先完成局面编辑", "Finish editing the position first").into());
+            return cx.notify();
+        }
         let Some(value) = self.xq_call(json!({"cmd":"analyze","depth":2}), cx) else { return };
         let mut out = vec![];
         if let Some(lines) = value.get("lines").and_then(Value::as_array) {
@@ -252,6 +323,250 @@ impl Workspace {
         self.xq_after_move(cx);
     }
 
+    fn xq_cell_click(&mut self, r: usize, c: usize, cx: &mut Context<Self>) {
+        if self.xiangqi.editing {
+            let cmd = if self.xiangqi.edit_erase {
+                json!({"cmd":"edit_remove","pos":[r, c]})
+            } else {
+                let piece = if self.xiangqi.edit_piece.is_empty() { "K" } else { self.xiangqi.edit_piece.as_str() };
+                json!({"cmd":"edit_place","pos":[r, c],"piece":piece})
+            };
+            let _ = self.xq_call(cmd, cx);
+        } else {
+            self.xq_click(r, c, cx);
+        }
+    }
+
+    fn xq_edit_toggle(&mut self, cx: &mut Context<Self>) {
+        if self.xiangqi.editing {
+            let result = self.xq_call(json!({"cmd":"edit_commit"}), cx);
+            let ok = result.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool).unwrap_or(false);
+            if ok {
+                self.xiangqi.editing = false;
+                self.xiangqi.edit_erase = false;
+                self.xiangqi.analysis.clear();
+                self.xiangqi.message = Some(tr("局面已更新", "Position updated").into());
+            }
+        } else {
+            self.xiangqi.analysis.clear();
+            self.xiangqi.edit_piece = "K".into();
+            self.xiangqi.edit_erase = false;
+            let _ = self.xq_call(json!({"cmd":"edit_begin"}), cx);
+            self.xiangqi.editing = true;
+            self.xiangqi.message = Some(tr("编辑局面：选择棋子后点击棋盘落子", "Edit position: pick a piece, then click the board").into());
+        }
+        cx.notify();
+    }
+
+    fn xq_edit_clear(&mut self, cx: &mut Context<Self>) {
+        let _ = self.xq_call(json!({"cmd":"edit_clear"}), cx);
+        self.xiangqi.editing = true;
+    }
+
+    fn xq_edit_side(&mut self, side: &str, cx: &mut Context<Self>) {
+        let _ = self.xq_call(json!({"cmd":"edit_side","side":side}), cx);
+    }
+
+    fn xq_command_text(&mut self, cmd: &str, key: &str, cx: &mut Context<Self>) -> Option<String> {
+        let value = self.xq_call(json!({"cmd": cmd}), cx)?;
+        value.get(key).and_then(Value::as_str).map(str::to_string)
+    }
+
+    fn xq_write_record(&mut self, dir: &str, ext: &str, prefix: &str, text: &str) -> Result<PathBuf, String> {
+        let folder = xiangqi_root().join(dir);
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let mut path = folder.join(stamp_name(prefix, ext));
+        let mut n = 1u32;
+        while path.exists() {
+            path = folder.join(format!("{prefix}-{}-{n}.{ext}", fdl_core::time::now()));
+            n += 1;
+        }
+        std::fs::write(&path, text.as_bytes()).map_err(|e| e.to_string())?;
+        self.reload_xiangqi_records();
+        Ok(path)
+    }
+
+    fn xq_save_game(&mut self, cx: &mut Context<Self>) {
+        if self.xiangqi.editing {
+            self.xiangqi.message = Some(tr("请先完成局面编辑，再保存棋局", "Finish editing the position before saving the game").into());
+            return cx.notify();
+        }
+        let Some(pgn) = self.xq_command_text("pgn", "pgn", cx) else { return };
+        match self.xq_write_record("games", "pgn", "game", &pgn) {
+            Ok(_) => {
+                self.xiangqi.library_tab = true;
+                self.show_toast(tr("棋局已保存到棋库（随文档库云端同步）", "Game saved to the chess library (syncs with your library)"), cx);
+            }
+            Err(e) => self.show_toast_kind(ToastKind::Error, &format!("{}: {e}", tr("保存棋局失败", "Could not save the game")), cx),
+        }
+        cx.notify();
+    }
+
+    fn xq_save_position(&mut self, cx: &mut Context<Self>) {
+        if self.xiangqi.editing {
+            let result = self.xq_call(json!({"cmd":"edit_commit"}), cx);
+            let ok = result.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool).unwrap_or(false);
+            if !ok { return cx.notify(); }
+            self.xiangqi.editing = false;
+        }
+        let Some(fen) = self.xq_command_text("fen", "fen", cx) else { return };
+        match self.xq_write_record("positions", "fen", "position", &fen) {
+            Ok(_) => {
+                self.xiangqi.library_tab = true;
+                self.show_toast(tr("局面已保存到棋库（随文档库云端同步）", "Position saved to the chess library (syncs with your library)"), cx);
+            }
+            Err(e) => self.show_toast_kind(ToastKind::Error, &format!("{}: {e}", tr("保存局面失败", "Could not save the position")), cx),
+        }
+        cx.notify();
+    }
+
+    fn xq_export(&mut self, window: &mut Window, ext: &str, cx: &mut Context<Self>) {
+        if self.xiangqi.editing {
+            self.xiangqi.message = Some(tr("请先完成局面编辑再导出", "Finish editing before exporting").into());
+            return cx.notify();
+        }
+        let (cmd, key, prefix) = if ext == "fen" { ("fen", "fen", "position") } else { ("pgn", "pgn", "game") };
+        let Some(text) = self.xq_command_text(cmd, key, cx) else { return };
+        let picked = crate::devtools::take_pick().and_then(|p| p.into_iter().next());
+        let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
+        let name = stamp_name(prefix, ext);
+        let rx = picked.is_none().then(|| cx.prompt_for_new_path(&dir, Some(&name)));
+        cx.spawn_in(window, async move |this, cx| {
+            let dest = match rx {
+                Some(rx) => rx.await.ok().and_then(Result::ok).flatten(),
+                None => picked,
+            };
+            let Some(dest) = dest else { return };
+            let res = std::fs::write(&dest, text.as_bytes());
+            let _ = this.update(cx, |w, cx| match res {
+                Ok(()) => w.show_toast(&crate::localized_format!("已导出：{}", "Exported: {}", dest.display()), cx),
+                Err(e) => w.show_toast_kind(ToastKind::Error, &format!("{}: {e}", tr("导出失败", "Export failed")), cx),
+            });
+        }).detach();
+    }
+
+    fn xq_pick_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = crate::devtools::take_pick();
+        let options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(crate::settings::tr("导入棋局或局面", "Import game or position").into()),
+            extensions: Some(vec![SharedString::from("pgn"), SharedString::from("fen"), SharedString::from("txt")]),
+        };
+        let prompt = picked.is_none().then(|| cx.prompt_for_paths(options));
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = match prompt {
+                Some(p) => p.await.ok().and_then(Result::ok).flatten(),
+                None => picked,
+            };
+            let Some(path) = paths.and_then(|p| p.into_iter().next()) else { return };
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = this.update(cx, |w, cx| w.show_toast_kind(ToastKind::Error, &format!("{}: {e}", tr("读取文件失败", "Could not read the file")), cx));
+                    return;
+                }
+            };
+            let text = String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string();
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("imported").to_string();
+            let _ = this.update(cx, |w, cx| w.xq_apply_import(text, stem, cx));
+        }).detach();
+    }
+
+    fn xq_apply_import(&mut self, text: String, stem: String, cx: &mut Context<Self>) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            self.xiangqi.message = Some(tr("文件内容为空", "The file is empty").into());
+            return cx.notify();
+        }
+        let looks_fen = !trimmed.starts_with('[') && trimmed.matches('/').count() == 9 && !trimmed.contains('\n');
+        let mut is_fen = false;
+        let mut ok;
+        if looks_fen {
+            let value = self.xq_call(json!({"cmd":"set_fen","fen":trimmed}), cx);
+            ok = value.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool).unwrap_or(false);
+            is_fen = ok;
+            if !ok {
+                let value = self.xq_call(json!({"cmd":"set_pgn","pgn":trimmed}), cx);
+                ok = value.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool).unwrap_or(false);
+            }
+        } else {
+            let value = self.xq_call(json!({"cmd":"set_pgn","pgn":trimmed}), cx);
+            ok = value.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool).unwrap_or(false);
+            if !ok {
+                let value = self.xq_call(json!({"cmd":"set_fen","fen":trimmed}), cx);
+                ok = value.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool).unwrap_or(false);
+                is_fen = ok;
+            }
+        }
+        if !ok {
+            return cx.notify();
+        }
+        self.xiangqi.analysis.clear();
+        self.xiangqi.editing = false;
+        let clean: String = stem.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
+        let prefix = if is_fen { format!("fen-{clean}") } else { format!("pgn-{clean}") };
+        let (dir, ext) = if is_fen { ("positions", "fen") } else { ("games", "pgn") };
+        let stamp = fdl_core::time::now();
+        let _ = self.xq_write_record(dir, ext, &format!("{prefix}-{stamp}"), trimmed);
+        self.xiangqi.library_tab = true;
+        self.xiangqi.message = Some(if is_fen { tr("已导入局面", "Position imported") } else { tr("已导入棋局", "Game imported") }.into());
+        self.show_toast(if is_fen { tr("已导入 FEN 局面并保存到棋库", "Imported FEN position and saved it to the chess library") } else { tr("已导入 PGN 棋局并保存到棋库", "Imported PGN game and saved it to the chess library") }, cx);
+        cx.notify();
+    }
+
+    fn xq_load_record(&mut self, path: &str, cx: &mut Context<Self>) {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => return self.show_toast_kind(ToastKind::Error, &format!("{}: {e}", tr("读取记录失败", "Could not read record")), cx),
+        };
+        let text = String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').trim().to_string();
+        let is_fen = path.to_ascii_lowercase().ends_with(".fen");
+        let value = if is_fen {
+            self.xq_call(json!({"cmd":"set_fen","fen":text}), cx)
+        } else {
+            self.xq_call(json!({"cmd":"set_pgn","pgn":text}), cx)
+        };
+        let ok = value.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool).unwrap_or(false);
+        if ok {
+            self.xiangqi.analysis.clear();
+            self.xiangqi.editing = false;
+            self.xiangqi.library_tab = false;
+            self.xiangqi.pending_delete = None;
+            self.xiangqi.message = Some(if is_fen { tr("已载入局面", "Position loaded") } else { tr("已载入棋局", "Game loaded") }.into());
+        }
+        cx.notify();
+    }
+
+    fn xq_delete_record(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.xiangqi.pending_delete.as_deref() != Some(path) {
+            self.xiangqi.pending_delete = Some(path.to_string());
+            self.xiangqi.message = Some(tr("再次点击 × 确认删除该记录", "Click × again to delete this record").into());
+            return cx.notify();
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => {
+                self.xiangqi.pending_delete = None;
+                self.reload_xiangqi_records();
+                self.xiangqi.message = Some(tr("已删除记录", "Record deleted").into());
+            }
+            Err(e) => self.show_toast_kind(ToastKind::Error, &format!("{}: {e}", tr("删除失败", "Delete failed")), cx),
+        }
+        cx.notify();
+    }
+
+    fn xq_cloud_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.xiangqi.editing {
+            let value = self.xq_call(json!({"cmd":"edit_commit"}), cx);
+            let ok = value.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool).unwrap_or(false);
+            if !ok { return; }
+            self.xiangqi.editing = false;
+        }
+        self.reload_xiangqi_records();
+        self.sync_now(crate::sync::Direction::Both, window, cx);
+    }
+
     pub(crate) fn render_xiangqi(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(state) = self.xiangqi.state.clone() else {
             self.xq_new(cx);
@@ -259,20 +574,26 @@ impl Workspace {
         };
         let side = state_side(&state).to_string();
         let over = game_over(&state);
-        let selected = state.get("selected").and_then(val_point);
+        let editing = self.xiangqi.editing || state.get("editing").and_then(Value::as_bool).unwrap_or(false);
+        let library_tab = self.xiangqi.library_tab;
+        let records = self.xiangqi.records.clone();
+        let pending_delete = self.xiangqi.pending_delete.clone();
+        let selected = if editing { None } else { state.get("selected").and_then(val_point) };
         let last_move = state.get("last_move").and_then(|v| {
             let arr = v.as_array()?;
             Some((val_point(&arr[0])?, val_point(&arr[1])?))
         });
-        let targets: Vec<(usize, usize)> = state.get("targets").and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(val_point).collect()).unwrap_or_default();
+        let targets: Vec<(usize, usize)> = if editing { vec![] } else {
+            state.get("targets").and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(val_point).collect()).unwrap_or_default()
+        };
         let history: Vec<(String, String)> = state.get("history").and_then(Value::as_array).map(|arr| {
             arr.iter().filter_map(|h| Some((
                 h.get("notation")?.as_str()?.to_string(),
                 h.get("color")?.as_str().unwrap_or("r").to_string(),
             ))).collect()
         }).unwrap_or_default();
-        let in_check = state.get("in_check").and_then(Value::as_str).map(str::to_string);
+        let in_check = if editing { None } else { state.get("in_check").and_then(Value::as_str).map(str::to_string) };
         let message = self.xiangqi.message.clone();
 
         // Header toolbar.
@@ -323,7 +644,8 @@ impl Workspace {
         let main_w = win_w - if self.sidebar_open && !self.narrow { self.sidebar_w(window) } else { 0. };
         let show_panels = main_w >= 1040.;
         let avail_w = if show_panels { (main_w - 560.).max(200.) } else { (main_w - 36.).max(200.) };
-        let cell = (((win_h - 128.) / 10.25).min(avail_w / 9.25)).clamp(30., 72.);
+        let extra_h = if editing { 252. } else { 128. };
+        let cell = (((win_h - extra_h) / 10.25).min(avail_w / 9.25)).clamp(24., 72.);
         let margin = cell * 0.62;
         let board_w = cell * 8. + 2. * margin;
         let board_h = cell * 9. + 2. * margin;
@@ -378,7 +700,7 @@ impl Workspace {
                 .text_color(wood_color(0x8B6338).opacity(0.48)).child("皮 卡 鱼 象 棋"));
 
         // Last-move corner markers.
-        if let Some((a, b)) = last_move {
+        if !editing && let Some((a, b)) = last_move {
             for (r, c) in [a, b] {
                 let (dr, dc) = map(r, c);
                 let x = margin + dc as f32 * cell;
@@ -395,7 +717,7 @@ impl Workspace {
                 let x = margin + dc as f32 * cell;
                 let y = margin + dr as f32 * cell;
                 let size = cell * 0.86;
-                let is_sel = selected == Some((r, c));
+                let is_sel = !editing && selected == Some((r, c));
                 let red = color == "r";
                 let mut piece = div().absolute().left(px(x - size / 2.)).top(px(y - size / 2.))
                     .size(px(size)).rounded_full().flex().items_center().justify_center()
@@ -446,39 +768,88 @@ impl Workspace {
                 board = board.child(div().id(("xq-cell", dr * 9 + dc)).absolute()
                     .left(px(x - cell * 0.48)).top(px(y - cell * 0.48)).size(px(cell * 0.96))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |w, _, _, cx| w.xq_click(r, c, cx))));
+                    .on_click(cx.listener(move |w, _, _, cx| w.xq_cell_click(r, c, cx))));
             }
         }
 
-        // Left: move list.
-        let mut moves = div().id("xq-move-list").flex_1().min_h(px(0.)).overflow_y_scroll()
-            .px(px(10.)).py(px(4.)).flex().flex_col().gap(px(2.));
-        if history.is_empty() {
-            moves = moves.child(div().px(px(8.)).py(px(8.)).text_size(px(12.)).text_color(Theme::text_placeholder())
-                .child(tr("开局：红方先行", "Start: Red moves first")));
-        }
-        for (i, (notation, color)) in history.iter().enumerate() {
-            let last = i + 1 == history.len();
-            moves = moves.child(div().h(px(30.)).px(px(8.)).flex().items_center().gap(px(8.)).rounded(px(6.))
-                .when(last, |d| d.bg(Theme::primary_fill_1()))
-                .child(div().w(px(22.)).text_size(px(11.)).text_color(Theme::text_placeholder()).child(format!("{}.", i / 2 + 1)))
-                .child(div().text_size(px(13.)).line_height(px(19.))
-                    .when(color == "r", |d| d.text_color(wood_color(0xC8322A)))
-                    .when(color == "b", |d| d.text_color(if theme::dark() { Theme::text() } else { wood_color(0x2A2B30) }))
-                    .child(notation.clone())));
-        }
+        // Left: move list / saved-record library.
+        let tab = |id: &'static str, label: String, active: bool| {
+            div().id(id).h(px(26.)).px(px(10.)).flex().items_center().rounded(px(7.)).cursor_pointer()
+                .text_size(px(12.)).font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                .when(active, |d| d.bg(Theme::primary_fill_1()).text_color(Theme::primary()))
+                .when(!active, |d| d.text_color(Theme::text_caption()).hover(|s| s.bg(Theme::fill_hover()).text_color(Theme::text())))
+                .child(label)
+        };
+        let tabs = div().px(px(12.)).pt(px(12.)).pb(px(6.)).flex().items_center().justify_between()
+            .child(div().flex().items_center().gap(px(4.))
+                .child(tab("xq-tab-moves", tr("棋谱", "Moves").to_string(), !library_tab)
+                    .on_click(cx.listener(|w, _, _, cx| { w.xiangqi.library_tab = false; cx.notify(); })))
+                .child(tab("xq-tab-lib", format!("{} {}", tr("棋库", "Library"), records.len()), library_tab)
+                    .on_click(cx.listener(|w, _, _, cx| { w.reload_xiangqi_records(); w.xiangqi.library_tab = true; cx.notify(); }))))
+            .child(div().text_size(px(10.5)).text_color(Theme::text_placeholder())
+                .child(crate::localized_format!("{} 回合", "{} plies", history.len())));
+
+        let left_body: AnyElement = if library_tab {
+            let mut list = div().id("xq-library-list").flex_1().min_h(px(0.)).overflow_y_scroll()
+                .px(px(8.)).py(px(4.)).flex().flex_col().gap(px(2.));
+            if records.is_empty() {
+                list = list.child(div().px(px(8.)).py(px(10.)).text_size(px(11.5)).line_height(px(18.)).text_color(Theme::text_placeholder())
+                    .child(tr("还没有保存的棋局或局面。\n右侧可保存、导入 PGN/FEN，点击「云端同步」上传。", "No saved games or positions yet.\nSave, import PGN/FEN, or use Cloud sync on the right.")));
+            }
+            for (i, rec) in records.iter().enumerate() {
+                let path = rec.path.clone();
+                let delete_path = rec.path.clone();
+                let pending = pending_delete.as_deref() == Some(rec.path.as_str());
+                let is_position = rec.kind == "局面";
+                list = list.child(
+                    div().id(("xq-rec", i)).min_h(px(34.)).px(px(6.)).flex().items_center().gap(px(6.)).rounded(px(6.))
+                        .cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
+                        .child(div().flex_none().w(px(30.)).text_size(px(10.)).font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_position { Theme::primary() } else { Theme::text_caption() }).child(rec.kind))
+                        .child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).line_height(px(16.)).text_color(Theme::text())
+                            .overflow_hidden().whitespace_nowrap().text_ellipsis().child(rec.name.clone()))
+                        .child(div().id(("xq-rec-del", i)).flex_none().size(px(22.)).flex().items_center().justify_center()
+                            .rounded(px(5.)).cursor_pointer()
+                            .when(pending, |d| d.bg(theme::rgbaf(0xD9, 0x3A, 0x2F, 0.12)))
+                            .hover(|s| s.bg(Theme::fill_hover_strong()))
+                            .tip(if pending { tr("再次点击确认删除", "Click again to confirm delete") } else { tr("删除记录", "Delete record") }, None)
+                            .child(icon("x", 12., if pending { Theme::danger() } else { Theme::text_placeholder() }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.xq_delete_record(&delete_path, cx); })))
+                        .on_click(cx.listener(move |w, _, _, cx| w.xq_load_record(&path, cx))),
+                );
+            }
+            list.into_any_element()
+        } else {
+            let mut moves = div().id("xq-move-list").flex_1().min_h(px(0.)).overflow_y_scroll()
+                .px(px(10.)).py(px(4.)).flex().flex_col().gap(px(2.));
+            if history.is_empty() {
+                moves = moves.child(div().px(px(8.)).py(px(8.)).text_size(px(12.)).text_color(Theme::text_placeholder())
+                    .child(tr("开局：红方先行", "Start: Red moves first")));
+            }
+            for (i, (notation, color)) in history.iter().enumerate() {
+                let last = i + 1 == history.len();
+                moves = moves.child(div().h(px(30.)).px(px(8.)).flex().items_center().gap(px(8.)).rounded(px(6.))
+                    .when(last, |d| d.bg(Theme::primary_fill_1()))
+                    .child(div().w(px(22.)).text_size(px(11.)).text_color(Theme::text_placeholder()).child(format!("{}.", i / 2 + 1)))
+                    .child(div().text_size(px(13.)).line_height(px(19.))
+                        .when(color == "r", |d| d.text_color(wood_color(0xC8322A)))
+                        .when(color == "b", |d| d.text_color(if theme::dark() { Theme::text() } else { wood_color(0x2A2B30) }))
+                        .child(notation.clone())));
+            }
+            moves.into_any_element()
+        };
         let left_panel = div().w(px(210.)).h_full().flex_none().flex().flex_col()
             .bg(Theme::bg_body()).border_r_1().border_color(Theme::line_divider())
-            .child(div().px(px(16.)).pt(px(16.)).pb(px(10.)).flex().items_center().justify_between()
-                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(tr("棋谱", "Moves")))
-                .child(div().text_size(px(11.)).text_color(Theme::text_placeholder())
-                    .child(crate::localized_format!("{} 回合", "{} plies", history.len()))))
-            .child(moves)
+            .child(tabs)
+            .child(left_body)
             .child(div().mx(px(12.)).mb(px(12.)).flex_none().rounded(px(10.)).border_1().border_color(Theme::line_border())
                 .bg(crate::theme::raised(Theme::bg_body())).p(px(12.)).flex().flex_col().gap(px(6.))
                 .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(tr("局面提示", "Position")))
                 .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(Theme::text_caption())
-                    .child(if let Some((_, reason)) = &over {
+                    .child(if editing {
+                        tr("编辑中：选择棋子后点击棋盘放置，或选择删除后点击移除。", "Editing: pick a piece and click a point, or use Erase.").to_string()
+                    } else if let Some((_, reason)) = &over {
                         format!("{} · {}", tr("对局结束", "Game over"), reason)
                     } else if let Some(m) = &message {
                         m.clone()
@@ -490,6 +861,15 @@ impl Workspace {
                     })));
 
         // Right: engine panel.
+        let engine = state.get("engine").and_then(Value::as_str).unwrap_or("builtin").to_string();
+        let has_pika = state.get("pikafish").and_then(Value::as_bool).unwrap_or(false);
+        let engine_label = if engine == "pikafish" {
+            tr("皮卡鱼引擎 · 已加载", "Pikafish engine · loaded")
+        } else if has_pika {
+            tr("皮卡鱼引擎 · 就绪", "Pikafish engine · ready")
+        } else {
+            tr("内置分析引擎", "Built-in analysis")
+        };
         let mut right_body = div().id("xq-right-body").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(16.)).pb(px(16.)).flex().flex_col().gap(px(10.));
         let analyze_btn = div().id("xq-analyze-big").h(px(36.)).px(px(16.)).flex().items_center().justify_center().gap(px(6.))
             .rounded(px(9.)).border_1().border_color(theme::rgbaf(0x2F, 0x80, 0xED, 0.4)).bg(Theme::primary_fill_1())
@@ -501,20 +881,44 @@ impl Workspace {
         right_body = right_body
             .child(div().pt(px(16.)).flex().items_center().gap(px(6.))
                 .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(tr("引擎", "Engine")))
-                .child(div().text_size(px(11.)).text_color(Theme::text_placeholder()).child(tr("皮卡鱼象棋 · 内置分析", "Pikafish · built-in analysis"))))
+                .child(div().text_size(px(11.)).text_color(Theme::text_placeholder()).child(engine_label)))
             .child(div().flex().items_center().gap(px(12.))
                 .child(analyze_btn)
                 .child(div().text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_caption())
-                    .child(tr("也可以点工具栏的搜索按钮", "Or use the search button in the toolbar"))));
+                    .child(tr("也可以点工具栏的搜索按钮", "Or use the search button in the toolbar"))))
+            .child(div().flex().flex_col().gap(px(6.))
+                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(tr("棋局与局面", "Game & position")))
+                .child(div().flex().items_center().gap(px(6.))
+                    .child(xq_action("xq-save-game", tr("保存棋局", "Save game"))
+                        .on_click(cx.listener(|w, _, _, cx| w.xq_save_game(cx))))
+                    .child(xq_action("xq-save-pos", tr("保存局面", "Save position"))
+                        .on_click(cx.listener(|w, _, _, cx| w.xq_save_position(cx)))))
+                .child(div().flex().items_center().gap(px(6.))
+                    .child(xq_action("xq-import-file", tr("导入 PGN/FEN", "Import PGN/FEN"))
+                        .on_click(cx.listener(|w, _, window, cx| w.xq_pick_import(window, cx))))
+                    .child(xq_action("xq-edit", if editing { tr("完成编辑", "Finish edit") } else { tr("编辑局面", "Edit position") })
+                        .when(editing, |d| d.bg(Theme::primary_fill_1()).border_color(Theme::primary()).text_color(Theme::primary()))
+                        .on_click(cx.listener(|w, _, _, cx| w.xq_edit_toggle(cx)))))
+                .child(div().flex().items_center().gap(px(6.))
+                    .child(xq_action("xq-export-pgn", tr("导出 PGN", "Export PGN"))
+                        .on_click(cx.listener(|w, _, window, cx| w.xq_export(window, "pgn", cx))))
+                    .child(xq_action("xq-export-fen", tr("导出 FEN", "Export FEN"))
+                        .on_click(cx.listener(|w, _, window, cx| w.xq_export(window, "fen", cx)))))
+                .child(div().flex().items_center().gap(px(6.))
+                    .child(xq_action("xq-cloud-sync", tr("云端同步棋局/局面", "Cloud sync games/positions"))
+                        .on_click(cx.listener(|w, _, window, cx| w.xq_cloud_sync(window, cx)))))
+                .child(div().text_size(px(10.5)).line_height(px(15.)).text_color(Theme::text_placeholder())
+                    .child(tr("保存/导入的 PGN、FEN 存在文档库 .quiet/xiangqi，随「设置 › 同步」上传云端。",
+                        "Saved/imported PGN and FEN files live in .quiet/xiangqi and sync via Settings › Sync."))));
         if self.xiangqi.analysis.is_empty() {
-            right_body = right_body.child(div().py(px(28.)).px(px(12.)).rounded(px(10.)).border_1().border_color(Theme::line_border())
+            right_body = right_body.child(div().py(px(22.)).px(px(12.)).rounded(px(10.)).border_1().border_color(Theme::line_border())
                 .bg(Theme::fill_hover()).text_size(px(12.)).text_color(Theme::text_caption())
                 .child(tr("分析后这里会列出候选着法与评分。", "Analysis suggestions and scores appear here.")));
         } else {
             let mut list = div().flex().flex_col().gap(px(2.))
                 .child(div().flex().items_center().justify_between().px(px(4.)).pb(px(4.))
-                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(tr("云库 · 推荐着法", "Cloud book · suggested moves")))
-                    .child(div().text_size(px(11.)).text_color(Theme::text_placeholder()).child(tr("红方评分", "Red score"))));
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(tr("推荐着法", "Suggested moves")))
+                    .child(div().text_size(px(11.)).text_color(Theme::text_placeholder()).child(tr("评分", "Score"))));
             for (i, c) in self.xiangqi.analysis.clone().iter().enumerate() {
                 let (from, to) = (c.from, c.to);
                 list = list.child(div().id(("xq-cand", i)).h(px(32.)).px(px(10.)).flex().items_center().gap(px(8.)).rounded(px(6.))
@@ -534,7 +938,9 @@ impl Workspace {
         let right_panel = div().w(px(286.)).h_full().flex_none().flex().flex_col()
             .bg(Theme::bg_body()).border_l_1().border_color(Theme::line_divider()).child(right_body);
 
-        let status_line = if let Some((winner, reason)) = &over {
+        let status_line = if editing {
+            tr("编辑局面", "Editing position").to_string()
+        } else if let Some((winner, reason)) = &over {
             format!("{} · {}", if winner == "r" { tr("红方获胜", "Red wins") } else { tr("黑方获胜", "Black wins") }, reason)
         } else if let Some(m) = message.clone() {
             m
@@ -545,13 +951,61 @@ impl Workspace {
         } else {
             tr("黑方行棋", "Black to move").to_string()
         };
+        let edit_bar: Option<AnyElement> = if editing {
+            let edit_piece = self.xiangqi.edit_piece.clone();
+            let erase = self.xiangqi.edit_erase;
+            let piece_btn = |code: &'static str, glyph: &'static str, red: bool| {
+                let sel = !erase && edit_piece == code;
+                div().id(("xq-palette", code.as_bytes()[0] as usize)).size(px(27.)).rounded(px(7.)).flex().items_center().justify_center()
+                    .cursor_pointer().text_size(px(15.)).line_height(px(20.)).font_weight(FontWeight::SEMIBOLD)
+                    .border_1().border_color(if sel { Theme::primary() } else { Theme::line_border() })
+                    .when(sel, |d| d.bg(Theme::primary_fill_1()))
+                    .when(!sel, |d| d.bg(Theme::bg_body()).hover(|s| s.bg(Theme::fill_hover())))
+                    .text_color(if red { wood_color(0xC8322A) } else if theme::dark() { wood_color(0xE8EAED) } else { wood_color(0x1B1C20) })
+                    .child(glyph)
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        w.xiangqi.edit_piece = code.to_string();
+                        w.xiangqi.edit_erase = false;
+                        cx.notify();
+                    }))
+            };
+            let palette = div().flex().flex_wrap().justify_center().gap(px(3.))
+                .children([
+                    ("K", "帥", true), ("A", "仕", true), ("B", "相", true), ("N", "馬", true),
+                    ("R", "車", true), ("C", "炮", true), ("P", "兵", true),
+                    ("k", "將", false), ("a", "士", false), ("b", "象", false), ("n", "馬", false),
+                    ("r", "車", false), ("c", "砲", false), ("p", "卒", false),
+                ].into_iter().map(|(code, glyph, red)| piece_btn(code, glyph, red)));
+            let erase_btn = xq_action("xq-edit-erase", tr("删除棋子", "Erase"))
+                .when(erase, |d| d.bg(Theme::primary_fill_1()).border_color(Theme::primary()).text_color(Theme::primary()))
+                .on_click(cx.listener(|w, _, _, cx| { w.xiangqi.edit_erase = true; cx.notify(); }));
+            let side_btn = xq_action("xq-edit-side", if side == "r" { tr("先手：红方", "First: Red") } else { tr("先手：黑方", "First: Black") })
+                .on_click(cx.listener(move |w, _, _, cx| w.xq_edit_side(if side == "r" { "b" } else { "r" }, cx)));
+            let cmds = div().flex().items_center().justify_center().gap(px(6.))
+                .child(erase_btn)
+                .child(xq_action("xq-edit-clear", tr("清空棋盘", "Clear board"))
+                    .on_click(cx.listener(|w, _, _, cx| w.xq_edit_clear(cx))))
+                .child(side_btn)
+                .child(xq_action("xq-edit-done", tr("完成编辑", "Finish edit"))
+                    .bg(Theme::primary()).border_color(Theme::primary()).text_color(gpui::white())
+                    .on_click(cx.listener(|w, _, _, cx| w.xq_edit_toggle(cx))));
+            Some(div().w(px(board_w.max(320.))).flex().flex_col().items_center().gap(px(5.))
+                .child(palette).child(cmds).into_any_element())
+        } else {
+            None
+        };
         let center = div().flex_1().min_w(px(0.)).h_full().flex().flex_col().items_center().justify_center().gap(px(10.))
+            .when_some(edit_bar, |d, bar| d.child(bar))
             .child(div().shadow(theme::shadow_menu()).child(board))
             .child(div().w(px(board_w)).flex().items_center().justify_between().px(px(2.))
                 .child(div().text_size(px(11.5)).text_color(Theme::text_caption())
-                    .child(tr("点击棋子选择，再点击高亮点落子", "Click a piece, then a highlighted point")))
+                    .child(if editing {
+                        tr("选择棋子后点击棋盘落子；删除模式点击棋子移除", "Pick a piece and click a point; Erase mode removes a piece")
+                    } else {
+                        tr("点击棋子选择，再点击高亮点落子", "Click a piece, then a highlighted point")
+                    }))
                 .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if over.is_some() { Theme::primary() } else if in_check.is_some() { wood_color(0xC8322A) } else { Theme::text_caption() })
+                    .text_color(if over.is_some() && !editing { Theme::primary() } else if in_check.is_some() && !editing { wood_color(0xC8322A) } else { Theme::text_caption() })
                     .child(status_line)));
 
         let mut body = div().flex_1().min_h(px(0.)).w_full().flex().overflow_hidden();

@@ -797,6 +797,7 @@ mod tests {
                     url: "https://www.bilibili.com/video/BV1GJ411x7h7".into(),
                     title: "示例视频".into(),
                     description: "视频描述".into(),
+                    thumbnail: String::new(),
                 }), RichText::default()),
                 Block::new(BlockKind::Image {
                     src_kind: "src".into(),

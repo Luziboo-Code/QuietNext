@@ -14,6 +14,7 @@ manifest.json
 bin/quietnext_xiangqi_qext.dll      # windows-x64 示例
 bin/libquietnext_xiangqi_qext.so    # linux-x64 示例
 bin/libquietnext_xiangqi_qext.dylib # macOS 示例
+engine/…                            # 可选资源：引擎可执行文件、NNUE 权重、许可证
 README.txt                          # 可选
 ```
 
@@ -87,11 +88,19 @@ pub unsafe extern "C" fn qx_ext_destroy(ctx: *mut std::ffi::c_void) { /* ... */ 
 # 1. 编译 Rust cdylib
 cargo build --manifest-path extensions/xiangqi/Cargo.toml --release --offline
 
-# 2. 打包成 .qxext（可跨平台把各平台库放进同一个包）
+# 2. 打包成 .qxext（可跨平台把各平台库放进同一个包；--asset 随包携带引擎与权重）
 python extensions/package_qxext.py \
   --manifest extensions/xiangqi/manifest.json \
   --library bin/quietnext_xiangqi_qext.dll=extensions/xiangqi/target/release/quietnext_xiangqi_qext.dll \
-  --out extensions/xiangqi/dist/QuietNext-Xiangqi-1.0.0.qxext
+  --asset engine/Pikafish-Windows-x86-64-universal.exe=extensions/xiangqi/engine/Pikafish-Windows-x86-64-universal.exe \
+  --asset engine/Pikafish-Linux-x86-64-universal=extensions/xiangqi/engine/Pikafish-Linux-x86-64-universal \
+  --asset engine/Pikafish-MacOS-universal=extensions/xiangqi/engine/Pikafish-MacOS-universal \
+  --asset engine/pikafish.nnue=extensions/xiangqi/engine/pikafish.nnue \
+  --asset engine/licenses/NNUE-License.txt=extensions/xiangqi/engine/licenses/NNUE-License.txt \
+  --asset engine/licenses/AI-Engine-Introduction.txt=extensions/xiangqi/engine/licenses/AI-Engine-Introduction.txt \
+  --asset engine/licenses/Authors-and-Contributors.txt=extensions/xiangqi/engine/licenses/Authors-and-Contributors.txt \
+  --asset engine/licenses/Update-Log.txt=extensions/xiangqi/engine/licenses/Update-Log.txt \
+  --out extensions/xiangqi/dist/QuietNext-Xiangqi-1.1.0.qxext
 ```
 
 在应用的「设置 › 插件与扩展」或 `⌘⇧P` 面板中：
@@ -100,12 +109,22 @@ python extensions/package_qxext.py \
 2. 打开该扩展左侧的开关：此时才加载原生库并执行；关闭开关立即卸载。
 3. 对带 `ui: "xiangqi"` 的扩展，点击详情中的 **打开皮卡鱼中国象棋** 进入棋盘界面。
 
-宿主安装的扩展包位于应用数据目录（Windows: `%LOCALAPPDATA%/quietnext/extensions`；macOS/Linux 对应 `data_local_dir()/quietnext/extensions`），运行库解压缓存位于 `quietnext/extension-cache/<id>/<hash>/`。
+宿主安装的扩展包位于应用数据目录（Windows: `%LOCALAPPDATA%/quietnext/extensions`；macOS/Linux 对应 `data_local_dir()/quietnext/extensions`），运行库与随包资源解压缓存位于 `quietnext/extension-cache/<id>/<hash>/`。加载扩展时宿主会解压包内全部文件，并调用可选的 `configure` 命令把缓存目录 `asset_dir` 与平台标识 `platform` 传给扩展；不识别该命令的旧扩展可忽略。
 
 ## 中国象棋扩展（皮卡鱼中国象棋）
 
 - 扩展 ID：`quietnext.xiangqi`，格式/ABI：`format=1, abi=1`，`ui="xiangqi"`。
-- 规则与引擎位于外部 Rust 动态库 `quietnext_xiangqi_qext` 中：9×10 棋盘、标准走子规则（含马腿/象眼/炮架/过河兵/九宫/飞将/将军/将死/困毙）、中文棋谱（炮二平五等）、悔棋、内置 alpha-beta 分析引擎。
-- 宿主 UI 提供：棋盘（楚河汉界，「皮卡鱼象棋」字样、木质棋盘、红黑棋子、选中/落点/将军高亮）、左侧棋谱、右侧引擎分析与「开始分析」、顶部工具栏（新局、引擎执红、引擎执黑、分析模式、立即出着、悔棋、翻转）、点击候选着法落子。
-- 通过 JSON 命令与扩展库交互：`{"cmd":"new"}`、`{"cmd":"state"}`、`{"cmd":"click","pos":[row,col]}`、`{"cmd":"undo"}`、`{"cmd":"ai","depth":2}`、`{"cmd":"analyze","depth":2}`；返回 `{"ok":true,"state":{...}}`（分析命令附带 `lines`）。
+- 规则与引擎位于外部 Rust 动态库 `quietnext_xiangqi_qext` 中：9×10 棋盘、标准走子规则（含马腿/象眼/炮架/过河兵/九宫/飞将/将军/将死/困毙）、中文棋谱（炮二平五等）、悔棋。
+- **内置皮卡鱼引擎**：`.qxext` 包内携带官方 Pikafish 引擎（Windows / Linux / macOS 桌面可执行文件 + `pikafish.nnue` 权重 + 许可证文本）。启用扩展后，扩展在首次分析/出着时才启动 UCI 引擎进程；分析用 `MultiPV` 取前 4 条候选着法与评分，AI 出着取 `bestmove`，不可用时回退到内置 alpha-beta 分析。`Game::state` 中的 `pikafish` 表示引擎资源已就绪，`engine` 为 `pikafish` / `pikafish-ready` / `builtin`。
+- **棋局与局面通用格式**：支持中国象棋 FEN（局面）与 PGN/ICCS 坐标记谱（棋局，`h2e2` 等）。命令：`fen`、`set_fen`、`pgn`、`set_pgn`、`analyze`。PGN 导出含 `[FEN "…"]`、着法编号与 ICCS/UCCI 坐标；导入支持标准 PGN 头、注释、FEN 起始局面与坐标着法重放校验。
+- **局面编辑**：`edit_begin`、`edit_clear`、`edit_place {pos, piece}`、`edit_remove {pos}`、`edit_side {side}`、`edit_commit`。编辑时可在棋盘上放置/删除红黑棋子、选择先手并提交校验（必须双方各有一个将/帅，且不能把对方留在被将军状态）；棋局 PGN 与局面 FEN 都可保存/导入/修改。
+- **棋库与云端同步**：保存的棋局（`.pgn`）与局面（`.fen`）写入当前文档库的 `.quiet/xiangqi/games/` 与 `.quiet/xiangqi/positions/`，因此会随「设置 › 同步」的 WebDAV / S3 双向同步一并上传下载；棋盘界面「棋库」标签可载入/删除记录，右侧「云端同步棋局/局面」直接触发一次双向同步。
+- 宿主 UI 提供：棋盘（楚河汉界，「皮卡鱼象棋」字样、木质棋盘、红黑棋子、选中/落点/将军高亮）、左侧「棋谱 / 棋库」、右侧引擎分析与保存/导入/导出/编辑/同步按钮、顶部工具栏（新局、引擎执红、引擎执黑、分析模式、立即出着、悔棋、翻转）、编辑局面时的红黑棋子调色板。点击候选着法可直接落子。
+- 通过 JSON 命令与扩展库交互：`{"cmd":"new"}`、`{"cmd":"state"}`、`{"cmd":"click","pos":[row,col]}`、`{"cmd":"undo"}`、`{"cmd":"ai","depth":2}`、`{"cmd":"analyze","depth":2}`、`{"cmd":"configure","asset_dir":"…","platform":"windows-x64"}` 等；返回 `{"ok":true,"state":{...}}`（分析命令附带 `lines` 与 `engine`）。
 - 默认安装包内自带一份 `.qxext` 作为可选示例（首次启动复制为外部扩展文件，仍保持关闭，只有用户启用后才会加载运行）；也可以使用「加载外部扩展」选择任意同格式的 `.qxext`。
+
+## 内置扩展：B 站视频字幕
+
+- 提取字幕新建文档时，文档开头先插入一张**网页书签卡片**（视频链接、标题与视频封面缩略图），封面下载到 `.assets/bookmarks/`。
+- 「导入浏览器书签」会为识别到的视频网站书签（哔哩哔哩、YouTube、Vimeo 及支持 `og:image` 的视频站点）并发抓取封面缩略图，保存为书签缩略图；失败时保留无图卡片。粘贴视频链接为书签时也会尝试下载同一封面。
+- B 站插件设置中新增可选「媒体源」：**不附加**、**视频源**（在书签后插入视频播放器卡片，点击打开内置播放器窗口，Windows 使用 WebView2 嵌入 B 站播放器；其它系统交给默认浏览器）、**音频源**（通过 B 站 playurl 接口提取音频流到 `.assets/media/…m4a` 并作为预览视图音频附件插入文档，点击播放用内置音频播放器窗口）。选项保存在 `Preferences.bilibili_media`。

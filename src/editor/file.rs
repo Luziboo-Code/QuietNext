@@ -153,9 +153,9 @@ fn clock(t: f64) -> String {
     format!("{:02}:{:02}", s / 60, s % 60)
 }
 
-/// The file behind an attachment (cloud tokens have none).
+/// The file behind an attachment (cloud tokens and remote URLs have none).
 pub fn local_path(f: &FileBlock) -> Option<PathBuf> {
-    (f.src_kind != "token").then(|| image_path(&f.src)).flatten()
+    (f.src_kind == "path").then(|| image_path(&f.src)).flatten()
 }
 
 #[derive(Clone, PartialEq)]
@@ -370,7 +370,7 @@ fn file_block_from_path(p: &Path) -> Option<Block> {
         Some(Kind::Pdf | Kind::Word | Kind::Excel | Kind::Ppt) if size < DOC_PREVIEW_MAX => FileView::Preview,
         _ => FileView::Card,
     };
-    let f = FileBlock { src_kind: "path".into(), src: dest.to_string_lossy().to_string(), name, view };
+    let f = FileBlock { src_kind: "path".into(), src: dest.to_string_lossy().to_string(), name, view, poster: String::new() };
     Some(Block::new(BlockKind::File(f), RichText::default()))
 }
 
@@ -445,7 +445,62 @@ impl R<'_> {
                 }
             })
         };
-        let body: AnyElement = match (preview, &path) {
+        let body: AnyElement = if f.src_kind == "url" && !f.src.is_empty() {
+            let w = container.clamp(260., 880.);
+            let h = (w * 9. / 16.).clamp(190., 480.);
+            let poster = (!f.poster.is_empty()).then(|| image_path(&f.poster)).flatten().filter(|p| p.is_file());
+            let src = f.src.clone();
+            let title = if f.name.trim().is_empty() { crate::settings::tr("B 站视频", "Bilibili video").to_string() } else { f.name.clone() };
+            let play_title = title.clone();
+            let backdrop: AnyElement = match poster {
+                Some(p) => picture(&p, w).size_full().object_fit(ObjectFit::Cover).into_any_element(),
+                None => div().size_full()
+                    .bg(linear_gradient(135.,
+                        linear_color_stop(theme::rgbaf(0x2F, 0x80, 0xED, 0.85), 0.),
+                        linear_color_stop(theme::rgbaf(0x11, 0x18, 0x2B, 0.95), 1.)))
+                    .into_any_element(),
+            };
+            let play = div().id(("file-play-remote", id.0)).size(px(64.)).rounded_full()
+                .bg(theme::rgbaf(0, 0, 0, 0.55)).border_1().border_color(theme::rgbaf(255, 255, 255, 0.25))
+                .flex().items_center().justify_center().cursor_pointer()
+                .hover(|s| s.bg(theme::rgbaf(0, 0, 0, 0.7)))
+                .tip_above(crate::settings::tr("播放视频", "Play video"), None)
+                .child(icon("play-filled", 28., gpui::white()));
+            div()
+                .id(("file-remote", id.0))
+                .relative()
+                .w(px(w))
+                .rounded(px(10.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(border)
+                .shadow(theme::shadow_button())
+                .bg(gpui::black())
+                .when(menu_on, |d| d.child(ring().rounded(px(12.))))
+                .child(
+                    div().relative().w(px(w)).h(px(h)).overflow_hidden()
+                        .child(backdrop)
+                        .child(div().absolute().inset_0().bg(linear_gradient(180.,
+                            linear_color_stop(theme::rgbaf(0, 0, 0, 0.0), 0.15),
+                            linear_color_stop(theme::rgbaf(0, 0, 0, 0.78), 1.))))
+                        .child(div().absolute().inset_0().flex().items_center().justify_center().child(play))
+                        .child(
+                            div().absolute().left(px(14.)).right(px(14.)).bottom(px(12.)).flex().flex_col().gap(px(2.))
+                                .child(div().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::white()).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title))
+                                .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(theme::rgbaf(255, 255, 255, 0.74))
+                                    .child(crate::settings::tr("视频源 · 点击播放", "Video source · click to play"))),
+                        )
+                        .children(recorder),
+                )
+                .on_mouse_down(MouseButton::Left, cx.listener(move |e: &mut Editor, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    e.play_remote_video(src.clone(), play_title.clone(), window, cx);
+                }))
+                .into_any_element()
+        } else {
+            match (preview, &path) {
             (Some(Kind::Audio), Some(p)) => {
                 let pl = ed.file.player(p);
                 let (t, d) = pl.as_ref().map_or((0., 0.), |pl| (pl.time(), pl.duration()));
@@ -457,14 +512,20 @@ impl R<'_> {
                         .absolute()
                         .inset_0()
                 });
-                let ok = pl.is_some();
+                let ok = pl.is_some() || p.is_file();
                 let title = div()
                     .min_h(px(30.))
                     .mb(px(2.))
                     .flex()
                     .items_center()
                     .child(div().flex_1().min_w_0().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).text_ellipsis().whitespace_nowrap().overflow_hidden().child(f.name.clone()))
-                    .child(div().ml(px(8.)).flex_none().text_size(px(12.)).text_color(Theme::text_caption()).child(if ok { format!("{} / {}", clock(t), clock(d)) } else { crate::settings::text("无法播放").into() }));
+                    .child(div().ml(px(8.)).flex_none().text_size(px(12.)).text_color(Theme::text_caption()).child(if let Some(pl) = pl.as_ref() {
+                        format!("{} / {}", clock(pl.time()), clock(pl.duration()))
+                    } else if ok {
+                        crate::settings::tr("点击播放", "Play").to_string()
+                    } else {
+                        crate::settings::text("无法播放").to_string()
+                    }));
                 let icon_c = if ok { Theme::icon() } else { Theme::text_disabled() };
                 let play = shell_btn((if playing { "file-pause" } else { "file-play" }, id.0))
                     .tip_above(if playing { crate::settings::text("暂停") } else { crate::settings::text("播放") }, None)
@@ -474,7 +535,7 @@ impl R<'_> {
                         cx.listener(move |e, _, window, cx| {
                             cx.stop_propagation();
                             window.prevent_default();
-                            e.toggle_audio(id, cx);
+                            e.toggle_audio(id, window, cx);
                         }),
                     );
                 let muted = ed.file.muted;
@@ -689,6 +750,7 @@ impl R<'_> {
                     .on_mouse_down(MouseButton::Left, open_on_click)
                     .into_any_element()
             }
+            }
         };
         div()
             .w_full()
@@ -759,21 +821,47 @@ impl Editor {
         self.file.player(&local_path(f)?)
     }
 
-    fn toggle_audio(&mut self, id: BlockId, cx: &mut Context<Self>) {
-        let Some(pl) = self.audio_player(id) else { return self.toast(crate::settings::text("无法播放该音频"), cx) };
-        if pl.playing() {
-            pl.pause();
-        } else {
-            // One at a time.
-            for other in self.file.players.borrow().values().flatten() {
-                if other.playing() {
-                    other.pause();
+    fn toggle_audio(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pl) = self.audio_player(id) {
+            if pl.playing() {
+                pl.pause();
+            } else {
+                // One at a time.
+                for other in self.file.players.borrow().values().flatten() {
+                    if other.playing() {
+                        other.pause();
+                    }
                 }
+                pl.play();
+                self.tick_audio(cx);
             }
-            pl.play();
-            self.tick_audio(cx);
+            return cx.notify();
         }
-        cx.notify();
+        let Some(BlockKind::File(f)) = self.core.kind_of(id).cloned() else { return self.toast(crate::settings::text("无法播放该音频"), cx) };
+        let Some(path) = local_path(&f) else { return self.toast(crate::settings::text("文件不存在"), cx) };
+        self.play_media_audio(path, f.name, window, cx);
+    }
+
+    /// Play a local audio attachment in the native player window.
+    pub(super) fn play_media_audio(&mut self, path: PathBuf, title: String, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = crate::printing::parent_of(window);
+        let req = crate::media::MediaRequest::Audio { path, title };
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(e) = crate::media::play(req, parent, cx).await {
+                let _ = this.update(cx, |ed, cx| ed.toast(&e, cx));
+            }
+        }).detach();
+    }
+
+    /// Play a remote video attachment (Bilibili embed) in the native player window.
+    pub(super) fn play_remote_video(&mut self, url: String, title: String, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = crate::printing::parent_of(window);
+        let req = crate::media::MediaRequest::Video { url, title };
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(e) = crate::media::play(req, parent, cx).await {
+                let _ = this.update(cx, |ed, cx| ed.toast(&e, cx));
+            }
+        }).detach();
     }
 
     fn seek_audio(&mut self, id: BlockId, x: Pixels, cx: &mut Context<Self>) {

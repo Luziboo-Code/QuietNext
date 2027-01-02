@@ -13,6 +13,8 @@ pub struct Entry {
     pub title: String,
     pub url: String,
     pub description: String,
+    /// Library cover asset path (`.assets/bookmarks/…`) once fetched.
+    pub thumbnail: String,
     /// Browser folder path, outermost first (empty for the root).
     pub folder: Vec<String>,
 }
@@ -179,7 +181,12 @@ pub fn document(entries: &[Entry], title: &str) -> Document {
             String::new()
         };
         blocks.push(Block::new(
-            BlockKind::Bookmark(Bookmark { url: e.url.clone(), title: display_title, description }),
+            BlockKind::Bookmark(Bookmark {
+                url: e.url.clone(),
+                title: display_title,
+                description,
+                thumbnail: e.thumbnail.clone(),
+            }),
             RichText::default(),
         ));
     }
@@ -257,6 +264,7 @@ fn parse_html(html: &str) -> Vec<Entry> {
                             title,
                             url,
                             description: String::new(),
+                            thumbnail: String::new(),
                             folder: folders.clone(),
                         });
                         last_entry = Some(entries.len() - 1);
@@ -439,6 +447,7 @@ fn walk_json(
                         title: if title.is_empty() { url.clone() } else { title },
                         url,
                         description: map.get("description").and_then(|x| x.as_str()).map(clean_text).unwrap_or_default(),
+                        thumbnail: String::new(),
                         folder: folders.clone(),
                     });
                 }
@@ -457,6 +466,286 @@ fn walk_json(
         _ => {}
     }
 }
+
+// ---- video cover thumbnails (library assets)
+
+fn cover_hash(s: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+/// Image extension from the bytes (magic numbers), falling back to the URL.
+pub fn thumbnail_ext(bytes: &[u8], url_hint: &str) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "png"
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        "jpg"
+    } else if bytes.starts_with(b"GIF8") {
+        "gif"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        let path = url_hint.split(['?', '#']).next().unwrap_or(url_hint).to_ascii_lowercase();
+        match path.rsplit('.').next().unwrap_or("") {
+            "png" => "png",
+            "webp" => "webp",
+            "gif" => "gif",
+            "jpeg" | "jpg" => "jpg",
+            _ => "jpg",
+        }
+    }
+}
+
+/// Store cover bytes under the library's `.assets/bookmarks/` and return the
+/// library-relative path written to the bookmark.
+pub fn cache_cover(key: &str, bytes: &[u8], url_hint: &str) -> Option<String> {
+    if bytes.len() < 32 || bytes.len() > 8 * 1024 * 1024 { return None }
+    let root = crate::store::Store::root_dir();
+    let assets = crate::store::Store::assets_dir();
+    let dir = assets.join("bookmarks");
+    fdl_core::vfs::create_dir_all(&dir).ok()?;
+    let ext = thumbnail_ext(bytes, url_hint);
+    let name = format!("{:016x}.{ext}", cover_hash(key));
+    let path = dir.join(&name);
+    if !path.is_file() {
+        fdl_core::vfs::write(&path, bytes).ok()?;
+    }
+    let rel = assets.strip_prefix(&root).ok().map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| ".assets".into());
+    Some(format!("{rel}/bookmarks/{name}"))
+}
+
+#[cfg(target_family = "wasm")]
+pub fn image_bytes(_url: &str, _referer: Option<&str>) -> Option<Vec<u8>> { None }
+
+#[cfg(not(target_family = "wasm"))]
+pub fn image_bytes(url: &str, referer: Option<&str>) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::time::Duration;
+    let request = |proxy: bool| -> Option<Vec<u8>> {
+        let mut agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(4))
+            .timeout_read(Duration::from_secs(6));
+        if !proxy { agent = agent.try_proxy_from_env(false); }
+        let mut req = agent.build().get(url)
+            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+            .set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+        if let Some(r) = referer { req = req.set("Referer", r); }
+        let resp = req.call().ok()?;
+        let mut bytes = Vec::new();
+        resp.into_reader().take(8 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
+        (bytes.len() >= 32).then_some(bytes)
+    };
+    request(true).or_else(|| request(false))
+}
+
+/// Download `image_url` and store it as the cover for `key` (usually the page
+/// URL). Returns the library path.
+pub fn store_cover_url(image_url: &str, key: &str, referer: Option<&str>) -> Option<String> {
+    let bytes = image_bytes(image_url, referer)?;
+    cache_cover(key, &bytes, image_url)
+}
+
+fn yt_id(url: &url::Url) -> Option<String> {
+    let host = url.host_str()?.trim_start_matches("www.").to_ascii_lowercase();
+    if host == "youtu.be" {
+        return url.path_segments()?.next().filter(|s| !s.is_empty()).map(str::to_string);
+    }
+    if host.ends_with("youtube.com") {
+        if url.path() == "/watch" {
+            return url.query_pairs().find(|(k, _)| k == "v").map(|(_, v)| v.into_owned());
+        }
+        for prefix in ["/shorts/", "/embed/", "/live/"] {
+            if let Some(id) = url.path().strip_prefix(prefix) {
+                let id = id.split('/').next().unwrap_or("");
+                if !id.is_empty() { return Some(id.to_string()); }
+            }
+        }
+    }
+    None
+}
+
+fn vimeo_id(url: &url::Url) -> Option<String> {
+    let host = url.host_str()?.trim_start_matches("www.").to_ascii_lowercase();
+    if !host.ends_with("vimeo.com") { return None }
+    url.path_segments()?.find(|s| s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty()).map(str::to_string)
+}
+
+fn find_bvid(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i + 12 <= b.len() {
+        if b[i] == b'B' && b[i + 1] == b'V' && b[i + 2..i + 12].iter().all(|c| c.is_ascii_alphanumeric()) {
+            return Some(String::from_utf8_lossy(&b[i..i + 12]).into_owned());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_aid(s: &str) -> Option<String> {
+    if let Ok(u) = url::Url::parse(s)
+        && let Some((_, v)) = u.query_pairs().find(|(k, _)| k == "aid")
+        && !v.is_empty()
+        && v.chars().all(|c| c.is_ascii_digit())
+    {
+        return Some(v.into_owned());
+    }
+    let mut rest = s;
+    while let Some((at, prefix)) = rest.find("av").map(|at| (at, 2usize)).or_else(|| rest.find("aid=").map(|at| (at, 4usize))) {
+        let tail = &rest[at + prefix..];
+        let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 2 { return Some(digits) }
+        rest = &rest[at + 1..];
+    }
+    None
+}
+
+#[cfg(target_family = "wasm")]
+pub fn cover_url_for(_page_url: &str) -> Option<String> { None }
+
+#[cfg(not(target_family = "wasm"))]
+fn http_get_text(url: &str, referer: Option<&str>, limit: usize) -> Option<(String, String)> {
+    use std::io::Read as _;
+    use std::time::Duration;
+    let request = |proxy: bool| -> Option<(String, String)> {
+        let mut agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(4))
+            .timeout_read(Duration::from_secs(6));
+        if !proxy { agent = agent.try_proxy_from_env(false); }
+        let mut req = agent.build().get(url)
+            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+            .set("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8");
+        if let Some(r) = referer { req = req.set("Referer", r); }
+        let resp = req.call().ok()?;
+        let final_url = resp.get_url().to_string();
+        let mut buf = Vec::new();
+        resp.into_reader().take(limit as u64).read_to_end(&mut buf).ok()?;
+        Some((final_url, String::from_utf8_lossy(&buf).into_owned()))
+    };
+    request(true).or_else(|| request(false))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn meta_image(html: &str) -> Option<String> {
+    let tags = regex::Regex::new(r"(?is)<meta\b[^>]*>").ok()?;
+    let attrs = regex::Regex::new(r#"(?is)([a-zA-Z:_-]+)\s*=\s*["']([^"']*)["']"#).ok()?;
+    let keys = ["og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src"];
+    for tag in tags.find_iter(html) {
+        let (mut key, mut content) = (None::<String>, None::<String>);
+        for cap in attrs.captures_iter(tag.as_str()) {
+            let k = cap[1].to_ascii_lowercase();
+            let v = cap[2].replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'");
+            if k == "property" || k == "name" { key = Some(v.to_ascii_lowercase()); }
+            else if k == "content" { content = Some(v); }
+        }
+        if let (Some(k), Some(v)) = (key, content)
+            && keys.contains(&k.as_str()) && !v.trim().is_empty() {
+            let v = v.trim();
+            return Some(if let Some(rest) = v.strip_prefix("//") { format!("https://{rest}") } else { v.to_string() });
+        }
+    }
+    None
+}
+
+/// Resolve a video page URL to its cover image URL.
+#[cfg(not(target_family = "wasm"))]
+fn bili_cover_url(target: &str) -> Option<String> {
+    let query = if let Some(bv) = find_bvid(target) {
+        format!("bvid={bv}")
+    } else {
+        format!("aid={}", find_aid(target)?)
+    };
+    let api = format!("https://api.bilibili.com/x/web-interface/view?{query}");
+    let (_, body) = http_get_text(&api, Some("https://www.bilibili.com/"), 512 * 1024)?;
+    let v = serde_json::from_str::<serde_json::Value>(&body).ok()?;
+    let pic = v.pointer("/data/pic").and_then(|p| p.as_str()).filter(|p| !p.trim().is_empty())?;
+    Some(if let Some(rest) = pic.strip_prefix("//") { format!("https://{rest}") } else { pic.to_string() })
+}
+
+/// Resolve a video page URL to its cover image URL.
+#[cfg(not(target_family = "wasm"))]
+pub fn cover_url_for(page_url: &str) -> Option<String> {
+    let page_url = page_url.trim();
+    let u = url::Url::parse(page_url).ok()?;
+    let host = u.host_str()?.trim_start_matches("www.").to_ascii_lowercase();
+    let host = host.trim_start_matches("m.");
+    if let Some(id) = yt_id(&u) {
+        return Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+    }
+    if let Some(id) = vimeo_id(&u) {
+        return Some(format!("https://vumbnail.com/{id}.jpg"));
+    }
+    let bili = host.ends_with("bilibili.com") || host == "b23.tv";
+    if bili {
+        let mut target = page_url.to_string();
+        if (host == "b23.tv" || (find_bvid(&target).is_none() && find_aid(&target).is_none()))
+            && let Some((final_url, _)) = http_get_text(&target, Some("https://www.bilibili.com/"), 256 * 1024)
+        {
+            target = final_url;
+        }
+        if let Some(pic) = bili_cover_url(&target) {
+            return Some(pic);
+        }
+    }
+    if (video_site(page_url).is_some() || bili)
+        && let Some((final_url, html)) = http_get_text(page_url, None, 512 * 1024)
+        && let Some(img) = meta_image(&html)
+    {
+        if img.starts_with("http://") || img.starts_with("https://") { return Some(img); }
+        if let Ok(base) = url::Url::parse(&final_url)
+            && let Ok(joined) = base.join(&img)
+        {
+            return Some(joined.to_string());
+        }
+    }
+    None
+}
+
+/// Fetch cover thumbnails for video-site bookmarks (best effort, in parallel)
+/// and store them in the library's assets.
+#[cfg(not(target_family = "wasm"))]
+pub fn enrich_video_thumbnails(entries: &mut [Entry]) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let jobs: Vec<(usize, String)> = entries.iter().enumerate()
+        .filter(|(_, e)| e.thumbnail.is_empty() && video_site(&e.url).is_some())
+        .take(64)
+        .map(|(i, e)| (i, e.url.clone()))
+        .collect();
+    if jobs.is_empty() { return }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(18);
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::<(usize, String)>::new());
+    let workers = jobs.len().clamp(1, 8);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if std::time::Instant::now() >= deadline { break }
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((idx, url)) = jobs.get(i) else { break };
+                let Some(cover_url) = cover_url_for(url) else { continue };
+                let Some(bytes) = image_bytes(&cover_url, Some(url)) else { continue };
+                let Some(rel) = cache_cover(url, &bytes, &cover_url) else { continue };
+                if let Ok(mut r) = results.lock() {
+                    r.push((*idx, rel));
+                }
+            });
+        }
+    });
+    if let Ok(found) = results.into_inner() {
+        for (i, rel) in found {
+            if let Some(e) = entries.get_mut(i) {
+                e.thumbnail = rel;
+            }
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+pub fn enrich_video_thumbnails(_entries: &mut [Entry]) {}
 
 #[cfg(test)]
 mod tests {
@@ -576,5 +865,42 @@ mod tests {
         assert_eq!(video_site("https://m.youtube.com/watch?v=1"), Some("YouTube"));
         assert_eq!(video_site("https://v.qq.com/x/1"), Some("腾讯视频"));
         assert_eq!(video_site("https://www.example.com"), None);
+    }
+
+    #[test]
+    fn video_cover_urls_and_bookmark_thumbnails() {
+        let yt = url::Url::parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ").unwrap();
+        assert_eq!(yt_id(&yt).as_deref(), Some("dQw4w9WgXcQ"));
+        let short = url::Url::parse("https://youtu.be/abc123").unwrap();
+        assert_eq!(yt_id(&short).as_deref(), Some("abc123"));
+        let vimeo = url::Url::parse("https://vimeo.com/123456").unwrap();
+        assert_eq!(vimeo_id(&vimeo).as_deref(), Some("123456"));
+        assert_eq!(find_bvid("https://www.bilibili.com/video/BV1GJ411x7h7?p=1").as_deref(), Some("BV1GJ411x7h7"));
+        assert_eq!(find_aid("https://www.bilibili.com/video/av170001").as_deref(), Some("170001"));
+        #[cfg(not(target_family = "wasm"))]
+        {
+            assert_eq!(cover_url_for("https://youtu.be/abc123").as_deref(), Some("https://i.ytimg.com/vi/abc123/hqdefault.jpg"));
+            assert_eq!(cover_url_for("https://vimeo.com/123456").as_deref(), Some("https://vumbnail.com/123456.jpg"));
+        }
+        assert_eq!(thumbnail_ext(&[0x89, b'P', b'N', b'G', 0, 0, 0, 0], "x"), "png");
+        assert_eq!(thumbnail_ext(&[0xFF, 0xD8, 0, 0, 0, 0, 0, 0], "x"), "jpg");
+        let mut entries = vec![Entry {
+            title: "示例视频".into(),
+            url: "https://www.bilibili.com/video/BV1GJ411x7h7".into(),
+            description: String::new(),
+            thumbnail: ".assets/bookmarks/cover.jpg".into(),
+            folder: vec![],
+        }];
+        let doc = document(&entries, "Bookmarks");
+        let card = doc.blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::Bookmark(bm) => Some(bm.clone()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(card.thumbnail, ".assets/bookmarks/cover.jpg");
+        entries[0].thumbnail.clear();
+        assert!(document(&entries, "Bookmarks").blocks.iter().all(|b| match &b.kind {
+            BlockKind::Bookmark(bm) => bm.thumbnail.is_empty(),
+            _ => true,
+        }));
     }
 }

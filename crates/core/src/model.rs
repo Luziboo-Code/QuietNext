@@ -837,11 +837,13 @@ pub struct Countdown {
 /// cloud token we can't fetch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FileBlock {
-    /// `path` or `token`.
+    /// `path`, `token` or `url` (a remote video link shown as a player).
     pub src_kind: String,
     pub src: String,
     pub name: String,
     pub view: FileView,
+    /// Poster image (`.assets/…` or URL) for a remote video player.
+    pub poster: String,
 }
 
 /// 卡片视图 / 预览视图 (文本视图 is an inline `<source>` in a paragraph).
@@ -854,12 +856,14 @@ pub enum FileView {
 /// 红 / 橙 / 黄 / 绿 / 蓝 / 紫 / 灰; orange is the default.
 pub const COUNTDOWN_COLORS: [&str; 7] = ["#F76964", "#FF8800", "#FFC60A", "#62D256", "#4E83FD", "#935AF6", "#BBBFC4"];
 
-/// A web link shown as a card (title and description fetched from the page).
+/// A web link shown as a card (title, description and optional cover fetched
+/// from the page). `thumbnail` is a library asset path (`.assets/…`) or URL.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Bookmark {
     pub url: String,
     pub title: String,
     pub description: String,
+    pub thumbnail: String,
 }
 
 impl Default for Countdown {
@@ -1124,6 +1128,8 @@ impl Document {
             match &b.kind {
                 BlockKind::Image { src, .. } => out.push(src.clone()),
                 BlockKind::File(f) if f.src_kind == "path" => out.push(f.src.clone()),
+                BlockKind::File(f) if f.src_kind == "url" && !f.poster.is_empty() => out.push(f.poster.clone()),
+                BlockKind::Bookmark(b) if !b.thumbnail.is_empty() => out.push(b.thumbnail.clone()),
                 _ => {}
             }
             for r in &b.text.runs {

@@ -144,10 +144,11 @@ pub(crate) fn is_bookmark_path(p: &Path) -> bool {
 /// A browser bookmark export as a note of 网页书签 cards, grouped by folder.
 fn bookmark_document(path: &Path) -> anyhow::Result<Document> {
     let bytes = crate::store::read_bounded(path, IMPORT_FILE_LIMIT)?;
-    let entries = crate::bookmarks::parse(path, &bytes).map_err(anyhow::Error::msg)?;
+    let mut entries = crate::bookmarks::parse(path, &bytes).map_err(anyhow::Error::msg)?;
     if entries.is_empty() {
         anyhow::bail!("没有找到可导入的书签 / No bookmarks found");
     }
+    crate::bookmarks::enrich_video_thumbnails(&mut entries);
     let stem = path.file_stem().and_then(|s| s.to_str()).map(|s| s.trim().to_string()).unwrap_or_default();
     let lower = stem.to_ascii_lowercase();
     let title = if stem.is_empty() || matches!(lower.as_str(), "bookmarks" | "bookmarks bar" | "favorites" | "收藏夹" | "书签") {
@@ -819,7 +820,7 @@ impl Workspace {
         fdl_core::vfs::write(root.join("assets/report.pdf"), b"attachment-content").unwrap();
         let outside = root.parent().unwrap().join("outside-private.txt");
         fdl_core::vfs::write(&outside, b"PRIVATE-MUST-NOT-EXPORT").unwrap();
-        let file = FileBlock { src_kind: "path".into(), src: "assets/report.pdf".into(), name: "Report".into(), view: FileView::Card };
+        let file = crate::model::FileBlock { src_kind: "path".into(), src: "assets/report.pdf".into(), name: "Report".into(), view: crate::model::FileView::Card, poster: String::new() };
         let mut text = RichText::plain("Attachment: ");
         text.push("\u{fffc}", Marks { inline: Some(crate::docxml::to_inline(InlineKind::File(file))), ..Default::default() });
         let mut doc = Document { title: RichText::plain("Export safety"), blocks: vec![Block::new(BlockKind::Text, text)], ..Default::default() };

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 // The glob would bring gpui's own `#[gpui::test]` into scope and clash with
 // `#[test]` in the tests module, so the names the UI needs are listed.
 use gpui::{AnyElement, Context, Div, Entity, FontWeight, MouseButton, PathPromptOptions, SharedString, Window, deferred, div, prelude::*, px};
+use crate::model::{Block, BlockKind, Bookmark, FileBlock, FileView, RichText};
 use crate::theme::Theme;
 use crate::ui::icon;
 
@@ -171,10 +172,11 @@ pub fn stamp(secs: f64) -> String {
     if h > 0 { format!("[{h}:{m:02}:{s:02}]") } else { format!("[{m:02}:{s:02}]") }
 }
 
-/// The document the plugin writes: a source link, then one paragraph per
-/// subtitle line with its time.
-pub fn subtitle_markdown(bvid: &str, language: &str, lines: &[(f64, String)]) -> String {
-    let mut out = format!("原视频：[{bvid}](https://www.bilibili.com/video/{bvid})\n\n");
+/// The body of the document the plugin writes: one paragraph per subtitle
+/// line with its time. The video link itself becomes a bookmark card placed
+/// before these lines by the caller.
+pub fn subtitle_markdown(language: &str, lines: &[(f64, String)]) -> String {
+    let mut out = String::new();
     if !language.trim().is_empty() {
         out.push_str(&format!("字幕：{}\n\n", language.trim()));
     }
@@ -184,6 +186,62 @@ pub fn subtitle_markdown(bvid: &str, language: &str, lines: &[(f64, String)]) ->
         out.push_str(&format!("{} {text}\n\n", stamp(*t)));
     }
     out
+}
+
+/// Everything the Bilibili plugin produces for one imported video.
+#[derive(Clone, Debug, Default)]
+pub struct BilibiliFetched {
+    pub title: String,
+    pub url: String,
+    pub thumbnail: String,
+    pub markdown: String,
+    /// Bilibili embed player URL when the video-source option is on.
+    pub video_url: Option<String>,
+    /// Library asset path of the extracted audio when the audio-source option is on.
+    pub audio_path: Option<String>,
+    pub audio_name: String,
+}
+
+/// Build the imported note: a bookmark card with the video link and cover
+/// first, then the optional video/audio source, then the subtitle lines.
+pub fn bilibili_document(res: &BilibiliFetched) -> crate::model::Document {
+    let title = if res.title.trim().is_empty() { "B站视频".to_string() } else { res.title.clone() };
+    let mut doc = crate::markdown::parse_file(&res.markdown, &title, None);
+    let mut front = vec![Block::new(
+        BlockKind::Bookmark(Bookmark {
+            url: res.url.clone(),
+            title: title.clone(),
+            description: crate::settings::tr("哔哩哔哩 · 视频来源", "Bilibili · video source").to_string(),
+            thumbnail: res.thumbnail.clone(),
+        }),
+        RichText::default(),
+    )];
+    if let Some(asset) = res.audio_path.as_ref() {
+        front.push(Block::new(
+            BlockKind::File(FileBlock {
+                src_kind: "path".into(),
+                src: asset.clone(),
+                name: res.audio_name.clone(),
+                view: FileView::Preview,
+                poster: String::new(),
+            }),
+            RichText::default(),
+        ));
+    } else if let Some(embed) = res.video_url.as_ref() {
+        front.push(Block::new(
+            BlockKind::File(FileBlock {
+                src_kind: "url".into(),
+                src: embed.clone(),
+                name: title,
+                view: FileView::Preview,
+                poster: res.thumbnail.clone(),
+            }),
+            RichText::default(),
+        ));
+    }
+    front.append(&mut doc.blocks);
+    doc.blocks = front;
+    doc
 }
 
 /// The cookie a user pastes: either a whole `Cookie:` header or just the
@@ -223,10 +281,11 @@ mod net {
         serde_json::from_str(&body).map_err(|e| format!("{e}"))
     }
 
-    /// The view page's title, bvid, cid and every page's cid.
+    /// The view page's title, bvid, cover, cid and every page's cid.
     struct Info {
         title: String,
         bvid: String,
+        pic: String,
         cids: Vec<(String, String)>,
     }
 
@@ -253,6 +312,7 @@ mod net {
         let d = v.get("data").ok_or("视频信息为空")?;
         let title = d.get("title").and_then(|t| t.as_str()).unwrap_or("B站视频").to_string();
         let bvid = d.get("bvid").and_then(|b| b.as_str()).unwrap_or_default().to_string();
+        let pic = d.get("pic").and_then(|p| p.as_str()).unwrap_or("").to_string();
         let mut cids = vec![];
         if let Some(pages) = d.get("pages").and_then(|p| p.as_array()) {
             for (i, page) in pages.iter().enumerate() {
@@ -266,11 +326,10 @@ mod net {
             if cid.is_empty() { return Err("视频没有可用的分P信息".into()) }
             cids.push((cid, String::new()));
         }
-        Ok(Info { title, bvid, cids })
+        Ok(Info { title, bvid, pic, cids })
     }
 
-    /// The subtitle list of one page, via the WBI-signed player API.
-    fn subtitles_of(bvid: &str, cid: &str, cookie: &str) -> Result<Vec<serde_json::Value>, String> {
+    fn wbi_mixin(cookie: &str) -> Result<String, String> {
         let nav = json("https://api.bilibili.com/x/web-interface/nav", cookie).unwrap_or_default();
         let key = |field: &str| -> String {
             nav.pointer(&format!("/data/wbi_img/{field}"))
@@ -282,8 +341,17 @@ mod net {
         };
         let (img, sub) = (key("img_url"), key("sub_url"));
         if img.is_empty() || sub.is_empty() { return Err("拿不到 WBI 签名密钥，请稍后再试".into()) }
-        let wts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let q = wbi_query(&[("bvid", bvid.to_string()), ("cid", cid.to_string())], &mixin_key(&img, &sub), wts);
+        Ok(mixin_key(&img, &sub))
+    }
+
+    fn wts() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    }
+
+    /// The subtitle list of one page, via the WBI-signed player API.
+    fn subtitles_of(bvid: &str, cid: &str, cookie: &str) -> Result<Vec<serde_json::Value>, String> {
+        let mixin = wbi_mixin(cookie)?;
+        let q = wbi_query(&[("bvid", bvid.to_string()), ("cid", cid.to_string())], &mixin, wts());
         let p = json(&format!("https://api.bilibili.com/x/player/wbi/v2?{q}"), cookie)?;
         let code = p.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
         if code != 0 {
@@ -308,8 +376,94 @@ mod net {
         list.iter().filter(|v| v.get("subtitle_url").and_then(|u| u.as_str()).is_some_and(|u| !u.is_empty())).min_by_key(|v| score(v))
     }
 
-    /// Fetch the subtitles of a Bilibili video (or all pages of it) as one note.
-    pub fn fetch(input: &str, cookie: &str) -> Result<(String, String), String> {
+    /// Extract the first audio stream of a video into `.assets/media/…m4a`.
+    fn extract_audio(bvid: &str, cid: &str, cookie: &str, title: &str) -> Result<(String, String), String> {
+        if cid.is_empty() { return Err("视频没有可用的分P信息，无法提取音频".into()) }
+        let mixin = wbi_mixin(cookie)?;
+        let q = wbi_query(&[
+            ("bvid", bvid.to_string()),
+            ("cid", cid.to_string()),
+            ("fnval", "16".to_string()),
+            ("qn", "64".to_string()),
+            ("fourk", "1".to_string()),
+        ], &mixin, wts());
+        let p = json(&format!("https://api.bilibili.com/x/player/wbi/playurl?{q}"), cookie)
+            .map_err(|e| format!("读取音频流地址失败：{e}"))?;
+        let code = p.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+        if code != 0 {
+            let msg = p.get("message").and_then(|m| m.as_str()).unwrap_or("读取音频流地址失败");
+            return Err(format!("读取音频流地址失败：{msg}"));
+        }
+        let data = p.get("data").ok_or("音频流信息为空")?;
+        let mut stream_url = String::new();
+        let mut best = 0i64;
+        if let Some(audio) = data.get("dash").and_then(|d| d.get("audio")).and_then(|a| a.as_array()) {
+            for item in audio {
+                let url = item.get("baseUrl").or_else(|| item.get("base_url")).and_then(|u| u.as_str()).unwrap_or("");
+                if url.is_empty() { continue }
+                let bandwidth = item.get("bandwidth").and_then(|b| b.as_i64()).unwrap_or(0);
+                let mime = item.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
+                let preferred = mime.contains("mp4") || mime.contains("m4a") || mime.is_empty();
+                if stream_url.is_empty() || (preferred && bandwidth > best) {
+                    stream_url = url.to_string();
+                    best = bandwidth;
+                }
+            }
+        }
+        if stream_url.is_empty()
+            && let Some(url) = data.pointer("/durl/0/url").and_then(|u| u.as_str())
+        {
+            stream_url = url.to_string();
+        }
+        if stream_url.is_empty() { return Err("这个视频没有可用的音频流".into()) }
+        if stream_url.starts_with("//") { stream_url = format!("https:{stream_url}"); }
+        let root = crate::store::Store::root_dir();
+        let assets = crate::store::Store::assets_dir();
+        let dir = assets.join("media");
+        fdl_core::vfs::create_dir_all(&dir).map_err(|e| format!("无法创建媒体目录：{e}"))?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash as _, Hasher as _};
+        format!("{bvid}:{cid}").hash(&mut h);
+        let name = format!("{:016x}.m4a", h.finish());
+        let dest = dir.join(&name);
+        if !dest.is_file() || fdl_core::vfs::metadata(&dest).map(|m| m.len()).unwrap_or(0) < 1024 {
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(10))
+                .timeout_read(Duration::from_secs(60))
+                .build();
+            let mut req = agent.get(&stream_url)
+                .set("User-Agent", UA)
+                .set("Referer", "https://www.bilibili.com/");
+            if !cookie.is_empty() { req = req.set("Cookie", cookie); }
+            let resp = req.call().map_err(|e| format!("下载音频流失败：{e}"))?;
+            let tmp = dest.with_extension("m4a.tmp");
+            {
+                use std::io::{Read as _, Write as _};
+                let mut reader = resp.into_reader().take(512 * 1024 * 1024);
+                let mut out = std::fs::File::create(&tmp).map_err(|e| format!("无法写入音频文件：{e}"))?;
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = reader.read(&mut buf).map_err(|e| format!("下载音频流失败：{e}"))?;
+                    if n == 0 { break }
+                    out.write_all(&buf[..n]).map_err(|e| format!("无法写入音频文件：{e}"))?;
+                }
+                out.flush().ok();
+            }
+            if fdl_core::vfs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) < 1024 {
+                let _ = std::fs::remove_file(&tmp);
+                return Err("下载到的音频流为空".into());
+            }
+            std::fs::rename(&tmp, &dest).map_err(|e| format!("保存音频文件失败：{e}"))?;
+        }
+        let rel = assets.strip_prefix(&root).ok().map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| ".assets".into());
+        let clean_title = title.trim().chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect::<String>();
+        Ok((format!("{rel}/media/{name}"), format!("{clean_title}.m4a")))
+    }
+
+    /// Fetch subtitles (and optionally a video/audio source) of a Bilibili
+    /// video or all pages of it.
+    pub fn fetch(input: &str, cookie: &str, media_mode: &str) -> Result<BilibiliFetched, String> {
         let cookie = cookie_header(cookie);
         let info = info(input, &cookie)?;
         let mut lines: Vec<(f64, String)> = vec![];
@@ -338,8 +492,40 @@ mod net {
         }
         if lines.is_empty() { return Err("字幕内容为空".into()) }
         let f = Fetched { title: info.title, language: languages.join(" / "), lines };
-        let md = subtitle_markdown(&info.bvid, &f.language, &f.lines);
-        Ok((f.title, md))
+        let page_url = format!("https://www.bilibili.com/video/{}", info.bvid);
+        let pic = if let Some(rest) = info.pic.strip_prefix("//") { format!("https://{rest}") } else { info.pic.clone() };
+        let thumbnail = if pic.is_empty() {
+            String::new()
+        } else {
+            crate::bookmarks::store_cover_url(&pic, &page_url, Some("https://www.bilibili.com/")).unwrap_or_default()
+        };
+        let first_cid = info.cids.first().map(|(c, _)| c.clone()).unwrap_or_default();
+        let mut video_url = None;
+        let mut audio_path = None;
+        let mut audio_name = String::new();
+        match media_mode {
+            "video" => {
+                let mut embed = format!("https://player.bilibili.com/player.html?bvid={}&high_quality=1&danmaku=0&autoplay=0", info.bvid);
+                if !first_cid.is_empty() { embed.push_str(&format!("&cid={first_cid}")); }
+                video_url = Some(embed);
+            }
+            "audio" => {
+                let (rel, name) = extract_audio(&info.bvid, &first_cid, &cookie, &f.title)?;
+                audio_path = Some(rel);
+                audio_name = name;
+            }
+            _ => {}
+        }
+        let markdown = subtitle_markdown(&f.language, &f.lines);
+        Ok(BilibiliFetched {
+            title: f.title,
+            url: page_url,
+            thumbnail,
+            markdown,
+            video_url,
+            audio_path,
+            audio_name,
+        })
     }
 }
 
@@ -347,7 +533,7 @@ mod net {
 pub use net::fetch;
 
 #[cfg(target_family = "wasm")]
-pub fn fetch(_input: &str, _cookie: &str) -> Result<(String, String), String> {
+pub fn fetch(_input: &str, _cookie: &str, _media_mode: &str) -> Result<BilibiliFetched, String> {
     Err("浏览器版本无法读取 B 站字幕".into())
 }
 
@@ -612,6 +798,8 @@ impl crate::app::Workspace {
             div().flex_1().min_w(px(0.)).text_size(px(12.)).line_height(px(18.))
                 .text_color(if ok { Theme::text_caption() } else { Theme::danger() }).child(m)
         });
+        let media = crate::settings::prefs().bilibili_media;
+        let media_sel = match media.as_str() { "video" => 1, "audio" => 2, _ => 0 };
         div().flex().flex_col().gap(px(10.))
             .child(div().flex().flex_col().gap(px(4.))
                 .child(div().text_size(px(11.5)).text_color(Theme::text_caption()).child(tr("视频链接", "Video link")))
@@ -623,6 +811,20 @@ impl crate::app::Workspace {
                         "Cookie (SESSDATA, stored on this computer only) — Bilibili subtitles need a signed-in session; filled once",
                     )))
                 .child(field(self.plugin_cookie.clone())))
+            .child(div().flex().items_center().justify_between().gap(px(12.))
+                .child(div().min_w(px(0.)).flex().flex_col().gap(px(2.))
+                    .child(div().text_size(px(11.5)).text_color(Theme::text_caption())
+                        .child(tr("媒体源（可选）", "Media source (optional)")))
+                    .child(div().text_size(px(10.5)).line_height(px(15.)).text_color(Theme::text_placeholder())
+                        .child(tr("视频源：在文档中插入视频播放器；音频源：提取视频音频并插入文档。",
+                            "Video: insert a video player into the document; Audio: extract the soundtrack into the document."))))
+                .child(crate::settings::segmented(
+                    "bili-media",
+                    &[tr("不附加", "None"), tr("视频源", "Video"), tr("音频源", "Audio")],
+                    media_sel,
+                    |w, i, cx| w.set_pref(|p| p.bilibili_media = ["", "video", "audio"][i].into(), cx),
+                    cx,
+                )))
             .child(div().flex().items_center().gap(px(12.)).child(run).children(msg))
     }
 
@@ -721,14 +923,16 @@ impl crate::app::Workspace {
         self.plugin_busy = true;
         self.plugin_msg = Some((true, crate::settings::tr("正在提取字幕…", "Fetching subtitles…").into()));
         cx.notify();
-        let work = cx.background_executor().spawn(async move { crate::plugins::fetch(&url, &cookie) });
+        let media = crate::settings::prefs().bilibili_media;
+        let work = cx.background_executor().spawn(async move { crate::plugins::fetch(&url, &cookie, &media) });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |w, window, cx| {
                 w.plugin_busy = false;
                 match result {
-                    Ok((title, md)) => {
-                        let doc = crate::markdown::parse_file(&md, &title, None);
+                    Ok(res) => {
+                        let title = res.title.clone();
+                        let doc = crate::plugins::bilibili_document(&res);
                         match w.store.create_from(&doc) {
                             Ok(id) => {
                                 w.entries = w.store.list();
@@ -791,5 +995,45 @@ mod tests {
         assert_eq!(cookie_header("abc123"), "SESSDATA=abc123");
         assert_eq!(cookie_header("Cookie: SESSDATA=abc123; buvid3=1"), "SESSDATA=abc123; buvid3=1");
         assert_eq!(cookie_header("  "), "");
+    }
+
+    #[test]
+    fn imported_note_starts_with_a_cover_bookmark_and_optional_media() {
+        let md = subtitle_markdown("中文", &[(1., "大家好".into()), (4., "欢迎".into())]);
+        assert!(!md.contains("原视频"));
+        assert!(md.starts_with("字幕：中文"));
+        let base = BilibiliFetched {
+            title: "测试视频".into(),
+            url: "https://www.bilibili.com/video/BV1GJ411x7h7".into(),
+            thumbnail: ".assets/bookmarks/cover.jpg".into(),
+            markdown: md.clone(),
+            video_url: None,
+            audio_path: None,
+            audio_name: String::new(),
+        };
+        let doc = bilibili_document(&base);
+        let bookmark = doc.blocks.first().and_then(|b| match &b.kind {
+            BlockKind::Bookmark(bm) => Some(bm.clone()),
+            _ => None,
+        }).expect("bookmark at the front");
+        assert_eq!(bookmark.url, "https://www.bilibili.com/video/BV1GJ411x7h7");
+        assert_eq!(bookmark.title, "测试视频");
+        assert_eq!(bookmark.thumbnail, ".assets/bookmarks/cover.jpg");
+        assert!(doc.blocks.iter().any(|b| matches!(b.text.text.as_str(), s if s.contains("大家好"))));
+
+        let video = BilibiliFetched {
+            video_url: Some("https://player.bilibili.com/player.html?bvid=BV1GJ411x7h7&cid=1".into()),
+            ..base.clone()
+        };
+        let doc = bilibili_document(&video);
+        assert!(matches!(&doc.blocks[1].kind, BlockKind::File(f) if f.src_kind == "url" && f.poster == ".assets/bookmarks/cover.jpg" && f.view == FileView::Preview));
+
+        let audio = BilibiliFetched {
+            audio_path: Some(".assets/media/abc.m4a".into()),
+            audio_name: "测试视频.m4a".into(),
+            ..base
+        };
+        let doc = bilibili_document(&audio);
+        assert!(matches!(&doc.blocks[1].kind, BlockKind::File(f) if f.src_kind == "path" && f.src == ".assets/media/abc.m4a" && f.view == FileView::Preview && f.name == "测试视频.m4a"));
     }
 }

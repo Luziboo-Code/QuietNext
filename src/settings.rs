@@ -194,6 +194,10 @@ pub struct Preferences {
     /// libraries are not loaded at app start; this list is the opt-in state.
     #[serde(default)]
     pub extensions_on: Vec<String>,
+    /// B 站字幕扩展: optional media source inserted with subtitles.
+    /// "" none, "video" a video player, "audio" an extracted audio track.
+    #[serde(default)]
+    pub bilibili_media: String,
     /// EPUB 阅读: 字体样式 ("", "serif", "sans", "kai", "mono").
     #[serde(default)]
     pub epub_font: String,
@@ -290,7 +294,7 @@ pub struct AiProfile {
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), icon_color: true, ai_provider: String::new(), ai_profiles: Vec::new(), move_recent: Vec::new(), sidebar_color: String::new(), plugins_off: Vec::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ai_recent_skills: Vec::new(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, dedupe_keep_latest: false, extensions_on: Vec::new(), epub_font: String::new(), epub_font_size: epub_font_size_default(), epub_line_height: epub_line_height_default(), epub_para_gap: epub_para_gap_default(), epub_double_page: false, epub_theme: String::new(), backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), icon_color: true, ai_provider: String::new(), ai_profiles: Vec::new(), move_recent: Vec::new(), sidebar_color: String::new(), plugins_off: Vec::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ai_recent_skills: Vec::new(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, dedupe_keep_latest: false, extensions_on: Vec::new(), bilibili_media: String::new(), epub_font: String::new(), epub_font_size: epub_font_size_default(), epub_line_height: epub_line_height_default(), epub_para_gap: epub_para_gap_default(), epub_double_page: false, epub_theme: String::new(), backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
     }
 }
 
@@ -607,7 +611,7 @@ fn filter_fonts(term: &str, families: &[String]) -> Vec<String> {
 }
 
 /// A segmented control: a grey groove and a white selected pill.
-fn segmented(id: &'static str, labels: &[&'static str], selected: usize, on: impl Fn(&mut Workspace, usize, &mut Context<Workspace>) + Clone + 'static, cx: &mut Context<Workspace>) -> Div {
+pub(crate) fn segmented(id: &'static str, labels: &[&'static str], selected: usize, on: impl Fn(&mut Workspace, usize, &mut Context<Workspace>) + Clone + 'static, cx: &mut Context<Workspace>) -> Div {
     div().flex_none().h(px(28.)).p(px(2.)).flex().gap(px(2.)).rounded(px(9.)).bg(Theme::fill_hover_strong())
         .children(labels.iter().enumerate().map(|(i, label)| {
             let on = on.clone();
@@ -2254,6 +2258,7 @@ impl Workspace {
                         let _ = crate::sync::save_config(&crate::store::Store::root_dir(), &w.sync_config);
                         w.entries = w.store.list();
                         w.sort();
+                        w.reload_xiangqi_records();
                         // `.quiet/preferences.json` carries 模板 (and the other
                         // settings): read the downloaded copy into this window
                         // now, instead of waiting for the next launch.
@@ -2312,6 +2317,7 @@ impl Workspace {
                         w.sync_config.last_status = msg.clone();
                         w.entries = w.store.list();
                         w.sort();
+                        w.reload_xiangqi_records();
                         // 模板 and the other preferences may have come down too.
                         if r.downloaded > 0 || r.moved > 0 {
                             load();
