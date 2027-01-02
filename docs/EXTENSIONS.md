@@ -127,4 +127,4 @@ python extensions/package_qxext.py \
 
 - 提取字幕新建文档时，文档开头先插入一张**网页书签卡片**（视频链接、标题与视频封面缩略图），封面下载到 `.assets/bookmarks/`。
 - 「导入浏览器书签」会为识别到的视频网站书签（哔哩哔哩、YouTube、Vimeo 及支持 `og:image` 的视频站点）并发抓取封面缩略图，保存为书签缩略图；失败时保留无图卡片。粘贴视频链接为书签时也会尝试下载同一封面。
-- B 站插件设置中新增可选「媒体源」：**不附加**、**视频源**（在书签后插入视频播放器卡片，点击打开视频播放窗口，Windows 使用 WebView2 嵌入 B 站播放器；其它系统交给默认浏览器）、**音频源**（通过 B 站 playurl 接口提取音频流到 `.assets/media/…m4a` 并作为预览视图音频附件插入文档，点击文档内的播放按钮直接播放，不弹出窗口；Windows 使用系统 MediaPlayer，macOS 使用 AVAudioPlayer）。选项保存在 `Preferences.bilibili_media`。
+- B 站插件设置中新增可选「媒体源」：**不附加**、**视频源**（在书签后插入视频播放器卡片，点击卡片直接在文档内嵌播放器中播放，不弹出窗口；Windows 使用 WebView2 贴合视频块位置并随页面滚动同步、滚出页面后自动收起；其它系统交给默认浏览器）、**音频源**（通过 B 站 playurl 接口提取音频流到 `.assets/media/…m4a` 并作为预览视图音频附件插入文档，点击文档内的播放按钮直接播放，不弹出窗口；Windows 使用系统 MediaPlayer，macOS 使用 AVAudioPlayer）。选项保存在 `Preferences.bilibili_media`。

@@ -226,6 +226,8 @@ pub struct Editor {
     /// Window origin of the editor (last frame); overlays are placed relative
     /// to it.
     pub content_origin: Rc<Cell<Point<Pixels>>>,
+    /// Last known bounds of the page list, shared with elements painted inside it.
+    pub viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Last-frame layout lookups the overlays were positioned from.
     pub probes: RefCell<Vec<(super::overlays::Probe, Option<Bounds<Pixels>>)>>,
     pub marked: Option<(BlockId, Range<usize>)>,
@@ -500,6 +502,7 @@ impl Editor {
             links: Default::default(),
             mention: None,
             content_origin: Rc::new(Cell::new(Point::default())),
+            viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             probes: RefCell::new(vec![]),
             marked: None,
             dragging: false,

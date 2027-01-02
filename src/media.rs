@@ -1,85 +1,155 @@
-//! Remote video playback window: a native player for Bilibili video links.
-//! Local audio plays inline in the document with the system media player.
-//! Windows uses an embedded WebView2 (HTML5 `<iframe>`/`<video>`); other
-//! platforms hand the URL to the default browser.
+//! Remote video plays inline inside the document: a WebView2 child window is
+//! placed over the video block and clipped to the page viewport. Local audio
+//! plays inline with the system media player. Other platforms hand the URL to
+//! the default browser.
 
-#[derive(Clone, Debug)]
-pub enum MediaRequest {
-    Video { url: String, title: String },
+pub fn inline_video_activate(
+    window: &mut gpui::Window,
+    block_id: u64,
+    url: &str,
+    title: &str,
+    bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    viewport: gpui::Bounds<gpui::Pixels>,
+) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        inline::activate(window, block_id, url, title, bounds, viewport)?;
+        Ok(true)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, block_id, title, bounds, viewport);
+        let mut cmd = if cfg!(target_os = "macos") {
+            std::process::Command::new("open")
+        } else {
+            std::process::Command::new("xdg-open")
+        };
+        cmd.arg(url).spawn().map_err(|e| format!("{}: {e}", crate::settings::tr("无法打开播放器", "Could not open the player")))?;
+        Ok(false)
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub async fn play(request: MediaRequest, _parent: usize, _cx: &mut gpui::AsyncApp) -> Result<(), String> {
-    let MediaRequest::Video { url: .. } = request;
-    let mut cmd = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    cmd.arg(url).spawn().map_err(|e| format!("{}: {e}", crate::settings::tr("无法打开播放器", "Could not open the player")))?;
-    Ok(())
+pub async fn inline_video_ensure(_parent: usize, _cx: &mut gpui::AsyncApp) -> Result<(), String> { Ok(()) }
+
+#[cfg(target_os = "windows")]
+pub async fn inline_video_ensure(parent: usize, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+    inline::ensure(parent as isize, cx).await
+}
+
+pub fn inline_video_place(
+    window: &mut gpui::Window,
+    block_id: u64,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    viewport: gpui::Bounds<gpui::Pixels>,
+) {
+    #[cfg(target_os = "windows")]
+    inline::place(window, block_id, bounds, viewport);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (window, block_id, bounds, viewport);
+}
+
+pub fn inline_video_active(block_id: u64) -> bool {
+    #[cfg(target_os = "windows")]
+    { inline::active(block_id) }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = block_id; false }
+}
+
+pub fn inline_video_close(block_id: Option<u64>) {
+    #[cfg(target_os = "windows")]
+    inline::close(block_id);
+    #[cfg(not(target_os = "windows"))]
+    let _ = block_id;
+}
+
+pub fn inline_video_frame_begin(window: &mut gpui::Window) {
+    #[cfg(target_os = "windows")]
+    inline::frame_begin(window);
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
 }
 
 #[cfg(target_os = "windows")]
-pub async fn play(request: MediaRequest, parent: usize, cx: &mut gpui::AsyncApp) -> Result<(), String> {
-    webview::play(request, parent, cx).await
-}
-
-#[cfg(target_os = "windows")]
-mod webview {
-    use super::MediaRequest;
+mod inline {
+    use gpui::{Bounds, Pixels, Window};
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::time::Duration;
     use web_time::Instant;
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
-    use webview2_com::{CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler};
+    use webview2_com::{
+        CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+        CreateCoreWebView2EnvironmentCompletedHandler,
+    };
     use windows::core::{HSTRING, PCWSTR, w};
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH, UpdateWindow};
+    use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
-    const CLASS_NAME: PCWSTR = w!("QuietNextMediaPlayer");
     const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 
     type Slot<T> = Rc<RefCell<Option<T>>>;
 
-    struct Session {
-        hwnd: isize,
+    #[derive(Clone, Copy)]
+    struct RectF { x: f32, y: f32, w: f32, h: f32 }
+
+    fn rect_of(b: Bounds<Pixels>) -> RectF {
+        RectF { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: f32::from(b.size.width), h: f32::from(b.size.height) }
+    }
+
+    struct Active {
+        block_id: u64,
+        owner: isize,
+        url: String,
+        title: String,
+        bounds: Option<RectF>,
+        viewport: Option<RectF>,
+        scale: f32,
+    }
+
+    struct State {
+        active: Option<Active>,
+        env: Option<ICoreWebView2Environment>,
         controller: Option<ICoreWebView2Controller>,
+        web: Option<ICoreWebView2>,
+        host: isize,
+        owner: isize,
+        loaded_url: String,
+        generation: u64,
+        seen_generation: u64,
+        frame_scheduled: bool,
+        creating: bool,
+        scale: f32,
+    }
+
+    impl State {
+        const fn new() -> Self {
+            Self {
+                active: None, env: None, controller: None, web: None, host: 0, owner: 0,
+                loaded_url: String::new(), generation: 0, seen_generation: 0,
+                frame_scheduled: false, creating: false, scale: 1.,
+            }
+        }
     }
 
     thread_local! {
-        static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+        static STATE: RefCell<State> = const { RefCell::new(State::new()) };
     }
 
-    fn drop_session(hwnd: HWND) {
-        let taken = SESSION.with(|s| {
-            let mut s = s.borrow_mut();
-            if s.as_ref().is_some_and(|x| x.hwnd == hwnd.0 as isize) { s.take() } else { None }
-        });
-        if let Some(ses) = taken
-            && let Some(c) = ses.controller {
-            unsafe { let _ = c.Close(); }
-        }
+    fn is_window(owner: isize) -> bool {
+        owner != 0 && unsafe { IsWindow(Some(HWND(owner as *mut std::ffi::c_void))) }.as_bool()
     }
 
-    fn resize_controller(hwnd: HWND) {
-        let c = SESSION.with(|s| s.borrow().as_ref().filter(|x| x.hwnd == hwnd.0 as isize).and_then(|x| x.controller.clone()));
-        let Some(c) = c else { return };
-        let mut rc = RECT::default();
-        if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
-            unsafe { let _ = c.SetBounds(rc); }
-        }
-    }
-
-    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        match msg {
-            WM_SIZE => { resize_controller(hwnd); LRESULT(0) }
-            WM_CLOSE => { let _ = unsafe { DestroyWindow(hwnd) }; LRESULT(0) }
-            WM_DESTROY => { drop_session(hwnd); LRESULT(0) }
-            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    fn close_handles(st: &mut State) {
+        let controller = st.controller.take();
+        let host = st.host;
+        st.host = 0;
+        st.web = None;
+        st.loaded_url.clear();
+        if let Some(c) = controller { unsafe { let _ = c.Close(); } }
+        if host != 0 && is_window(host) {
+            unsafe { let _ = DestroyWindow(HWND(host as *mut std::ffi::c_void)); }
         }
     }
 
@@ -87,177 +157,340 @@ mod webview {
         s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
     }
 
-    fn page_html(req: &MediaRequest) -> String {
-        let MediaRequest::Video { url, title } = req;
+    fn autoplay_url(url: &str) -> String {
+        if url.contains("player.bilibili.com") {
+            if url.contains("autoplay=0") { url.replace("autoplay=0", "autoplay=1") }
+            else if url.contains("autoplay=") { url.to_string() }
+            else { format!("{url}&autoplay=1") }
+        } else { url.to_string() }
+    }
+
+    fn page_html(url: &str, title: &str) -> String {
+        let url = autoplay_url(url);
         let lower = url.to_ascii_lowercase();
         let media = if [".mp4", ".webm", ".mov", ".m4v"].iter().any(|e| lower.contains(e)) {
-            format!("<video controls autoplay playsinline src=\"{}\"></video>", html_escape(url))
+            format!("<video controls autoplay playsinline src=\"{}\"></video>", html_escape(&url))
         } else {
             format!(
                 "<iframe src=\"{}\" allow=\"autoplay; fullscreen; encrypted-media; picture-in-picture\" allowfullscreen frameborder=\"0\"></iframe>",
-                html_escape(url)
+                html_escape(&url)
             )
         };
         format!(
             "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title><style>\
-             html,body{{margin:0;width:100%;height:100%;background:#0c0d10;overflow:hidden}}\
+             html,body{{margin:0;width:100%;height:100%;background:#000;overflow:hidden}}\
              iframe,video{{border:0;width:100%;height:100%;display:block;background:#000}}\
              </style></head><body>{}</body></html>",
             html_escape(title), media
         )
     }
 
+    fn blank_html() -> String {
+        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{margin:0;width:100%;height:100%;background:#000;overflow:hidden}</style></head><body></body></html>".to_string()
+    }
+
+    fn placement(a: &Active) -> Option<(i32, i32, i32, i32, RECT)> {
+        let b = a.bounds?;
+        let vp = a.viewport.unwrap_or(b);
+        let l = b.x.max(vp.x);
+        let t = b.y.max(vp.y);
+        let r = (b.x + b.w).min(vp.x + vp.w);
+        let bt = (b.y + b.h).min(vp.y + vp.h);
+        if r - l < 2. || bt - t < 2. { return None; }
+        let s = a.scale.max(0.1);
+        let hx = (l * s).round() as i32;
+        let hy = (t * s).round() as i32;
+        let hw = ((r - l) * s).round().max(1.) as i32;
+        let hh = ((bt - t) * s).round().max(1.) as i32;
+        let cx = -((l - b.x) * s).round() as i32;
+        let cy = -((t - b.y) * s).round() as i32;
+        let cw = (b.w * s).round().max(1.) as i32;
+        let ch = (b.h * s).round().max(1.) as i32;
+        let content = RECT { left: cx, top: cy, right: cx + cw, bottom: cy + ch };
+        Some((hx, hy, hw, hh, content))
+    }
+
+    fn sync_controller(owner: isize) {
+        let (host, controller, web, placement, show_url, hide_blank) = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let Some(a) = st.active.as_ref() else { return (0, None, None, None, None, false); };
+            let (a_owner, a_url, a_title, p) = (a.owner, a.url.clone(), a.title.clone(), placement(a));
+            if a_owner != owner { return (0, None, None, None, None, false); }
+            let host = st.host;
+            let controller = st.controller.clone();
+            let web = st.web.clone();
+            let show_url = if p.is_some() && st.loaded_url != a_url {
+                st.loaded_url = a_url.clone();
+                Some((a_url, a_title))
+            } else { None };
+            let hide_blank = p.is_none() && !st.loaded_url.is_empty();
+            if hide_blank { st.loaded_url.clear(); }
+            (host, controller, web, p, show_url, hide_blank)
+        });
+        let host_hwnd = HWND(host as *mut std::ffi::c_void);
+        if host != 0 {
+            if let Some((hx, hy, hw, hh, content)) = placement {
+                unsafe {
+                    let _ = SetWindowPos(host_hwnd, None, hx, hy, hw, hh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    if let Some(c) = controller {
+                        let _ = c.SetBounds(content);
+                        let _ = c.SetIsVisible(true);
+                    }
+                }
+            } else {
+                unsafe {
+                    if let Some(c) = controller {
+                        let _ = c.SetIsVisible(false);
+                    }
+                    let _ = ShowWindow(host_hwnd, SW_HIDE);
+                }
+            }
+        }
+        if let Some(web) = web {
+            if let Some((url, title)) = show_url {
+                unsafe { let _ = web.NavigateToString(&HSTRING::from(page_html(&url, &title))); }
+            } else if hide_blank {
+                unsafe { let _ = web.NavigateToString(&HSTRING::from(blank_html())); }
+            }
+        }
+    }
+
+    pub(super) fn activate(window: &mut Window, block_id: u64, url: &str, title: &str, bounds: Option<Bounds<Pixels>>, viewport: Bounds<Pixels>) -> Result<(), String> {
+        let owner = crate::printing::parent_of(window) as isize;
+        if owner == 0 || !is_window(owner) {
+            return Err(crate::settings::text("无法访问当前窗口").to_string());
+        }
+        let scale = window.scale_factor();
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.owner != owner {
+                close_handles(&mut st);
+                st.owner = owner;
+            }
+            let old_owner = st.active.as_ref().map(|a| a.owner);
+            if old_owner.is_some_and(|o| o != owner) {
+                close_handles(&mut st);
+            }
+            st.active = Some(Active {
+                block_id, owner, url: url.to_string(), title: title.to_string(),
+                bounds: bounds.map(rect_of), viewport: Some(rect_of(viewport)), scale,
+            });
+            st.generation = st.generation.wrapping_add(1);
+            st.seen_generation = st.generation;
+            st.frame_scheduled = false;
+            st.scale = scale;
+        });
+        sync_controller(owner);
+        Ok(())
+    }
+
+    pub(super) fn place(window: &mut Window, block_id: u64, bounds: Bounds<Pixels>, viewport: Bounds<Pixels>) {
+        let owner = crate::printing::parent_of(window) as isize;
+        let scale = window.scale_factor();
+        let changed = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let Some(a) = st.active.as_mut() else { return false; };
+            if a.block_id != block_id || a.owner != owner { return false; }
+            a.bounds = Some(rect_of(bounds));
+            a.viewport = Some(rect_of(viewport));
+            a.scale = scale;
+            st.seen_generation = st.generation;
+            st.scale = scale;
+            true
+        });
+        if changed { sync_controller(owner); }
+    }
+
+    pub(super) fn active(block_id: u64) -> bool {
+        STATE.with(|s| s.borrow().active.as_ref().is_some_and(|a| a.block_id == block_id))
+    }
+
+    pub(super) fn close(block_id: Option<u64>) {
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let matches = match block_id {
+                Some(id) => st.active.as_ref().is_some_and(|a| a.block_id == id),
+                None => st.active.is_some(),
+            };
+            if !matches { return; }
+            st.active = None;
+            close_handles(&mut st);
+            st.generation = st.generation.wrapping_add(1);
+            st.frame_scheduled = false;
+        });
+    }
+
+    pub(super) fn frame_begin(window: &mut Window) {
+        let owner = crate::printing::parent_of(window) as isize;
+        let scheduled = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let a = st.active.as_ref()?;
+            if a.owner != owner || st.frame_scheduled || !is_window(owner) { return None; }
+            st.generation = st.generation.wrapping_add(1);
+            st.frame_scheduled = true;
+            Some((owner, st.generation))
+        });
+        if let Some((owner, frame_no)) = scheduled {
+            window.on_next_frame(move |window, _| frame_end(owner, frame_no, window));
+        }
+    }
+
+    fn frame_end(owner: isize, frame_no: u64, window: &mut Window) {
+        let deactivated = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if frame_no != st.generation { return false; }
+            st.frame_scheduled = false;
+            let Some(a) = st.active.as_ref() else { return false; };
+            if a.owner != owner { return false; }
+            if st.seen_generation != frame_no {
+                st.active = None;
+                close_handles(&mut st);
+                true
+            } else { false }
+        });
+        if deactivated { window.refresh(); }
+    }
+
     async fn wait<T>(slot: &Slot<T>, cx: &mut gpui::AsyncApp) -> Option<T> {
         let started = Instant::now();
         loop {
-            if let Some(v) = slot.borrow_mut().take() { return Some(v) }
-            if started.elapsed() > LOAD_TIMEOUT { return None }
+            if let Some(v) = slot.borrow_mut().take() { return Some(v); }
+            if started.elapsed() > LOAD_TIMEOUT { return None; }
             cx.background_executor().timer(Duration::from_millis(30)).await;
         }
     }
 
-    fn register_class() -> Result<windows::Win32::Foundation::HINSTANCE, String> {
+    fn create_host(owner: isize) -> Result<HWND, String> {
         let module = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
         let hinst = windows::Win32::Foundation::HINSTANCE(module.0);
-        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wndproc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinst,
-            hIcon: HICON::default(),
-            hCursor: cursor,
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 as usize + 1) as *mut std::ffi::c_void),
-            lpszMenuName: PCWSTR::null(),
-            lpszClassName: CLASS_NAME,
-            hIconSm: HICON::default(),
-        };
-        unsafe { RegisterClassExW(&wc) };
-        Ok(hinst)
-    }
-
-    fn create_window(parent: usize, title: &str, client_w: i32, client_h: i32) -> Result<HWND, String> {
-        let hinst = register_class()?;
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let ex_style = WS_EX_APPWINDOW;
-        let mut rc = RECT { left: 0, top: 0, right: client_w, bottom: client_h };
-        unsafe { let _ = AdjustWindowRectEx(&mut rc, style, false, ex_style); }
-        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-        let owner = HWND(parent as *mut std::ffi::c_void);
-        let (left, top) = if parent != 0 {
-            let mut pr = RECT::default();
-            if unsafe { GetWindowRect(owner, &mut pr) }.is_ok() {
-                (pr.left + ((pr.right - pr.left) - w) / 2, pr.top + ((pr.bottom - pr.top) - h) / 2)
-            } else {
-                (200, 120)
-            }
-        } else {
-            (200, 120)
-        };
-        let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        let hwnd = unsafe {
-            CreateWindowExW(
-                ex_style,
-                CLASS_NAME,
-                PCWSTR(title_w.as_ptr()),
-                style,
-                left.max(0),
-                top.max(0),
-                w.max(client_w + 16),
-                h.max(client_h + 39),
-                (parent != 0).then_some(owner),
-                None,
-                Some(hinst),
-                None,
-            )
-        }.map_err(|e| format!("{}: {e}", crate::settings::tr("无法创建播放窗口", "Could not create the player window")))?;
-        Ok(hwnd)
-    }
-
-    pub async fn play(req: MediaRequest, parent: usize, cx: &mut gpui::AsyncApp) -> Result<(), String> {
-        let MediaRequest::Video { title, .. } = &req;
-        let title = format!("{title} · QuietNext");
-        // Close an earlier player window, keeping at most one open.
-        let old = SESSION.with(|s| s.borrow_mut().take());
-        if let Some(ses) = old {
-            if let Some(c) = ses.controller {
-                unsafe { let _ = c.Close(); }
-            }
-            if ses.hwnd != 0 {
-                unsafe { let _ = DestroyWindow(HWND(ses.hwnd as *mut std::ffi::c_void)); }
-            }
-        }
-        let hwnd = create_window(parent, &title, 960, 580)?;
-        SESSION.with(|s| *s.borrow_mut() = Some(Session { hwnd: hwnd.0 as isize, controller: None }));
+        let owner_hwnd = HWND(owner as *mut std::ffi::c_void);
+        let style = WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = UpdateWindow(hwnd);
-            let _ = SetForegroundWindow(hwnd);
-        }
-        let res = prepare(hwnd, &req, cx).await;
-        if res.is_err() {
-            let ses = SESSION.with(|s| s.borrow_mut().take());
-            if let Some(ses) = ses {
-                if let Some(c) = ses.controller {
-                    unsafe { let _ = c.Close(); }
-                }
-                if ses.hwnd != 0 {
-                    unsafe { let _ = DestroyWindow(HWND(ses.hwnd as *mut std::ffi::c_void)); }
-                }
-            }
-        }
-        res
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR::null(), style,
+                0, 0, 1, 1, Some(owner_hwnd), None, Some(hinst), None,
+            )
+        }.map_err(|e| format!("{}: {e}", crate::settings::tr("无法创建内嵌播放器", "Could not create the inline player")))
     }
 
-    async fn prepare(hwnd: HWND, req: &MediaRequest, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+    async fn create_env(cx: &mut gpui::AsyncApp) -> Result<ICoreWebView2Environment, String> {
         let missing = || crate::settings::text("需要 Microsoft Edge WebView2 运行时").to_string();
-        let data = dirs::data_local_dir().unwrap_or_else(fdl_core::vfs::temp_dir).join("quietnext").join("WebView2");
-        let env_slot: Slot<windows::core::Result<ICoreWebView2Environment>> = Rc::default();
-        let s = env_slot.clone();
-        let made = unsafe {
+        let data = dirs::data_local_dir().unwrap_or_else(fdl_core::vfs::temp_dir)
+            .join("quietnext").join("WebView2Video");
+        let options = CoreWebView2EnvironmentOptions::default();
+        unsafe { options.set_additional_browser_arguments("--autoplay-policy=no-user-gesture-required".to_string()); }
+        let options: ICoreWebView2EnvironmentOptions = options.into();
+        let slot: Slot<windows::core::Result<ICoreWebView2Environment>> = Rc::default();
+        let s = slot.clone();
+        unsafe {
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
                 &HSTRING::from(data.as_os_str()),
-                None::<&ICoreWebView2EnvironmentOptions>,
+                Some(&options),
                 &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env| {
                     *s.borrow_mut() = Some(hr.and_then(|_| env.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))));
                     Ok(())
                 })),
             )
-        };
-        made.map_err(|_| missing())?;
-        let env = wait(&env_slot, cx).await.ok_or_else(missing)?.map_err(|_| missing())?;
-        if !(unsafe { IsWindow(Some(hwnd)) }.as_bool()) {
+        }.map_err(|_| missing())?;
+        let env = wait(&slot, cx).await.ok_or_else(missing)?.map_err(|_| missing())?;
+        Ok(env)
+    }
+
+    pub(super) async fn ensure(owner: isize, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+        let proceed = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.creating { return false; }
+            st.creating = true;
+            true
+        });
+        if !proceed { return Ok(()); }
+        let res = ensure_inner(owner, cx).await;
+        STATE.with(|s| { s.borrow_mut().creating = false; });
+        res
+    }
+
+    async fn ensure_inner(owner: isize, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+        if !is_window(owner) { return Err(crate::settings::text("无法访问当前窗口").to_string()); }
+        let already = STATE.with(|s| {
+            let st = s.borrow();
+            st.owner == owner && st.host != 0 && is_window(st.host) && st.controller.is_some()
+        });
+        if already {
+            sync_controller(owner);
             return Ok(());
         }
-        let ctl_slot: Slot<windows::core::Result<ICoreWebView2Controller>> = Rc::default();
-        let s = ctl_slot.clone();
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.host != 0 && !is_window(st.host) { close_handles(&mut st); }
+            st.owner = owner;
+        });
+        let existing = STATE.with(|s| s.borrow().env.clone());
+        let env = match existing {
+            Some(env) => env,
+            None => {
+                let env = create_env(cx).await?;
+                STATE.with(|s| s.borrow_mut().env = Some(env.clone()));
+                env
+            }
+        };
+        let still_wanted = STATE.with(|s| {
+            let st = s.borrow();
+            st.active.as_ref().is_some_and(|a| a.owner == owner)
+        });
+        if !still_wanted || !is_window(owner) { return Ok(()); }
+        let host = create_host(owner)?;
+        let host_os = host.0 as isize;
+        let slot: Slot<windows::core::Result<ICoreWebView2Controller>> = Rc::default();
+        let s = slot.clone();
         unsafe {
             env.CreateCoreWebView2Controller(
-                hwnd,
+                host,
                 &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, c| {
                     *s.borrow_mut() = Some(hr.and_then(|_| c.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))));
                     Ok(())
                 })),
-            ).map_err(|_| missing())?;
+            ).map_err(|_| crate::settings::text("需要 Microsoft Edge WebView2 运行时").to_string())?;
         }
-        let controller = wait(&ctl_slot, cx).await.ok_or_else(missing)?.map_err(|_| missing())?;
-        if !(unsafe { IsWindow(Some(hwnd)) }.as_bool()) {
-            unsafe { let _ = controller.Close(); }
+        let missing = || crate::settings::text("需要 Microsoft Edge WebView2 运行时").to_string();
+        let controller = match wait(&slot, cx).await.ok_or_else(missing)?.map_err(|_| missing()) {
+            Ok(c) => c,
+            Err(e) => {
+                if is_window(host_os) { unsafe { let _ = DestroyWindow(host); } }
+                return Err(e);
+            }
+        };
+        let still = STATE.with(|s| {
+            let st = s.borrow();
+            st.active.as_ref().is_some_and(|a| a.owner == owner)
+        });
+        if !still || !is_window(host_os) || !is_window(owner) {
+            unsafe {
+                let _ = controller.Close();
+                if is_window(host_os) { let _ = DestroyWindow(host); }
+            }
             return Ok(());
         }
-        SESSION.with(|s| {
-            if let Some(ses) = s.borrow_mut().as_mut().filter(|x| x.hwnd == hwnd.0 as isize) {
-                ses.controller = Some(controller.clone());
+        let web = match unsafe { controller.CoreWebView2() } {
+            Ok(w) => w,
+            Err(_) => {
+                unsafe {
+                    let _ = controller.Close();
+                    if is_window(host_os) { let _ = DestroyWindow(host); }
+                }
+                return Err(missing());
             }
+        };
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.host != 0 && st.host != host_os { close_handles(&mut st); }
+            st.owner = owner;
+            st.host = host_os;
+            st.controller = Some(controller);
+            st.web = Some(web);
+            st.loaded_url.clear();
         });
-        resize_controller(hwnd);
-        unsafe { let _ = controller.SetIsVisible(true); }
-        let web = unsafe { controller.CoreWebView2().map_err(|_| missing())? };
-        let html = page_html(req);
-        unsafe { let _ = web.NavigateToString(&HSTRING::from(html)); }
+        sync_controller(owner);
         Ok(())
     }
 }

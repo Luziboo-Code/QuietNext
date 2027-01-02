@@ -466,7 +466,44 @@ impl R<'_> {
                 .hover(|s| s.bg(theme::rgbaf(0, 0, 0, 0.7)))
                 .tip_above(crate::settings::tr("播放视频", "Play video"), None)
                 .child(icon("play-filled", 28., gpui::white()));
-            div()
+            let block_id = id.0;
+            let inline_active = !self.ghost && crate::media::inline_video_active(block_id);
+            let video_viewport = ed.viewport_bounds.get();
+            let video_layer = (!self.ghost).then(|| {
+                canvas(
+                    move |bounds, window, _| {
+                        crate::media::inline_video_place(window, block_id, bounds, video_viewport);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+            });
+            let mut frame = div().relative().w(px(w)).h(px(h)).overflow_hidden()
+                .child(backdrop)
+                .child(div().absolute().inset_0().bg(linear_gradient(180.,
+                    linear_color_stop(theme::rgbaf(0, 0, 0, 0.0), 0.15),
+                    linear_color_stop(theme::rgbaf(0, 0, 0, 0.78), 1.))))
+                .child(div().absolute().inset_0().flex().items_center().justify_center().child(play))
+                .child(
+                    div().absolute().left(px(14.)).right(px(14.)).bottom(px(12.)).flex().flex_col().gap(px(2.))
+                        .child(div().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui::white()).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title))
+                        .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(theme::rgbaf(255, 255, 255, 0.74))
+                            .child(crate::settings::tr("视频源 · 点击页面内播放", "Video source · click to play inline"))),
+                )
+                .children(recorder)
+                .children(video_layer);
+            if !inline_active {
+                let src = src.clone();
+                let play_title = play_title.clone();
+                frame = frame.on_mouse_down(MouseButton::Left, cx.listener(move |e: &mut Editor, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    e.play_remote_video(id, src.clone(), play_title.clone(), window, cx);
+                }));
+            }
+            let card = div()
                 .id(("file-remote", id.0))
                 .relative()
                 .w(px(w))
@@ -477,28 +514,31 @@ impl R<'_> {
                 .shadow(theme::shadow_button())
                 .bg(gpui::black())
                 .when(menu_on, |d| d.child(ring().rounded(px(12.))))
-                .child(
-                    div().relative().w(px(w)).h(px(h)).overflow_hidden()
-                        .child(backdrop)
-                        .child(div().absolute().inset_0().bg(linear_gradient(180.,
-                            linear_color_stop(theme::rgbaf(0, 0, 0, 0.0), 0.15),
-                            linear_color_stop(theme::rgbaf(0, 0, 0, 0.78), 1.))))
-                        .child(div().absolute().inset_0().flex().items_center().justify_center().child(play))
-                        .child(
-                            div().absolute().left(px(14.)).right(px(14.)).bottom(px(12.)).flex().flex_col().gap(px(2.))
-                                .child(div().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(gpui::white()).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title))
-                                .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(theme::rgbaf(255, 255, 255, 0.74))
-                                    .child(crate::settings::tr("视频源 · 点击播放", "Video source · click to play"))),
-                        )
-                        .children(recorder),
-                )
-                .on_mouse_down(MouseButton::Left, cx.listener(move |e: &mut Editor, _: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    window.prevent_default();
-                    e.play_remote_video(src.clone(), play_title.clone(), window, cx);
-                }))
-                .into_any_element()
+                .when(inline_active, |d| d.flex().flex_col())
+                .child(frame)
+                .when(inline_active, |d| {
+                    d.child(
+                        div()
+                            .flex().items_center().justify_between().h(px(32.)).px(px(12.))
+                            .bg(Theme::bg_overlay()).border_t_1().border_color(Theme::line_divider())
+                            .child(div().text_size(px(12.)).text_color(Theme::text_caption())
+                                .child(crate::settings::tr("页面内播放中", "Playing inline")))
+                            .child(
+                                div()
+                                    .id(("file-remote-close", id.0))
+                                    .h(px(24.)).px(px(10.)).flex().items_center().rounded(px(6.))
+                                    .cursor_pointer().text_size(px(11.5)).text_color(Theme::text())
+                                    .bg(Theme::bg_overlay()).hover(|s| s.bg(Theme::line_border()))
+                                    .child(crate::settings::tr("关闭播放", "Close player"))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
+                                        cx.stop_propagation();
+                                        window.prevent_default();
+                                        e.close_inline_video(block_id, cx);
+                                    })),
+                            ),
+                    )
+                });
+            card.into_any_element()
         } else {
             match (preview, &path) {
             (Some(Kind::Audio), Some(p)) => {
@@ -834,15 +874,29 @@ impl Editor {
         self.toast(crate::settings::text("无法播放该音频"), cx);
     }
 
-    /// Play a remote video attachment (Bilibili embed) in the native player window.
-    pub(super) fn play_remote_video(&mut self, url: String, title: String, window: &mut Window, cx: &mut Context<Self>) {
-        let parent = crate::printing::parent_of(window);
-        let req = crate::media::MediaRequest::Video { url, title };
-        cx.spawn_in(window, async move |this, cx| {
-            if let Err(e) = crate::media::play(req, parent, cx).await {
-                let _ = this.update(cx, |ed, cx| ed.toast(&e, cx));
+    /// Play a remote video attachment (Bilibili embed) inline over the block.
+    pub(super) fn play_remote_video(&mut self, id: BlockId, url: String, title: String, window: &mut Window, cx: &mut Context<Self>) {
+        let bounds = self.file.boxes.borrow().get(&id).copied();
+        let viewport = self.viewport_bounds.get();
+        match crate::media::inline_video_activate(window, id.0, &url, &title, bounds, viewport) {
+            Ok(need) => {
+                cx.notify();
+                if need {
+                    let parent = crate::printing::parent_of(window);
+                    cx.spawn_in(window, async move |this, cx| {
+                        if let Err(e) = crate::media::inline_video_ensure(parent, cx).await {
+                            let _ = this.update(cx, |ed, cx| ed.toast(&e, cx));
+                        }
+                    }).detach();
+                }
             }
-        }).detach();
+            Err(e) => self.toast(&e, cx),
+        }
+    }
+
+    pub(super) fn close_inline_video(&mut self, block_id: u64, cx: &mut Context<Self>) {
+        crate::media::inline_video_close(Some(block_id));
+        cx.notify();
     }
 
     fn seek_audio(&mut self, id: BlockId, x: Pixels, cx: &mut Context<Self>) {

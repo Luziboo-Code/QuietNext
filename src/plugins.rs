@@ -505,7 +505,7 @@ mod net {
         let mut audio_name = String::new();
         match media_mode {
             "video" => {
-                let mut embed = format!("https://player.bilibili.com/player.html?bvid={}&high_quality=1&danmaku=0&autoplay=0", info.bvid);
+                let mut embed = format!("https://player.bilibili.com/player.html?bvid={}&high_quality=1&danmaku=0&autoplay=1", info.bvid);
                 if !first_cid.is_empty() { embed.push_str(&format!("&cid={first_cid}")); }
                 video_url = Some(embed);
             }

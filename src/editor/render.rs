@@ -1387,6 +1387,7 @@ impl Editor {
         // The handle floats above everything (deferred), so the page viewport
         // doesn't clip it: hide it once its block's top scrolls out of view.
         let viewport = self.list.viewport_bounds();
+        self.viewport_bounds.set(viewport);
         self.hover_clipped = self
             .hover
             .and_then(|id| self.block_bounds.borrow().get(&id).copied())
@@ -1679,6 +1680,7 @@ fn code_rows(cache: &HashMap<BlockId, super::text::TextLayout>) -> HashMap<Block
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t0 = web_time::Instant::now();
+        crate::media::inline_video_frame_begin(window);
         // An EPUB reader fills the pane instead of the note page.
         if self.epub.is_some() { return self.epub_el(window, cx); }
         // A board open over the whole window covers the note: only the board

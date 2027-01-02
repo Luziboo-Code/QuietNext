@@ -1446,6 +1446,9 @@ impl Workspace {
         // A snapshot is on screen: back to the live document before anything
         // else touches the editor.
         if self.history.is_some() { self.close_history(cx); }
+        if self.view != View::Doc || self.current.as_deref() != Some(id) {
+            crate::media::inline_video_close(None);
+        }
         // 阅读位置: remember where the document being left was, before the
         // editor is swapped out.
         self.remember_scroll(cx);
@@ -1842,6 +1845,7 @@ impl Workspace {
 
     /// Switch the main pane to a page view (or back to the document).
     pub fn show_view(&mut self, view: View, cx: &mut Context<Self>) {
+        crate::media::inline_video_close(None);
         let before = self.nav_target();
         self.cancel_shortcut_recording(cx);
         self.close_history(cx);
