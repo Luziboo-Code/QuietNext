@@ -1,4 +1,5 @@
 /target
+/extensions/*/target
 /dist
 /dist-preview
 .DS_Store

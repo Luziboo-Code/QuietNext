@@ -1,6 +1,6 @@
 [package]
 name = "quietnext"
-version = "0.4.29"
+version = "0.4.30"
 edition = "2024"
 autobins = false
 description = "A fast, local-first rich text notes app for macOS and Windows, drawn with GPUI and compatible with Feishu DocxXML"
@@ -78,6 +78,8 @@ gpui_platform = { path = "vendor/zed/crates/gpui_platform", features = ["font-ki
 trash = "5.2"
 # 同步 over WebDAV / S3 and the bookmark meta fetch (not available in a browser).
 ureq = "2.12"
+# 外部扩展 (.qxext): native Rust cdylib loaded lazily only while enabled.
+libloading = "0.8.9"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 # ring (through ureq's TLS) and uuid draw randomness from the browser.

@@ -187,6 +187,13 @@ pub struct Preferences {
     pub migrate_later: u64,
     /// 查找 › `.*`: the find box takes regular expressions.
     pub find_regex: bool,
+    /// 文档库 › 重复文档: keep the newest copy instead of the oldest.
+    #[serde(default)]
+    pub dedupe_keep_latest: bool,
+    /// 插件 › 外部扩展: ids explicitly enabled by the user. External
+    /// libraries are not loaded at app start; this list is the opt-in state.
+    #[serde(default)]
+    pub extensions_on: Vec<String>,
     /// EPUB 阅读: 字体样式 ("", "serif", "sans", "kai", "mono").
     #[serde(default)]
     pub epub_font: String,
@@ -283,7 +290,7 @@ pub struct AiProfile {
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), icon_color: true, ai_provider: String::new(), ai_profiles: Vec::new(), move_recent: Vec::new(), sidebar_color: String::new(), plugins_off: Vec::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ai_recent_skills: Vec::new(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, epub_font: String::new(), epub_font_size: epub_font_size_default(), epub_line_height: epub_line_height_default(), epub_para_gap: epub_para_gap_default(), epub_double_page: false, epub_theme: String::new(), backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), icon_color: true, ai_provider: String::new(), ai_profiles: Vec::new(), move_recent: Vec::new(), sidebar_color: String::new(), plugins_off: Vec::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_home: false, browser: String::new(), opaque_window: false, ui_font: String::new(), page_width: String::new(), review_new_per_day: 20, review_max_per_day: 200, review_retention: 90, review_random: false, review_exam_size: 10, ai_base_url: ai_base_default(), ai_model: ai_model_default(), ai_recent_skills: Vec::new(), ui_family: String::new(), unified_password_on: false, doc_family: String::new(), migrate_later: 0, find_regex: false, dedupe_keep_latest: false, extensions_on: Vec::new(), epub_font: String::new(), epub_font_size: epub_font_size_default(), epub_line_height: epub_line_height_default(), epub_para_gap: epub_para_gap_default(), epub_double_page: false, epub_theme: String::new(), backspace_to_title: true, keep_blank_lines: true, random_ids: Vec::new(), daily_kind: String::new(), daily_sentences: Vec::new(), templates: default_templates() }
     }
 }
 
@@ -2409,15 +2416,21 @@ impl Workspace {
                             });
                         }).detach();
                     }))).into_any_element(),
-                // 清理重复文档: same title and text; the oldest stays.
-                row(tr("重复文档", "Duplicate documents"), Some(tr("标题和正文相同的文档。每组保留最早的一篇，其余移到回收站。", "Documents with the same title and text. The oldest of each group stays; the rest move to the Trash.").into()),
-                    button("dedupe-docs", tr("检查", "Check")).on_click(cx.listener(|w, _, _, cx| {
-                        let groups = crate::store::duplicate_groups(&w.entries);
-                        if groups.is_empty() { return w.show_toast(crate::settings::text("没有重复文档"), cx) }
-                        let ids: Vec<String> = groups.iter().flat_map(|g| g.iter().skip(1).cloned()).collect();
-                        w.confirm = Some(crate::app::Confirm::Dedupe { ids, groups: groups.len() });
-                        cx.notify();
-                    }))).into_any_element(),
+                // 清理重复文档: same title and text; choose oldest or newest to keep.
+                row(tr("重复文档", "Duplicate documents"), Some(tr("标题和正文相同的文档。可按需选择保留最早或最新的一篇，其余移到回收站。", "Documents with the same title and text. Choose whether to keep the oldest or newest of each group; the rest move to the Trash.").into()),
+                    div().flex_none().flex().items_center().gap(px(8.))
+                        .child(segmented("dedupe-mode", &[tr("保留最早", "Keep oldest"), tr("保留最新", "Keep newest")],
+                            if prefs().dedupe_keep_latest { 1 } else { 0 },
+                            |w, i, cx| w.set_pref(move |p| p.dedupe_keep_latest = i == 1, cx), cx))
+                        .child(button("dedupe-docs", tr("检查", "Check")).on_click(cx.listener(|w, _, _, cx| {
+                            let keep_latest = crate::settings::prefs().dedupe_keep_latest;
+                            let keep = if keep_latest { crate::store::DedupeKeep::Newest } else { crate::store::DedupeKeep::Oldest };
+                            let groups = crate::store::duplicate_groups_keeping(&w.entries, keep);
+                            if groups.is_empty() { return w.show_toast(crate::settings::text("没有重复文档"), cx) }
+                            let ids: Vec<String> = groups.iter().flat_map(|g| g.iter().skip(1).cloned()).collect();
+                            w.confirm = Some(crate::app::Confirm::Dedupe { ids, groups: groups.len(), keep_latest });
+                            cx.notify();
+                        })))).into_any_element(),
                 row(tr("版本历史", "Version history"),
                     desc(tr("每篇文档保留的历史版本数（1–30 份）。", "Snapshots kept for each document (1–30).")),
                     div().flex_none().flex().items_center().gap(px(12.))

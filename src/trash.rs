@@ -462,9 +462,13 @@ impl Workspace {
                 crate::settings::tr("覆盖云端", "Overwrite"),
                 true,
             ),
-            Confirm::Dedupe { ids, groups } => (
+            Confirm::Dedupe { ids, groups, keep_latest } => (
                 crate::settings::tr("清理重复文档？", "Remove duplicate documents?").to_string(),
-                crate::localized_format!("找到 {} 组标题和内容相同的文档。每组保留最早的一篇，其余 {} 篇移到回收站（{} 天后清除），可随时恢复。", "{} groups of documents share the same title and text. The oldest of each stays; the other {} move to the Trash (cleared after {} days) and can be restored at any time.", groups, ids.len(), crate::store::TRASH_DAYS),
+                if *keep_latest {
+                    crate::localized_format!("找到 {} 组标题和内容相同的文档。每组保留最新的一篇，其余 {} 篇移到回收站（{} 天后清除），可随时恢复。", "{} groups of documents share the same title and text. The newest of each stays; the other {} move to the Trash (cleared after {} days) and can be restored at any time.", groups, ids.len(), crate::store::TRASH_DAYS)
+                } else {
+                    crate::localized_format!("找到 {} 组标题和内容相同的文档。每组保留最早的一篇，其余 {} 篇移到回收站（{} 天后清除），可随时恢复。", "{} groups of documents share the same title and text. The oldest of each stays; the other {} move to the Trash (cleared after {} days) and can be restored at any time.", groups, ids.len(), crate::store::TRASH_DAYS)
+                },
                 crate::settings::tr("移到回收站", "Move to Trash"),
                 false,
             ),

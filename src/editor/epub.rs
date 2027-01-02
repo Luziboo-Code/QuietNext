@@ -79,8 +79,7 @@ impl EpubReader {
 /// Index of the contents row covering a position inside a chapter.
 fn toc_index_at(toc: &[TocEntry], chapter: usize, start: usize) -> Option<usize> {
     toc.iter().enumerate()
-        .filter(|(_, t)| t.chapter == chapter && t.start <= start)
-        .next_back()
+        .rfind(|(_, t)| t.chapter == chapter && t.start <= start)
         .map(|(i, _)| i)
 }
 

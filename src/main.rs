@@ -89,6 +89,8 @@ mod docx_export;
 mod bookmarks;
 mod epub;
 mod epub_theme;
+mod extensions;
+mod xiangqi;
 mod trash;
 mod tree;
 mod ui;

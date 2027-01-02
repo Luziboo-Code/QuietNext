@@ -553,25 +553,25 @@ struct ZipEntry {
     offset: usize,
 }
 
-struct Zip {
+pub(crate) struct Zip {
     data: Vec<u8>,
     entries: Vec<ZipEntry>,
 }
 
 impl Zip {
-    fn open(data: &[u8]) -> Result<Self, String> {
+    pub(crate) fn open(data: &[u8]) -> Result<Self, String> {
         if data.len() < 22 || &data[..2] != b"PK" {
-            return Err("不是有效的 EPUB（ZIP）文件".into());
+            return Err("不是有效的 ZIP 文件".into());
         }
         let start = data.len().saturating_sub(65_557);
         let eocd = (start..data.len() - 3).rev()
             .find(|&i| &data[i..i + 4] == b"PK\x05\x06")
-            .ok_or_else(|| "EPUB ZIP 目录损坏".to_string())?;
+            .ok_or_else(|| "ZIP 目录损坏".to_string())?;
         let count = u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
         let cd_size = u32::from_le_bytes(data[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
         let cd_off = u32::from_le_bytes(data[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
         if cd_off.saturating_add(cd_size) > data.len() {
-            return Err("EPUB ZIP 目录越界".into());
+            return Err("ZIP 目录越界".into());
         }
         let mut entries = Vec::with_capacity(count);
         let mut at = cd_off;
@@ -592,7 +592,7 @@ impl Zip {
         Ok(Self { data: data.to_vec(), entries })
     }
 
-    fn entry_names(&self) -> Vec<String> { self.entries.iter().map(|e| e.name.clone()).collect() }
+    pub(crate) fn entry_names(&self) -> Vec<String> { self.entries.iter().map(|e| e.name.clone()).collect() }
 
     fn find(&self, name: &str) -> Option<&ZipEntry> {
         let wanted = name.trim_start_matches('/');
@@ -600,7 +600,7 @@ impl Zip {
             .or_else(|| self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(wanted)))
     }
 
-    fn get(&self, name: &str) -> Option<Vec<u8>> {
+    pub(crate) fn get(&self, name: &str) -> Option<Vec<u8>> {
         let e = self.find(name)?;
         let off = e.offset;
         if off + 30 > self.data.len() || &self.data[off..off + 4] != b"PK\x03\x04" { return None }
@@ -619,7 +619,7 @@ impl Zip {
         None
     }
 
-    fn text(&self, name: &str) -> Option<String> {
+    pub(crate) fn text(&self, name: &str) -> Option<String> {
         let bytes = self.get(name)?;
         Some(String::from_utf8_lossy(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes)).into_owned())
     }

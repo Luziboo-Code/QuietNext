@@ -303,13 +303,26 @@ pub struct TrashEntry {
 /// The 回收站 is emptied after 30 days.
 pub const TRASH_DAYS: u64 = 30;
 
+/// Which copy of a duplicate group survives. The chosen copy is always the
+/// first id in its group; the remaining ids are the ones moved to Trash.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DedupeKeep {
+    #[default]
+    Oldest,
+    Newest,
+}
+
 /// Documents that hold the same note: same title and same plain text. The
-/// first id of each group (by creation time, oldest first) is the one kept.
+/// first id of each group is the one kept (oldest by default).
 pub fn duplicate_groups(entries: &[Entry]) -> Vec<Vec<String>> {
+    duplicate_groups_keeping(entries, DedupeKeep::Oldest)
+}
+
+pub fn duplicate_groups_keeping(entries: &[Entry], keep: DedupeKeep) -> Vec<Vec<String>> {
     use std::collections::HashMap;
     let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut seen: HashMap<(String, String), Vec<&Entry>> = HashMap::new();
-    for e in entries.iter().filter(|e| e.meta.folder.is_none()) {
+    for e in entries.iter().filter(|e| e.meta.folder.is_none() && e.meta.kind != DocKind::Epub) {
         let (title, body) = (norm(&e.title), norm(&e.body));
         // An empty note is not a duplicate of another empty one.
         if title.is_empty() && body.is_empty() { continue }
@@ -319,6 +332,7 @@ pub fn duplicate_groups(entries: &[Entry]) -> Vec<Vec<String>> {
         .filter(|g| g.len() > 1)
         .map(|mut g| {
             g.sort_by_key(|e| (e.meta.created, e.id.clone()));
+            if keep == DedupeKeep::Newest { g.reverse(); }
             g.into_iter().map(|e| e.id.clone()).collect()
         })
         .collect();
@@ -3414,6 +3428,8 @@ mod tests {
         ];
         let groups = super::duplicate_groups(&entries);
         assert_eq!(groups, vec![vec!["a".to_string(), "b".into(), "c".into()]]);
+        let newest = super::duplicate_groups_keeping(&entries, super::DedupeKeep::Newest);
+        assert_eq!(newest, vec![vec!["c".to_string(), "b".into(), "a".into()]]);
     }
 
     #[test]

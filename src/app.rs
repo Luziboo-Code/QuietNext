@@ -226,6 +226,8 @@ pub enum View {
     Calendar,
     Review,
     Reading,
+    /// 外部扩展: the active external extension's own UI (e.g. 皮卡鱼象棋).
+    Extension,
     #[allow(dead_code)]
     Vault,
 }
@@ -266,7 +268,7 @@ pub enum Confirm {
     SyncOverwrite,
     /// 设置 › 文档库 › 清理重复文档: move all but one of each duplicate group
     /// to the 回收站. The ids listed are the ones that go.
-    Dedupe { ids: Vec<String>, groups: usize },
+    Dedupe { ids: Vec<String>, groups: usize, keep_latest: bool },
 }
 
 /// What a sidebar drop would import: files and folders from the Finder, or a 本机文件.
@@ -459,6 +461,12 @@ pub struct Workspace {
     pub plugin_popup: bool,
     /// The plugin chosen in 设置 › 插件 and the popup list.
     pub plugin_sel: String,
+    /// 外部扩展 (.qxext): manifests scanned lazily; libraries load only when enabled.
+    pub extensions: crate::extensions::ExtensionHost,
+    /// The external extension whose UI is open in View::Extension.
+    pub extension_view: Option<String>,
+    /// 皮卡鱼中国象棋 UI state (owned by the xiangqi external extension).
+    pub xiangqi: crate::xiangqi::XiangqiUi,
     pub ai_menu: Option<crate::ai::Sheet>,
     pub ai_skills: Option<Vec<crate::ai::Skill>>,
     pub ai_skill: Option<crate::ai::Skill>,
@@ -1233,6 +1241,9 @@ impl Workspace {
             plugin_msg: None,
             plugin_popup: false,
             plugin_sel: crate::plugins::BILIBILI.to_string(),
+            extensions: crate::extensions::ExtensionHost::discover(),
+            extension_view: None,
+            xiangqi: Default::default(),
             prof_name_field,
             prof_base_field,
             prof_model_field,
@@ -3113,6 +3124,7 @@ impl Render for Workspace {
             View::Calendar => self.render_calendar(window, cx),
             View::Review => self.render_review(window, cx),
             View::Reading => self.render_reading(window, cx),
+            View::Extension => self.render_extension(window, cx),
             View::Vault => self.render_vault_page(window, cx),
         };
         let move_dlg = self.render_move_dialog(cx);
@@ -3185,11 +3197,16 @@ impl Render for Workspace {
                 w.create_menu = None;
                 w.ai_menu = None;
                 if crate::plugins::find(&w.plugin_sel).is_none()
+                    && w.extensions.find(&w.plugin_sel).is_none()
                     && let Some(p) = crate::plugins::all().first() {
                     w.plugin_sel = p.id.to_string();
                 }
-                let f = w.plugin_url.focus_handle(cx);
-                window.focus(&f, cx);
+                if crate::plugins::find(&w.plugin_sel).is_some() {
+                    let f = w.plugin_url.focus_handle(cx);
+                    window.focus(&f, cx);
+                } else {
+                    window.focus(&w.focus, cx);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|w, _: &NewDoc, window, cx| w.new_doc(window, cx)))

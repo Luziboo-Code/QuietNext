@@ -1,14 +1,13 @@
-//! 插件: optional extra features that can be switched on and off in 设置 — the
-//! first is downloading Bilibili subtitles into a new document.
-//!
-//! Each plugin is described here; `Preferences::plugins_off` holds the ones
-//! switched off, so a plugin added in a later release is on for everyone until
-//! they turn it off.
+//! 插件与扩展: built-in extensions (compiled in, currently the Bilibili
+//! subtitle downloader) and external `.qxext` extensions (Rust cdylibs loaded
+//! only while enabled; see docs/EXTENSIONS.md). `Preferences::plugins_off`
+//! holds switched-off built-ins, `Preferences::extensions_on` holds enabled
+//! external ids.
 
 use std::path::PathBuf;
 // The glob would bring gpui's own `#[gpui::test]` into scope and clash with
 // `#[test]` in the tests module, so the names the UI needs are listed.
-use gpui::{AnyElement, Context, Div, Entity, FontWeight, MouseButton, SharedString, Window, deferred, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, Entity, FontWeight, MouseButton, PathPromptOptions, SharedString, Window, deferred, div, prelude::*, px};
 use crate::theme::Theme;
 use crate::ui::icon;
 
@@ -353,18 +352,22 @@ pub fn fetch(_input: &str, _cookie: &str) -> Result<(String, String), String> {
 }
 
 impl crate::app::Workspace {
-    /// The plugin picked in the list: the stored id, or the first plugin.
-    fn selected_plugin(&self) -> Plugin {
-        find(&self.plugin_sel).or_else(|| all().into_iter().next()).expect("at least one plugin")
+    /// The plugin selected in the list (built-in or external), or the first
+    /// built-in plugin.
+    fn selected_plugin_id(&self) -> String {
+        if find(&self.plugin_sel).is_some() || self.extensions.find(&self.plugin_sel).is_some() {
+            return self.plugin_sel.clone();
+        }
+        all().first().map(|p| p.id.to_string()).unwrap_or_default()
     }
 
-    /// 设置 › 插件: plugin names in a list column (they stack up as more
-    /// plugins arrive); the chosen plugin's settings / operation on the right.
+    /// 设置 › 插件: built-in and external extensions in a list column; the
+    /// chosen extension's settings / operation interface on the right.
     pub(crate) fn plugins_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let sel = self.selected_plugin();
+        let sel = self.selected_plugin_id();
         let key = crate::shortcuts::hint("workspace::OpenPlugins", "⌘⇧P");
-        let list = self.plugin_list(sel.id, self.narrow, cx);
-        let detail = self.plugin_detail(sel, cx);
+        let list = self.plugin_list(&sel, self.narrow, cx);
+        let detail = self.plugin_detail(&sel, cx);
         let mut row = div().w_full().flex().items_start().gap(px(24.));
         if self.narrow {
             row = row.flex_col();
@@ -384,10 +387,14 @@ impl crate::app::Workspace {
             .into_any_element()
     }
 
-    /// The plugin names column. Each row holds its switch; clicking the name
-    /// shows that plugin on the right.
+    /// 内置扩展 / 外部扩展 list column. Each row holds its switch; clicking the
+    /// name shows that extension on the right.
     fn plugin_list(&self, selected: &str, full_width: bool, cx: &mut Context<Self>) -> Div {
-        let mut list = div().flex().flex_col().gap(px(2.)).flex_none().when(!full_width, |d| d.w(px(208.))).when(full_width, |d| d.w_full());
+        let tr = crate::settings::tr;
+        let mut list = div().flex().flex_col().gap(px(2.)).flex_none().when(!full_width, |d| d.w(px(222.))).when(full_width, |d| d.w_full());
+        let section = |label: &'static str| div().px(px(10.)).pt(px(8.)).pb(px(4.)).text_size(px(11.)).line_height(px(15.))
+            .font_weight(FontWeight::SEMIBOLD).text_color(crate::theme::Theme::text_placeholder()).child(label);
+        list = list.child(section(tr("内置扩展", "Built-in extensions")));
         for p in all() {
             let on = enabled(p.id);
             let active = p.id == selected;
@@ -406,15 +413,58 @@ impl crate::app::Workspace {
                     .on_click(cx.listener(move |w, _, _, cx| { w.plugin_sel = id.to_string(); cx.notify(); })),
             );
         }
+        list = list.child(div().h(px(1.)).mx(px(8.)).my(px(8.)).bg(crate::theme::Theme::line_divider()));
+        list = list.child(section(tr("外部扩展", "External extensions")));
+        if self.extensions.installed.is_empty() {
+            list = list.child(div().px(px(10.)).py(px(6.)).text_size(px(11.5)).text_color(crate::theme::Theme::text_placeholder())
+                .child(tr("尚未安装外部扩展", "No external extensions installed")));
+        }
+        for ext in &self.extensions.installed {
+            let id = ext.manifest.id.clone();
+            let on = self.extensions.is_enabled(&id);
+            let active = id == selected;
+            let id_switch = id.clone();
+            let id_click = id.clone();
+            let icon_name = ext.manifest.icon().to_string();
+            let name = ext.manifest.name.clone();
+            let version = ext.manifest.version.clone();
+            let switch = crate::settings::switch(SharedString::from(format!("plugin-switch-{id}")), on)
+                .on_click(cx.listener(move |w, _, _, cx| w.toggle_external_extension(&id_switch, cx)));
+            list = list.child(
+                div().id(SharedString::from(format!("plugin-tab-{id}")))
+                    .h(px(40.)).px(px(10.)).flex().items_center().gap(px(9.)).rounded(px(8.)).cursor_pointer()
+                    .when(active, |d| d.bg(crate::theme::Theme::sidebar_selected()).text_color(crate::theme::Theme::text()))
+                    .when(!active, |d| d.text_color(crate::theme::Theme::sidebar_text()).hover(|s| s.bg(crate::theme::Theme::fill_hover())))
+                    .child(icon(&icon_name, 17., crate::theme::Theme::icon()))
+                    .child(div().flex_1().min_w(px(0.)).flex().flex_col()
+                        .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                            .text_size(px(crate::theme::ui_font())).line_height(px(crate::theme::ui_font() + 5.)).child(name))
+                        .child(div().text_size(px(10.5)).line_height(px(14.)).text_color(crate::theme::Theme::text_placeholder())
+                            .child(format!("v{} · {}", version, if self.extensions.is_loaded(&id) { tr("已加载", "loaded") } else { tr("按需加载", "lazy") }))))
+                    .child(div().flex_none().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(switch))
+                    .on_click(cx.listener(move |w, _, _, cx| { w.plugin_sel = id_click.clone(); cx.notify(); })),
+            );
+        }
+        list = list.child(
+            div().id("plugin-load-external").h(px(36.)).px(px(10.)).flex().items_center().gap(px(8.)).rounded(px(8.)).cursor_pointer()
+                .text_size(px(12.5)).text_color(crate::theme::Theme::primary())
+                .hover(|s| s.bg(crate::theme::Theme::primary_fill_1()))
+                .child(icon("plus", 15., crate::theme::Theme::primary()))
+                .child(tr("加载外部扩展 (.qxext)…", "Load extension (.qxext)…"))
+                .on_click(cx.listener(|w, _, _, cx| w.pick_extension_file(cx))),
+        );
         list
     }
 
-    /// The chosen plugin's settings / operation interface (the switch lives
-    /// in the list row beside its name).
-    fn plugin_detail(&self, p: Plugin, cx: &mut Context<Self>) -> AnyElement {
+    /// The chosen extension's settings / operation interface (the switch
+    /// lives in the list row beside its name).
+    fn plugin_detail(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(ext) = self.extensions.find(id).cloned() {
+            return self.external_extension_detail(ext, cx);
+        }
         let tr = crate::settings::tr;
+        let Some(p) = find(id) else { return div().into_any_element() };
         let on = enabled(p.id);
-        let id = p.id;
         if !on {
             return div().w_full().rounded(px(12.)).border_1().border_color(Theme::line_border())
                 .px(px(16.)).py(px(14.)).text_size(px(crate::theme::ui_font_small()))
@@ -422,7 +472,7 @@ impl crate::app::Workspace {
                 .child(tr("插件已关闭，开启后可使用。", "This plugin is off; switch it on in the list to use it."))
                 .into_any_element();
         }
-        let body: AnyElement = match id {
+        let body: AnyElement = match p.id {
             BILIBILI => div().w_full().flex().flex_col().gap(px(8.))
                 .child(div().px(px(4.)).text_size(px(crate::theme::ui_font())).line_height(px(crate::theme::ui_font() + 5.))
                     .font_weight(FontWeight::SEMIBOLD).text_color(Theme::sidebar_section())
@@ -436,12 +486,68 @@ impl crate::app::Workspace {
         body
     }
 
+    fn external_extension_detail(&self, ext: crate::extensions::InstalledExtension, cx: &mut Context<Self>) -> AnyElement {
+        let tr = crate::settings::tr;
+        let path = ext.path.clone();
+        let manifest = ext.manifest;
+        let id = manifest.id.clone();
+        let on = self.extensions.is_enabled(&id);
+        let loaded = self.extensions.is_loaded(&id);
+        let mut card = div().w_full().rounded(px(12.)).border_1().border_color(Theme::line_border())
+            .bg(crate::theme::raised(Theme::bg_body())).p(px(16.)).flex().flex_col().gap(px(12.))
+            .child(div().flex().items_center().gap(px(10.))
+                .child(div().size(px(40.)).rounded(px(10.)).bg(Theme::fill_hover()).flex_none().flex().items_center().justify_center()
+                    .child(icon(manifest.icon(), 22., Theme::primary())))
+                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
+                    .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .text_size(px(15.)).line_height(px(21.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text())
+                        .child(manifest.name.clone()))
+                    .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(Theme::text_caption())
+                        .child(format!("{} · v{} · ABI v{}", tr("外部扩展", "External extension"), manifest.version, manifest.abi))))
+                .child(div().flex_none().flex().items_center().gap(px(5.)).px(px(8.)).h(px(24.)).rounded_full()
+                    .bg(if loaded { Theme::primary_fill_1() } else { Theme::fill_hover() })
+                    .child(div().size(px(6.)).rounded_full().bg(if loaded { Theme::primary() } else { Theme::text_placeholder() }))
+                    .child(div().text_size(px(11.)).text_color(if loaded { Theme::primary() } else { Theme::text_caption() })
+                        .child(if !on { tr("未启用", "Off") } else if loaded { tr("运行中", "Running") } else { tr("已启用", "Enabled") }))))
+            .child(div().text_size(px(12.5)).line_height(px(20.)).text_color(Theme::text_caption()).child(manifest.description.clone()))
+            .child(div().flex().flex_col().gap(px(4.)).text_size(px(11.5)).line_height(px(17.)).text_color(Theme::text_placeholder())
+                .when(!manifest.author.is_empty(), |d| d.child(tr("作者", "Author").to_string() + "：" + &manifest.author))
+                .child(tr("格式", "Format").to_string() + "：.qxext · Rust cdylib · Extension ABI v1")
+                .child(tr("文件", "File").to_string() + "：" + &path.display().to_string()));
+        if on {
+            if manifest.ui == "xiangqi" {
+                let open_id = id.clone();
+                card = card.child(
+                    div().id("external-open-xiangqi").h(px(38.)).px(px(16.)).flex().items_center().justify_center().gap(px(7.))
+                        .rounded(px(9.)).cursor_pointer().bg(Theme::primary()).text_color(gpui::white())
+                        .text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).hover(|s| s.opacity(0.9))
+                        .child(icon("send", 15., gpui::white()))
+                        .child(tr("打开皮卡鱼中国象棋", "Open Pikafish Xiangqi"))
+                        .on_click(cx.listener(move |w, _, _, cx| w.open_extension(&open_id, cx))),
+                );
+            } else {
+                card = card.child(div().text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption())
+                    .child(tr("该扩展没有内置界面；启用后会按需加载并运行。", "This extension has no built-in UI; it is loaded on demand while enabled.")));
+            }
+        } else {
+            card = card.child(div().w_full().rounded(px(8.)).bg(Theme::fill_hover()).px(px(12.)).py(px(10.))
+                .text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption())
+                .child(tr("外部扩展默认关闭；开启左侧开关时才会加载运行，不随主程序启动。", "External extensions are off by default; the native library loads only when you turn the switch on, never at app startup.")));
+        }
+        let remove_id = id.clone();
+        card = card.child(div().flex().items_center().gap(px(8.)).pt(px(2.))
+            .child(crate::settings::button("external-remove", tr("移除扩展", "Remove extension"))
+                .text_color(Theme::danger())
+                .on_click(cx.listener(move |w, _, _, cx| w.remove_external_extension(&remove_id, cx)))));
+        card.into_any_element()
+    }
+
     /// 插件 popup: shown over Home or a document by the 弹出插件 shortcut.
     /// The same list + settings / operation interface as 设置 › 插件.
     pub(crate) fn render_plugins_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.plugin_popup { return None }
         let tr = crate::settings::tr;
-        let sel = self.selected_plugin();
+        let sel = self.selected_plugin_id();
         let key = crate::shortcuts::hint("workspace::OpenPlugins", "⌘⇧P");
         let close = div().id("plugins-popup-close").size(px(28.)).flex().flex_none().items_center().justify_center()
             .rounded(px(7.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover()))
@@ -449,21 +555,21 @@ impl crate::app::Workspace {
             .on_click(cx.listener(|w, _, window, cx| w.close_plugins_popup(window, cx)));
         let header = div().px(px(20.)).pt(px(18.)).pb(px(12.)).flex().items_center().gap(px(10.))
             .child(div().text_size(px(16.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text())
-                .child(tr("插件", "Plugins")))
+                .child(tr("插件与扩展", "Plugins & extensions")))
             .child(div().flex_1())
             .child(div().text_size(px(crate::theme::ui_font_small())).text_color(Theme::text_placeholder())
                 .child(crate::localized_format!("快捷键 {}", "Shortcut {}", key)))
             .child(close);
-        let list = self.plugin_list(sel.id, false, cx);
-        let detail = self.plugin_detail(sel, cx);
+        let list = self.plugin_list(&sel, false, cx);
+        let detail = self.plugin_detail(&sel, cx);
         let mut body = div().flex().items_start().gap(px(24.)).w_full();
         if self.narrow {
             body = body.flex_col();
-            body = body.child(self.plugin_list(sel.id, true, cx)).child(div().w_full().min_w(px(0.)).child(detail));
+            body = body.child(self.plugin_list(&sel, true, cx)).child(div().w_full().min_w(px(0.)).child(detail));
         } else {
             body = body.child(list).child(div().flex_1().min_w(px(0.)).child(detail));
         }
-        let card = div().id("plugins-popup").w(px(820.)).max_w_full().max_h(px(640.)).flex().flex_col()
+        let card = div().id("plugins-popup").w(px(860.)).max_w_full().max_h(px(680.)).flex().flex_col()
             .rounded(px(14.)).border_1().border_color(Theme::line_border()).bg(crate::theme::raised(Theme::bg_body()))
             .shadow(crate::theme::shadow_dialog()).overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -526,6 +632,76 @@ impl crate::app::Workspace {
             p.plugins_off.retain(|x| x != id);
             if !on { p.plugins_off.push(id.to_string()) }
         }, cx);
+    }
+
+    /// 外部扩展的启用开关：只有开启时才调用 `extensions.load` 加载原生运行库；
+    /// 关闭时立即卸载并清理启用状态。程序启动时不会主动加载任何外部扩展。
+    fn toggle_external_extension(&mut self, id: &str, cx: &mut Context<Self>) {
+        let on = !self.extensions.is_enabled(id);
+        if on {
+            if let Err(e) = self.extensions.load(id) {
+                self.show_toast_kind(crate::ui::ToastKind::Error, &format!("{}: {e}", crate::settings::tr("无法加载外部扩展", "Could not load external extension")), cx);
+                return;
+            }
+            let idc = id.to_string();
+            self.set_pref(|p| if !p.extensions_on.iter().any(|x| x == &idc) { p.extensions_on.push(idc) }, cx);
+        } else {
+            self.extensions.unload(id);
+            let idc = id.to_string();
+            self.set_pref(|p| p.extensions_on.retain(|x| x != &idc), cx);
+            if self.extension_view.as_deref() == Some(id) {
+                self.extension_view = None;
+                if self.view == crate::app::View::Extension { self.show_view(crate::app::View::Settings, cx); }
+            }
+        }
+        cx.notify();
+    }
+
+    fn pick_extension_file(&mut self, cx: &mut Context<Self>) {
+        let picked = crate::devtools::take_pick();
+        let options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(crate::settings::tr("选择扩展文件", "Choose extension file").into()),
+            extensions: Some(vec![SharedString::from("qxext")]),
+        };
+        let prompt = picked.is_none().then(|| cx.prompt_for_paths(options));
+        cx.spawn(async move |this, cx| {
+            let paths = match prompt {
+                Some(p) => p.await.ok().and_then(Result::ok).flatten(),
+                None => picked,
+            };
+            let Some(path) = paths.and_then(|p| p.into_iter().next()) else { return };
+            let _ = this.update(cx, |w, cx| w.install_extension_file(&path, cx));
+        }).detach();
+    }
+
+    fn install_extension_file(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        match self.extensions.install_file(path) {
+            Ok(id) => {
+                self.plugin_sel = id;
+                self.show_toast(crate::settings::tr("外部扩展已安装，开启开关后加载运行", "External extension installed; switch it on to load it"), cx);
+            }
+            Err(e) => self.show_toast_kind(crate::ui::ToastKind::Error, &format!("{}: {e}", crate::settings::tr("无法加载外部扩展", "Could not load external extension")), cx),
+        }
+        cx.notify();
+    }
+
+    fn remove_external_extension(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Err(e) = self.extensions.remove(id) {
+            self.show_toast_kind(crate::ui::ToastKind::Error, &format!("{}: {e}", crate::settings::tr("无法移除外部扩展", "Could not remove external extension")), cx);
+            return;
+        }
+        let idc = id.to_string();
+        self.set_pref(|p| p.extensions_on.retain(|x| x != &idc), cx);
+        if self.plugin_sel == id { self.plugin_sel = BILIBILI.to_string(); }
+        if self.extension_view.as_deref() == Some(id) {
+            self.extension_view = None;
+            if self.view == crate::app::View::Extension { self.show_view(crate::app::View::Settings, cx); }
+        }
+        self.show_toast(crate::settings::tr("已移除外部扩展", "External extension removed"), cx);
+        cx.notify();
     }
 
     /// 插件: fetch the subtitles in the background, then write them into a new

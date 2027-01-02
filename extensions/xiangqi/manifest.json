@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "abi": 1,
+  "id": "quietnext.xiangqi",
+  "name": "皮卡鱼中国象棋",
+  "version": "1.0.0",
+  "author": "QuietNext",
+  "description": "复刻皮卡鱼网站体验的中国象棋扩展：完整走子规则、将军/将死判断、中文棋谱、内置分析引擎。外部扩展文件 (.qxext) 使用 Rust cdylib 按 QuietNext Extension ABI v1 编译，只有启用扩展时才会加载运行。",
+  "icon": "view-grid",
+  "ui": "xiangqi",
+  "library": {
+    "windows-x64": "bin/quietnext_xiangqi_qext.dll",
+    "windows-arm64": "bin/quietnext_xiangqi_qext.dll",
+    "macos-x64": "bin/libquietnext_xiangqi_qext.dylib",
+    "macos-arm64": "bin/libquietnext_xiangqi_qext.dylib",
+    "linux-x64": "bin/libquietnext_xiangqi_qext.so",
+    "linux-arm64": "bin/libquietnext_xiangqi_qext.so"
+  }
+}
